@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type WheelEvent } from 'react'
 import type { MenubarPayload } from '../lib/payload'
+import { countedDetails, headlineEstimatedUSD } from '../lib/providerDetails'
 import type { CurrencyState } from '../lib/currency'
 import { formatCompactCurrency, formatCurrency, isEstimatedCost, plural } from '../lib/currency'
 import { severity, tabSummary, type QuotaState, type QuotaSummary } from '../lib/quota'
@@ -24,6 +25,7 @@ export type ProviderTab = {
   /// so a first-time reader can see what CodeBurn watches for.
   detected: boolean
   estimatedCostUSD?: number
+  excludedFromTotal?: boolean
   /// Where CodeBurn would find this tool, shown in the hover preview when it is missing.
   source: string | null
 }
@@ -86,10 +88,16 @@ export function providerTabs(payload: MenubarPayload | null): ProviderTab[] {
   const active = details.filter(d => d.hasUsage ?? (d.cost > 0 || (d.calls ?? 0) > 0))
   if (active.length > 0) {
     const sorted = [...active].sort((a, b) => (b.cost - a.cost) || a.label.localeCompare(b.label))
-    const total = sorted.reduce((sum, d) => sum + d.cost, 0)
+    const total = countedDetails(sorted).reduce((sum, d) => sum + d.cost, 0)
     return [
-      { id: ALL_PROVIDER, label: 'All', cost: total, detected: true, source: 'every detected tool' },
-      ...sorted.map(d => ({ id: d.id, label: d.label, cost: d.cost, detected: true, estimatedCostUSD: d.estimatedCostUSD, source: null })),
+      {
+        id: ALL_PROVIDER, label: 'All', cost: total, detected: true,
+        estimatedCostUSD: headlineEstimatedUSD(sorted), source: 'every detected tool',
+      },
+      ...sorted.map(d => ({
+        id: d.id, label: d.label, cost: d.cost, detected: true, source: null,
+        estimatedCostUSD: d.estimatedCostUSD, excludedFromTotal: d.excludedFromTotal,
+      })),
     ]
   }
   const legacy = payload?.current.providers ?? {}
@@ -304,17 +312,22 @@ function previewFor(id: Provider, tabs: ProviderTab[], currency: CurrencyState):
   const total = tabs.find(t => t.id === ALL_PROVIDER)?.cost ?? 0
   if (id === ALL_PROVIDER) {
     if (others.length === 0) return { title: 'No tools detected yet', body: 'Run one of the supported tools once, then refresh.' }
+    const count = others.filter(t => !t.excludedFromTotal).length
+    const across = count ? ` across ${plural(count, 'tool')}` : ''
     return {
-      title: `${formatCurrency(total, currency)} today across ${plural(others.length, 'tool')}`,
-      body: others.map(t => `${t.label} ${formatCompactCurrency(t.cost, currency)}`).join(' · '),
+      title: `${formatCurrency(total, currency)} today${across}`,
+      body: others.map(t => `${t.label} ${formatCompactCurrency(t.cost, currency)}${t.excludedFromTotal ? ' (excluded)' : ''}`).join(' · '),
     }
   }
   if (!tab.detected) {
     return { title: `${tab.label} not detected on this machine`, body: `CodeBurn watches ${tab.source ?? 'this tool'}.` }
   }
   const share = total > 0 ? Math.round((tab.cost / total) * 100) : 0
+  const lead = tab.excludedFromTotal
+    ? 'Excluded from the All total'
+    : tab.cost > 0 ? `${share}% of today's spend` : 'No spend yet today'
   return {
     title: `${tab.label} · ${formatCurrency(tab.cost, currency)} today`,
-    body: tab.cost > 0 ? `${share}% of today's spend · click to filter every view` : 'No spend yet today · click to filter every view',
+    body: `${lead} · click to filter every view`,
   }
 }

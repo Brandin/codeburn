@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 
 import type { MenubarPayload } from './lib/payload'
 import type { CurrencyState } from './lib/currency'
+import { headlineEstimatedUSD } from './lib/providerDetails'
 import { USD, formatCurrency, formatTokens, isEstimatedCost, trayBadgeText } from './lib/currency'
 import { PayloadCache, sameSelection, selectionKey, type Selection } from './lib/cache'
 import { relativePast } from './lib/dates'
@@ -424,7 +425,7 @@ export function App() {
   // The 16 px badge bitmap has room for about four glyphs, so the mac's up/down token pair
   // cannot fit; both token metrics show the total there and the hero carries the split.
   const trayEstimated = trayCombined === null && trayCost !== null
-    && isEstimatedCost(trayCost, (trayCurrent?.providerDetails ?? []).reduce((sum, d) => sum + (d.estimatedCostUSD ?? 0), 0), formatCurrency(trayCost, currency))
+    && isEstimatedCost(trayCost, headlineEstimatedUSD(trayCurrent?.providerDetails), formatCurrency(trayCost, currency))
   const trayFigure = isTokenMetric
     ? (trayTokens === null ? null : `${formatTokens(trayTokens)} tok`)
     : (trayCost === null ? null : `${trayEstimated ? '~' : ''}${formatCurrency(trayCost, currency)}`)
