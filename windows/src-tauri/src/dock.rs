@@ -740,6 +740,9 @@ struct DockState {
     drag: Option<Drag>,
 }
 
+const INITIAL_REQUEST: LayoutRequest =
+    LayoutRequest { rows: 1, total_rows: 1, expanded: false, detail: None, captioned: false };
+
 static STATE: Mutex<DockState> = Mutex::new(DockState {
     placement: None,
     screen: None,
@@ -759,7 +762,7 @@ static STATE: Mutex<DockState> = Mutex::new(DockState {
         detail_max_height: 423,
         detail_overhang: 160,
     },
-    request: LayoutRequest { rows: 1, total_rows: 1, expanded: false, detail: None, captioned: false },
+    request: INITIAL_REQUEST,
     frame: None,
     area: Rect { x: 0, y: 0, w: 0, h: 0 },
     scale: 1.0,
@@ -1363,6 +1366,14 @@ fn spawn_pointer_tracking(app: AppHandle) {
     }
 }
 
+/// A reused page only sends another request when its layout changes. Keep its rows so the
+/// native window still fits the rail. Always drop the old frame and drag state so relayout
+/// can position the window again, even when the new frame has the same dimensions.
+fn reset_for_show(state: &mut DockState, metrics: Metrics, created: bool) {
+    let request = if created { INITIAL_REQUEST } else { state.request };
+    *state = DockState { metrics, request, scale: 1.0, ..DockState::default() };
+}
+
 pub fn show(app: &AppHandle) -> tauri::Result<()> {
     if !AVAILABLE {
         return Ok(());
@@ -1374,10 +1385,12 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
     // windows with one label is not a state this module can hold.
     let existing = app.get_webview_window(DOCK_LABEL);
     let created = existing.is_none();
+    let metrics = Metrics::from_prefs();
+    // Reset before building so a new page's first layout request cannot be overwritten.
+    reset_for_show(&mut lock(), metrics, created);
     let window = match existing {
         Some(window) => window,
         None => {
-            let metrics = Metrics::from_prefs();
             let builder = WebviewWindowBuilder::new(app, DOCK_LABEL, WebviewUrl::default())
                 .title("CodeBurn Capacity Dock")
                 .inner_size(
@@ -1409,16 +1422,6 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
         }
     };
 
-    // Reset before laying out either way: `relayout` only moves the window when the frame it
-    // computes differs from the stored one, so a stale frame from the last time the dock was
-    // on would leave a fresh window sitting at its builder size in the corner.
-    {
-        let mut state = lock();
-        *state = DockState::default();
-        state.metrics = Metrics::from_prefs();
-        state.request = LayoutRequest { rows: 1, total_rows: 1, expanded: false, detail: None, captioned: false };
-        state.scale = 1.0;
-    }
     relayout(&window);
     window.show()?;
     // Whether or not this call built the window: a window kept from a dock that was switched
@@ -2031,6 +2034,32 @@ mod tests {
 
         state.drag = None;
         assert_eq!(record_request(&mut state, taller), LayoutOutcome::Relayout);
+    }
+
+    #[test]
+    fn showing_a_live_dock_keeps_its_captioned_rows_but_a_new_page_starts_with_one() {
+        let placement = Placement::default();
+        let mut state = DockState::default();
+        let page = LayoutRequest { captioned: true, ..request(4, true, None) };
+        record_request(&mut state, page);
+        state.frame = Some(layout(AREA, &placement, &page, &small()));
+        state.drag = Some(Drag { ax: 0.5, ay: 0.5, last: None });
+
+        // A settings reload can change the scale without the page sending another row count.
+        let larger = Metrics::for_scale(1.0);
+        reset_for_show(&mut state, larger, false);
+        assert!(state.frame.is_none() && state.drag.is_none());
+        assert_eq!(
+            layout(AREA, &placement, &state.request, &state.metrics),
+            layout(AREA, &placement, &page, &larger)
+        );
+
+        // Once the webview is destroyed, its row count no longer describes the new page.
+        reset_for_show(&mut state, larger, true);
+        assert_eq!(
+            layout(AREA, &placement, &state.request, &state.metrics),
+            layout(AREA, &placement, &request(1, false, None), &larger)
+        );
     }
 
     #[test]
