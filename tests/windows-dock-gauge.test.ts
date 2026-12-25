@@ -4,7 +4,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 
 import { hasResetLine, parseDockPrefs } from '../windows/src/lib/dockPrefs'
-import { gaugeFor, gaugeLabel, resetLine, type QuotaWindow } from '../windows/src/lib/quota'
+import { dockWindowPair, gaugeFor, gaugeLabel, pairResetLine, resetLine, type QuotaWindow } from '../windows/src/lib/quota'
 
 const NOW = Date.parse('2027-01-15T08:00:00Z')
 const at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString()
@@ -110,5 +110,43 @@ describe('the reset line of the Windows dock', () => {
     expect(hasResetLine(parseDockPrefs({}), 1.2)).toBe(false)
     const on = parseDockPrefs({ showResetTime: true })
     expect([0.6, 0.75, 0.6 + 4 * 0.05, 1.2].map((scale) => hasResetLine(on, scale))).toEqual([false, false, true, true])
+  })
+})
+
+describe('compact quota rings', () => {
+  const pair = (windows: QuotaWindow[]) => dockWindowPair(windows, gaugeFor(windows, NOW, NOW), NOW)
+
+  it('puts the shortest window outside and the longest inside regardless of order', () => {
+    const week = row('Weekly', 42, 4000)
+    const burst = row('90-min', 16, 50)
+    expect(pair([week, row('Daily', 32), burst])).toEqual([burst, week])
+    expect(pair([row('5-hour', 20), week, row('Weekly \u00b7 Opus', 90)])?.[1]).toBe(week)
+    expect(pair([row('5-hour', 20), row('Weekly \u00b7 Opus', 90)])).toBeNull()
+  })
+
+  it('keeps reset labels short without understating the wait or hiding a forecast', () => {
+    const five = row('5h', 42, 36)
+    const week = row('Weekly', 88, 3 * 1440 - 60)
+    expect(pair([week, five])).toEqual([five, week])
+    expect(pairResetLine([five, week], NOW)?.text).toBe('36m \u00b7 3d')
+    expect(pairResetLine([row('5-hour', 25), row('Weekly', 41)], NOW)).toBeNull()
+    expect(pairResetLine([five, { ...week, runsOutAt: at(100) }], NOW)?.runsOut).toBe(true)
+  })
+
+  it.each([[120, 10], [10, 120]])('warns about the first limit to run out with forecasts %i and %i', (a, b) => {
+    const short = { ...row('5-hour', 76, 180), runsOutAt: at(a) }
+    const long = { ...row('Weekly', 93, 4000), runsOutAt: at(b) }
+    const first = a < b ? short : long
+    expect(pairResetLine([short, long], NOW)).toEqual(resetLine({ kind: 'window', window: first }, NOW))
+  })
+
+  it('preserves the upstream wait and single gauge for exhausted, stale or unrelated limits', () => {
+    expect(pair([row('Weekly', 20), row('5-hour', 100, 40)])).toBeNull()
+    expect(pair([row('Weekly', 20), row('5-hour', 25, -5)])).toBeNull()
+    expect(pair([row('Weekly', 20), row('Weekly', 51)])).toBeNull()
+    expect(pair([row('Hour', 20), row('Weekly', 51)])?.[0].label).toBe('Hour')
+    expect(pair([row('Hourly', 20), row('Weekly', 51)])).toBeNull()
+    expect(pair([row('Auto', 21), row('Weekly', 51)])).toBeNull()
+    expect(pair([])).toBeNull()
   })
 })

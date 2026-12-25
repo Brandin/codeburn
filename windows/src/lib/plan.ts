@@ -34,17 +34,36 @@ function windowSeconds(key: string): number {
   return key === 'five_hour' ? FIVE_HOUR_SECONDS : SEVEN_DAY_SECONDS
 }
 
-/// How long a quota window from `codeburn quota` runs. The CLI reports a label and a reset
-/// time but not a length, and the projection needs one to know how far into the window we
-/// are. Anything unrecognised gets no projection rather than a made-up one.
+const WINDOW_UNIT_SECONDS: Record<string, number> = {
+  s: 1,
+  m: 60,
+  h: HOUR_SECONDS,
+  d: DAY_SECONDS,
+  w: SEVEN_DAY_SECONDS,
+  mo: THIRTY_DAY_SECONDS,
+}
+
+/// The CLI reports a label and a reset time. Only labels with an identifiable period
+/// can be ordered by duration or used to project usage.
 export function windowSecondsForLabel(label: string): number | null {
-  const text = label.toLowerCase()
-  if (text.includes('month')) return THIRTY_DAY_SECONDS
-  if (text.includes('week')) return SEVEN_DAY_SECONDS
-  if (text.includes('daily') || text.includes('day')) return DAY_SECONDS
-  const hours = text.match(/(\d+)\s*-?\s*hour/) ?? (text.includes('five-hour') ? ['', '5'] : null)
-  if (hours) return Number(hours[1]) * HOUR_SECONDS
-  return null
+  const match = label.toLowerCase()
+    .replace(/\bfive[- ]hour\b/g, '5-hour')
+    // Codex names a one-hour limit "Hour" and uses "Hourly" even for unknown durations.
+    .replace(/^hour$/, '1-hour')
+    .replace(/\bdaily\b/g, '1-day')
+    .replace(/\bweekly\b/g, '7-day')
+    .replace(/\bmonthly\b/g, '1-month')
+    .match(/\b(\d+(?:\.\d+)?)\s*-?\s*(seconds?|mins?|minutes?|hours?|days?|weeks?|months?|mo|[smhdw])\b/)
+  if (!match) {
+    if (/month/i.test(label)) return THIRTY_DAY_SECONDS
+    if (/week/i.test(label)) return SEVEN_DAY_SECONDS
+    if (/day/i.test(label)) return DAY_SECONDS
+    return null
+  }
+  const count = Number(match[1])
+  const unit = match[2].startsWith('mo') ? 'mo' : match[2][0]
+  const seconds = count * WINDOW_UNIT_SECONDS[unit]
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null
 }
 
 /// Linear extrapolation once the window is past the freshness threshold, else last cycle's
