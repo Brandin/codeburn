@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { ProviderGlyph } from './providerIcons'
@@ -7,6 +7,8 @@ import {
   ACCEPTS_KEY,
   EMPTY_QUOTA,
   connectionFor,
+  dockWindowPair,
+  pairResetLine,
   refreshQuota,
   subscribeQuota,
   visibleFooterLines,
@@ -211,40 +213,52 @@ const RING_COLORS: Record<Severity, string> = {
   danger: '#FF453A',
 }
 
-function Ring({ m, shape, percent }: { m: Metrics; shape: GaugeShape; percent: number | null }) {
-  const size = m.ringSize
-  const stroke = m.ringStroke
+function Ring({ m, shape, size, percent, innerPercent }: {
+  m: Metrics
+  shape: GaugeShape
+  size: number
+  percent: number | null
+  innerPercent: number | null
+}) {
+  const sheenId = useId()
+  const stroke = innerPercent === null ? m.ringStroke : m.ringStroke * 0.72
   // Strokes are centred on the gauge path like SwiftUI's, so the box gets a margin for them.
   const box = size + m.ringMargin * 2
   const path = gaugePath(shape, box, size)
-  // The arc is trimmed by a dash pattern over a normalized path length, which is the one
-  // measure a circle and a squircle share.
-  const amount = percent === null ? 0 : Math.min(1, Math.max(0, percent / 100))
+  const rings = [{ path, percent }]
+  if (innerPercent !== null) {
+    const inset = stroke + 2 * m.scale
+    rings.push({ path: gaugePath(shape, box, size - 2 * inset), percent: innerPercent })
+  }
   return (
     <svg className="dock-ring" width={box} height={box} viewBox={`0 0 ${box} ${box}`} aria-hidden="true">
       <defs>
-        <linearGradient id="dock-ring-sheen" x1="0" y1="0" x2="1" y2="1">
+        <linearGradient id={sheenId} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#fff" stopOpacity="0.16" />
           <stop offset="0.5" stopColor="#fff" stopOpacity="0.07" />
           <stop offset="1" stopColor="#fff" stopOpacity="0.12" />
         </linearGradient>
       </defs>
-      <path d={path} fill="none" stroke="rgba(0,0,0,0.74)" strokeWidth={stroke + 2 * m.scale} />
-      <path d={path} fill="none" stroke="url(#dock-ring-sheen)" strokeWidth={stroke + 0.6 * m.scale} />
-      {percent === null ? (
-        <path d={path} fill="none" stroke="rgba(255,255,255,0.24)" strokeWidth={2 * m.scale} strokeDasharray={`${3 * m.scale} ${4 * m.scale}`} />
-      ) : (
-        <path
-          d={path}
-          fill="none"
-          stroke={RING_COLORS[severity(percent)]}
-          strokeWidth={stroke}
-          strokeLinecap="round"
-          pathLength={100}
-          strokeDasharray={`${(amount * 100).toFixed(2)} 100`}
-          className="dock-ring-arc"
-        />
-      )}
+      {rings.map((ring, index) => (
+        <g key={index}>
+          <path d={ring.path} fill="none" stroke="rgba(0,0,0,0.74)" strokeWidth={stroke + 2 * m.scale} />
+          <path d={ring.path} fill="none" stroke={`url(#${sheenId})`} strokeWidth={stroke + 0.6 * m.scale} />
+          {ring.percent === null ? (
+            <path d={ring.path} fill="none" stroke="rgba(255,255,255,0.24)" strokeWidth={2 * m.scale} strokeDasharray={`${3 * m.scale} ${4 * m.scale}`} />
+          ) : (
+            <path
+              d={ring.path}
+              fill="none"
+              stroke={RING_COLORS[severity(ring.percent)]}
+              strokeWidth={stroke}
+              strokeLinecap={ring.percent === 0 ? 'butt' : 'round'}
+              pathLength={100}
+              strokeDasharray={`${ring.percent} 100`}
+              className="dock-ring-arc"
+            />
+          )}
+        </g>
+      ))}
     </svg>
   )
 }
@@ -270,10 +284,16 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onE
     const timer = window.setInterval(() => setNow(Date.now()), 60_000)
     return () => window.clearInterval(timer)
   }, [fetchedAt])
-  const gauge = gaugeFor(provider.available ? provider.windows : [], fetchedAt, now)
-  const percent = gauge.kind === 'unknown' ? null : pct(gauge.window.usedPct)
+  const windows = provider.available ? provider.windows : []
+  const gauge = gaugeFor(windows, fetchedAt, now)
+  const pair = dockWindowPair(windows, gauge, now)
+  const percent = gauge.kind === 'unknown' ? null : pct((pair?.[0] ?? gauge.window).usedPct)
+  const inner = pair ? pct(pair[1].usedPct) : null
   const sev = percent === null ? null : severity(percent)
-  const reset = showResetLine && !provider.caption ? resetLine(gauge, now) : null
+  const reset = showResetLine && !provider.caption
+    ? (pair ? pairResetLine(pair, now) : resetLine(gauge, now))
+    : null
+  const description = pair?.map(row => `${row.label}: ${pct(row.usedPct)}% used`).join(', ')
   return (
     <button
       type="button"
@@ -283,15 +303,24 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onE
       onMouseLeave={onLeave}
       onClick={onClick}
       aria-label={`${provider.name} usage`}
+      aria-description={description}
     >
       <span className="dock-gauge">
-        <Ring m={m} shape={shape} percent={percent} />
+        <Ring m={m} shape={shape} size={m.ringSize} percent={percent} innerPercent={inner} />
         <span className={`dock-glyph${loading ? ' is-loading' : ''}`}>
-          <ProviderGlyph id={provider.baseId ?? provider.id} size={m.providerIconSize} />
+          <ProviderGlyph id={provider.baseId ?? provider.id} size={pair ? Math.round(m.providerIconSize * 0.875) : m.providerIconSize} />
         </span>
         {provider.error ? <span className="dock-row-alert" /> : null}
       </span>
-      <span className={`dock-pct${sev ? ` is-${sev}` : ' is-empty'}`}>{gaugeLabel(gauge, now)}</span>
+      {pair && inner !== null ? (
+        <span className="dock-pct-pair">
+          <span className={`dock-pct is-${sev}`}>{percent}%</span>
+          <span aria-hidden="true">·</span>
+          <span className={`dock-pct is-${severity(inner)}`}>{inner}%</span>
+        </span>
+      ) : (
+        <span className={`dock-pct${sev ? ` is-${sev}` : ' is-empty'}`}>{gaugeLabel(gauge, now)}</span>
+      )}
       {/* Two Claude rings are told apart by their captions and nothing else. */}
       {provider.caption || showResetLine ? (
         <span className={`dock-row-caption${showResetLine ? ' is-tight' : ''}${reset?.runsOut ? ' is-danger' : ''}`}>

@@ -165,6 +165,17 @@
   color: var(--dock-text);
 }
 
+.dock-pct-pair {
+  display: flex;
+  align-items: center;
+  gap: 0.18em;
+  color: rgba(250, 242, 230, 0.62);
+  font-size: calc(var(--dock-pct-size) * 0.8);
+  white-space: nowrap;
+}
+
+.dock-pct-pair .dock-pct { font-size: inherit; }
+
 .dock-pct.is-empty { color: rgba(250, 242, 230, 0.72); }
 .dock-pct.is-warning { color: var(--dock-yellow); }
 .dock-pct.is-critical { color: var(--dock-orange); }

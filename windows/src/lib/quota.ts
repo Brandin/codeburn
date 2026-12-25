@@ -14,6 +14,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import { windowSecondsForLabel } from './plan'
 import { subscribeSettings } from './appSettings'
 import { MS_PER_DAY, clockLabel } from './dates'
 
@@ -51,7 +52,7 @@ export type Gauge =
 
 // The CLI names Codex's allowance "Monthly usage limit · 1 / 2 credits · limit reached".
 const PERIOD =
-  /week|month|hour|daily|minute|rate limit|-(day|min)$|^[\d.,]+ \/ [\d.,]+ credits$|^limit reached$/i
+  /week|month|hour|daily|minute|rate limit|^\d+(?:\.\d+)?\s*(?:mo|[smhdw])$|-(day|min)$|^[\d.,]+ \/ [\d.,]+ credits$|^limit reached$/i
 /// Pools that pay for work past a full "Monthly".
 const POOLS = ['Auto', 'API', 'On-demand', 'Team pool', 'Team on-demand']
 
@@ -97,6 +98,40 @@ export function gaugeFor(windows: QuotaWindow[], fetchedAt: number | null, now =
   }
   const until = (gauge: Gauge) => (gauge.kind === 'full' ? gauge.until ?? Infinity : -Infinity)
   return waits.reduce((first, wait) => (until(wait) < until(first) ? wait : first))
+}
+
+// The rail has one slot per provider. Let the native wait, stale reading
+// or single gauge take precedence whenever a pair would be misleading.
+export function dockWindowPair(windows: QuotaWindow[], gauge: Gauge, now: number): [QuotaWindow, QuotaWindow] | null {
+  if (gauge.kind !== 'window') return null
+  const scope = scopeOf(gauge.window)
+  let short: QuotaWindow | undefined
+  let long: QuotaWindow | undefined
+  let min = Infinity
+  let max = 0
+  for (const row of windows) {
+    if (scopeOf(row) !== scope || !Number.isFinite(row.usedPct)) continue
+    const seconds = windowSecondsForLabel(row.label)
+    if (!seconds) continue
+    if (row.usedPct >= 100 || Date.parse(row.resetsAt ?? '') <= now) return null
+    if (seconds < min) { min = seconds; short = row }
+    if (seconds > max) { max = seconds; long = row }
+  }
+  return short && long && min < max ? [short, long] : null
+}
+
+// Keep forecast warnings legible even when two countdowns share a line.
+export function pairResetLine(pair: [QuotaWindow, QuotaWindow], now: number) {
+  const lines = pair.map(window => resetLine({ kind: 'window', window }, now))
+  const [short, long] = lines
+  if (short?.runsOut && long?.runsOut) {
+    return Date.parse(pair[0].runsOutAt!) <= Date.parse(pair[1].runsOutAt!) ? short : long
+  }
+  if (short?.runsOut) return short
+  if (long?.runsOut) return long
+  if (!lines.some(Boolean)) return null
+  const labels = pair.map((row, i) => lines[i] ? waitLabel(Date.parse(row.resetsAt!) - now) : '--')
+  return { text: labels.join(' \u00b7 '), runsOut: false }
 }
 
 export function gaugeLabel(gauge: Gauge, now = Date.now()): string {
