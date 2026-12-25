@@ -11,6 +11,10 @@ import { aggregateSessions } from '../src/sessions-report.js'
 import { aggregateModels } from '../src/models-report.js'
 import { excludeAggregateOnlyProjects as excludeAggregateOnly, excludesAggregateOnlyProviders as excludesAggregateOnly, aggregateOnlyCostUSD as aggregateOnlyCost } from '../src/parser.js'
 import type { ProjectSummary } from '../src/types.js'
+import { providerTabs } from '../windows/src/components/AgentTabStrip'
+
+vi.mock('../windows/src/lib/quota', () => ({}))
+vi.mock('../windows/src/components/QuotaPopover', () => ({}))
 
 // The gateway reports one aggregate row per day+model: $12.34 of spend that the
 // local tools pointed at the gateway already recorded themselves. Counting both
@@ -169,6 +173,9 @@ describe('vercel-gateway: daily aggregates are shown but not totalled', () => {
     const row = payload.current.providerDetails!.find(p => p.id === 'vercel-gateway')!
     expect(row.cost).toBeCloseTo(GATEWAY_COST, 10)
     expect(row.excludedFromTotal).toBe(true)
+    const tabs = providerTabs(payload)
+    expect(tabs[0]!.cost).toBe(0)
+    expect(tabs.find(tab => tab.id === 'vercel-gateway')!.cost).toBeCloseTo(GATEWAY_COST, 10)
     // The legacy providers map keeps the provider too: it is real spend.
     expect(payload.current.providers['vercel ai gateway']).toBeCloseTo(GATEWAY_COST, 10)
     // Nothing derived from the day may smuggle it back in.
@@ -189,6 +196,7 @@ describe('vercel-gateway: daily aggregates are shown but not totalled', () => {
     const row = payload.current.providerDetails!.find(p => p.id === 'vercel-gateway')!
     expect(row.cost).toBeCloseTo(GATEWAY_COST, 10)
     expect(row.excludedFromTotal).toBeUndefined()
+    expect(providerTabs(payload)[0]!.cost).toBeCloseTo(GATEWAY_COST, 10)
 
     const durable = await buildDurablePeriod(getDateRange('today'), opts)
     expect(durable.excludedGateway.costUSD).toBe(0)
@@ -212,6 +220,20 @@ describe('vercel-gateway: daily aggregates are shown but not totalled', () => {
       .filter(p => !p.excludedFromTotal)
       .reduce((sum, p) => sum + p.cost, 0)
     expect(counted).toBeCloseTo(payload.current.cost, 8)
+    const tabs = providerTabs(payload)
+    expect(tabs[0]!.cost).toBeCloseTo(payload.current.cost, 8)
+    expect(tabs.find(tab => tab.id === 'vercel-gateway')!.excludedFromTotal).toBe(true)
+  })
+
+  it('leaves excluded estimates on the provider tab alone', async () => {
+    corpus = [gatewayProject(), localProject()]
+    const payload = await buildMenubarPayloadForRange(getDateRange('today'), opts)
+    for (const row of payload.current.providerDetails!) {
+      row.estimatedCostUSD = row.id === 'vercel-gateway' ? GATEWAY_COST : 0.25
+    }
+    const tabs = providerTabs(payload)
+    expect(tabs[0]!.estimatedCostUSD).toBe(0.25)
+    expect(tabs.find(tab => tab.id === 'vercel-gateway')!.estimatedCostUSD).toBe(GATEWAY_COST)
   })
 
   it('leaves --provider vercel-gateway reporting the full amount', async () => {

@@ -1,5 +1,6 @@
 import type { CombinedUsage, CursorSyncStatus, MenubarPayload } from '../lib/payload'
 import type { CurrencyState } from '../lib/currency'
+import { headlineEstimatedUSD } from '../lib/providerDetails'
 import { formatCurrency, formatTokens, isEstimatedCost } from '../lib/currency'
 import { prettyDate, relativePast, todayKey } from '../lib/dates'
 import { SectionCaption } from './CollapsibleSection'
@@ -53,7 +54,7 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
   const isTokenMetric = metric === 'tokens' || metric === 'totalTokens'
   const shownCost = formatCurrency(cost, currency)
   // The combined aggregate carries no estimated split, so it is never marked.
-  const estimated = !totals && isEstimatedCost(cost, (payload?.current.providerDetails ?? []).reduce((sum, d) => sum + (d.estimatedCostUSD ?? 0), 0), shownCost)
+  const estimated = !totals && isEstimatedCost(cost, headlineEstimatedUSD(payload?.current.providerDetails), shownCost)
   const headline = isTokenMetric
     ? `${formatTokens(inputTokens + outputTokens)} tok`
     : `${estimated ? '~' : ''}${shownCost}`

@@ -47,6 +47,8 @@ export type MenubarPayload = {
       cost: number
       calls?: number
       hasUsage?: boolean
+      /// The CLI reports this spend separately from the headline total.
+      excludedFromTotal?: boolean
       sessions?: number
       sessionCountBasis?: 'identity' | 'partial'
       estimatedCostUSD?: number
