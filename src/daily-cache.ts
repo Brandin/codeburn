@@ -1827,10 +1827,17 @@ function platformShares(slice: ProviderDaySlice): Map<string, AccountDaySlice> {
   return new Map(entries)
 }
 
-// Costs and Usage are independent reads. Keep every usage counter, but only
-// the new bill's dollars, including lines with no matching usage model.
-function withBilledCosts<T extends { cost: number }>(usage?: Record<string, T>, bill?: Record<string, T>): Record<string, T> {
-  const rows = { ...bill }
+// A cached bill can include counters from an older Usage response. Keep
+// unmatched charges, but count requests and tokens only from the chosen Usage.
+function withBilledCosts<T extends { cost: number }>(
+  usage: Record<string, T> | undefined,
+  bill: Record<string, T> | undefined,
+  empty: T,
+): Record<string, T> {
+  const rows: Record<string, T> = {}
+  for (const [name, stats] of Object.entries(bill ?? {})) {
+    setOwn(rows, name, { ...stats, ...empty, cost: stats.cost })
+  }
   for (const [name, stats] of Object.entries(usage ?? {})) {
     const cost = Object.hasOwn(rows, name) ? rows[name]!.cost : 0
     setOwn(rows, name, { ...stats, cost })
@@ -1838,20 +1845,23 @@ function withBilledCosts<T extends { cost: number }>(usage?: Record<string, T>, 
   return rows
 }
 
-function platformBillWithUsage(usage: AccountDaySlice, bill: AccountDaySlice): AccountDaySlice {
-  const merged = { ...usage, cost: bill.cost, platformAliases: bill.platformAliases }
+function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice): AccountDaySlice {
+  const [usage, bill] = current.estimateOnly ? [current, prior] : [prior, current]
+  const merged = { ...usage, cost: bill.cost, platformAliases: current.platformAliases }
   delete merged.estimateOnly
-  merged.models = withBilledCosts(usage.models, bill.models)
+  merged.models = withBilledCosts(usage.models, bill.models, emptyModelStats())
   creditCarriedRemainder(merged, merged.models)
-  merged.categories = withBilledCosts(usage.categories, bill.categories)
+  merged.categories = withBilledCosts(usage.categories, bill.categories, {
+    turns: 0, cost: 0, savingsUSD: 0, editTurns: 0, oneShotTurns: 0,
+  })
   // Each key has one project. Its label can change when a key is added
   // or another key starts representing the same organization.
-  const projects = Object.entries(bill.projects ?? {})
+  const projects = Object.entries(current.projects ?? {})
   if (projects.length === 1) {
     const [name, project] = projects[0]!
-    merged.projects = { [name]: { ...project, calls: usage.calls, sessions: usage.sessions, savingsUSD: usage.savingsUSD } }
+    merged.projects = { [name]: { ...project, cost: bill.cost, calls: usage.calls, sessions: usage.sessions, savingsUSD: usage.savingsUSD } }
   } else {
-    merged.projects = withBilledCosts(usage.projects, bill.projects)
+    merged.projects = withBilledCosts(usage.projects, bill.projects, { calls: 0, cost: 0, savingsUSD: 0, sessions: 0 })
   }
   return merged
 }
@@ -1887,16 +1897,17 @@ export function reconcilePlatformSlice(cached: ProviderDaySlice, fresh: Provider
   let repriced = false
   for (const [key, prior] of previous) {
     const current = selected.get(key)
-    if (current?.platformCostsOnly && !current.estimateOnly && current.calls === 0
-      && (prior.calls > 0 || TOKEN_KEYS.some(k => prior[k] > 0))) {
+    // Either endpoint can fail independently. More requests improve Usage
+    // coverage, but only a successful Costs read can replace a bill.
+    const costsOnly = current?.platformCostsOnly && !current.estimateOnly && current.calls === 0
+      && (prior.calls > 0 || TOKEN_KEYS.some(k => prior[k] > 0))
+    const lostBill = current?.estimateOnly && !prior.estimateOnly
+    if (costsOnly || (lostBill && current.calls > prior.calls)) {
       selected.set(key, platformBillWithUsage(prior, current))
       repriced = true
       continue
     }
-    // A failed Costs request can leave a complete Usage response. Pricing
-    // those same requests locally cannot correct a bill already received.
-    const lostBill = current?.estimateOnly && !prior.estimateOnly
-    if (current && (current.calls > prior.calls || (current.calls === prior.calls && !lostBill))) continue
+    if (current && !lostBill && current.calls >= prior.calls) continue
     selected.set(key, current?.platformAliases ? { ...prior, platformAliases: current.platformAliases } : prior)
     retained++
   }

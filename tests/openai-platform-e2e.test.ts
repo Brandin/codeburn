@@ -210,7 +210,69 @@ describe('openai-platform end to end', () => {
       refresh()
       expect((await report('openai-platform')).current).toMatchObject({ cost: cost + 1, ...counters })
       expect((await report('openai-platform', 'personal')).current).toMatchObject({ cost, ...counters })
+      usageRows = [{ ...usage[0]!, num_model_requests: 4, input_tokens: 1200 }]
+      refresh()
+      expect((await report('openai-platform', 'personal')).current).toMatchObject({ cost, calls: 4, inputTokens: 1200 })
     }
+  })
+
+  it('keeps the sealed bill when Usage grows without Costs, then accepts a corrected bill', async () => {
+    const date = '2026-10-26'
+    let bill: number | null = 14
+    let requests = 100
+    stubHistoricalDay('growing-usage', (key, costs) => {
+      if (key === BUSINESS_KEY) return costs ? [{ line_item: 'File storage', amount: { value: 5 } }] : []
+      if (costs) return bill === null ? null : [
+        { line_item: 'gpt-4o, input', amount: { value: bill } },
+        { line_item: 'File storage', amount: { value: 2 } },
+        { line_item: 'Storage credit', amount: { value: -1 } },
+      ]
+      return requests === 100
+        ? [{ model: 'gpt-4o', num_model_requests: 100, input_tokens: 1000 }]
+        : [{ model: 'gpt-4.1', num_model_requests: requests, input_tokens: 1500, input_cached_tokens: 300, output_tokens: 50 }]
+    })
+    expect((await report('all')).current).toMatchObject({ cost: 20, calls: 100, inputTokens: 1000 })
+
+    bill = null
+    requests = 101
+    refresh()
+    const counters = { calls: 101, inputTokens: 1200, cacheReadTokens: 300, outputTokens: 50 }
+    const combined = await report('all')
+    expect(combined.current).toMatchObject({ cost: 20, ...counters })
+    expect(combined.periodTotals?.week).toMatchObject({ cost: 20, ...counters })
+    expect(combined.history.daily.find(d => d.date === date)).toMatchObject({ cost: 20, ...counters })
+    expect((await report('openai-platform')).current).toMatchObject({ cost: 20, ...counters })
+    expect((await report('openai-platform', 'business')).current).toMatchObject({ cost: 5, calls: 0 })
+    const personal = await report('openai-platform', 'personal')
+    expect(personal.current).toMatchObject({ cost: 15, ...counters })
+    expect(personal.current.topModels).toMatchObject([
+      { name: 'GPT-4o', cost: 14, calls: 0, inputTokens: 0 },
+      { name: 'File storage', cost: 2, calls: 0 },
+      { name: 'GPT-4.1', cost: 0, ...counters },
+      { name: 'Storage credit', cost: -1, calls: 0 },
+    ])
+    expect(personal.current.topProjects).toMatchObject([{ cost: 15, sessions: 1 }])
+    expect(personal.current.topActivities).toMatchObject([{ cost: 15, turns: 1 }])
+
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    refresh()
+    await report('all')
+    const sealed = (await loadDailyCache()).days.find(d => d.date === date)!
+    expect(sealed).toMatchObject({ cost: 20, ...counters })
+    const share = sealed.providers['openai-platform']!.accounts!.personal!
+    expect(share).toMatchObject({ cost: 15, ...counters })
+    expect(share.estimateOnly).toBeUndefined()
+    expect(share.models?.['GPT-4o']).toMatchObject({ cost: 14, calls: 0, inputTokens: 0 })
+    expect(Object.values(share.projects!)).toMatchObject([{ cost: 15, calls: 101, sessions: 1 }])
+
+    requests = 30
+    refresh()
+    expect((await report('openai-platform', 'personal')).current).toMatchObject({ cost: 15, ...counters })
+    requests = 101
+    bill = 8
+    refresh()
+    expect((await report('all')).current).toMatchObject({ cost: 14, ...counters })
+    expect((await report('openai-platform', 'personal')).current).toMatchObject({ cost: 9, ...counters })
   })
 
   it('updates a sealed estimate from Costs alone without losing Usage, including on a later reseal', async () => {
