@@ -4,6 +4,8 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
 
+import { buildWeeks, computeStats } from '../windows/src/components/CalendarInsight'
+import { computeHistoryStats } from '../windows/src/lib/history'
 import {
   ACCESS_DENIED_MESSAGE,
   ESTIMATE_MAX_PCT,
@@ -86,6 +88,22 @@ function quota(accounts: PlatformAccount[]): QuotaState {
     fetchedAt: Date.now(),
   }
 }
+
+describe('OpenAI Platform billing history', () => {
+  it('includes a storage credit in the calendar total without extending the activity streak', () => {
+    const now = new Date(2026, 11, 22, 12)
+    const noUsage = { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+    const days = [
+      { ...noUsage, date: '2026-12-21', cost: 10 },
+      { ...noUsage, date: '2026-12-22', cost: -2 },
+    ]
+    const calendar = computeStats(buildWeeks(days, 1, now))
+    expect(calendar).toMatchObject({ total: 8, activeDays: 1, avgActive: 10, streak: 0 })
+    expect(calendar.total).toBe(computeHistoryStats(days, now).weekTotal)
+    const credit = account({ id: 'business', label: 'Business', spend: { monthToDateUsd: calendar.total, todayUsd: -2 } })
+    expect(spendLine(credit)).toBe('$8.00 this month · -$2.00 today')
+  })
+})
 
 describe('OpenAI Platform rings', () => {
   it('never draws an estimate as used up', () => {
