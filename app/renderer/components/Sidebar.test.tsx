@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 
+import { version as appVersion } from '../../package.json'
 import { Sidebar } from './Sidebar'
 
 // The preload bridge is read once at module load, so the switches need it mocked rather than
@@ -93,7 +94,7 @@ describe('Sidebar', () => {
     const { container } = render(<Sidebar active="overview" onNavigate={() => {}} />)
 
     const about = screen.getByRole('link', { name: /About/ })
-    expect(about).toHaveTextContent(/^Aboutv\d+\.\d+\.\d+$/)
+    expect(about.textContent).toBe(`Aboutv${appVersion}`)
     expect(container.querySelector('.foot .social')).toBeNull()
 
     fireEvent.click(about)
