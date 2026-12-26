@@ -926,7 +926,7 @@ function withRefetchedProviderSlices(
       byDate ??= new Map(days.map(d => [d.date, d]))
       const cached = byDate.get(live.date)
       const cachedSlice = cached && Object.hasOwn(cached.providers, provider) ? cached.providers[provider]! : undefined
-      if (cachedSlice && slice.calls < cachedSlice.calls) continue
+      if (cachedSlice === slice || (cachedSlice && slice.calls < cachedSlice.calls)) continue
       byDate.set(live.date, cached ? withProviderSlice(cached, provider, slice) : sliceDayToProvider(live, provider))
     }
   }
@@ -2221,7 +2221,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // so its $0 never reads as an idle org.
   const platformRow = providers.find(p => p.name === 'openai-platform')
   if (platformRow) {
-    const issues = openAIPlatformIssues(account ? { accountId: account } : {})
+    const issues = openAIPlatformIssues().filter(issue => !accountMatches || accountMatches(issue.accountId))
     if (issues.length > 0) platformRow.issues = issues
   }
 
@@ -2259,7 +2259,10 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     dailyHistory = dailyEntriesToHistory(aggregateProjectsIntoDays(historyProjects))
   } else if (isAllProviders) {
     const todayDays = (await getTodayAllDays()).filter(d => d.date === todayStr)
-    const fullHistory = excludeAggregateOnlyFromDays([...allCacheDays, ...todayDays], pf)
+    // The headline already reconciled the fetched bills. Replace just those
+    // slices in history, then apply exclusions once to the whole day.
+    const historicalDays = withRefetchedProviderSlices(allCacheDays, cacheDaysForPeriod ?? [], historyStartStr, yesterdayStr, null)
+    const fullHistory = excludeAggregateOnlyFromDays([...historicalDays, ...todayDays], pf)
     dailyHistory = dailyEntriesToHistory(fullHistory)
   } else {
     const freshHistory = [...(scanDays ?? aggregateProjectsIntoDays(scanProjects)), ...(todayAllDays ?? [])]

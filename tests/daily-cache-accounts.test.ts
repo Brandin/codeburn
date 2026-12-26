@@ -36,7 +36,7 @@ function call(timestamp: string, costUSD: number, provider: string, account?: st
       cachedInputTokens: 0, reasoningTokens: 0, webSearchRequests: 0,
     },
     costUSD,
-    tools: [], mcpTools: [], skills: [], hasAgentSpawn: false, hasPlanMode: false,
+    tools: [], mcpTools: [], skills: [], subagentTypes: [], hasAgentSpawn: false, hasPlanMode: false,
     speed: 'standard', timestamp, bashCommands: [],
     deduplicationKey: `dk-${timestamp}-${costUSD}-${account ?? 'none'}`,
     ...(account ? { account } : {}),
@@ -48,7 +48,7 @@ function session(id: string, calls: ParsedApiCall[], project = 'p'): SessionSumm
   return {
     sessionId: id, project, firstTimestamp: calls[0]!.timestamp, lastTimestamp: calls.at(-1)!.timestamp,
     totalCostUSD: calls.reduce((s, c) => s + c.costUSD, 0), totalSavingsUSD: 0,
-    totalInputTokens: 0, totalOutputTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0,
+    totalInputTokens: 0, totalOutputTokens: 0, totalReasoningTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0,
     apiCalls: calls.length,
     turns: calls.map(c => ({ userMessage: 'go', timestamp: c.timestamp, sessionId: id, category: 'coding' as const, retries: 0, hasEdits: false, assistantCalls: [c] })),
     modelBreakdown: {}, toolBreakdown: {}, mcpBreakdown: {}, bashBreakdown: {},
@@ -60,6 +60,7 @@ function project(sessions: SessionSummary[], name = 'p'): ProjectSummary {
   return {
     project: name, projectPath: `/work/${name}`, sessions,
     totalCostUSD: sessions.reduce((s, x) => s + x.totalCostUSD, 0),
+    totalSavingsUSD: 0, totalProxiedCostUSD: 0,
     totalApiCalls: sessions.reduce((s, x) => s + x.apiCalls, 0),
   }
 }
@@ -252,16 +253,17 @@ describe('day merges carry the split with its slice', () => {
 })
 
 describe('daily cache version for the account split', () => {
-  // Old split-free caches and the published 0.9.29 cache must both be re-derived.
-  it.each([76, 77, 103, 114])('re-derives a v%i day to pick up the split and carries days without sources', async previous => {
+  // v115 can already have an account split, but the wrong login owned the calls.
+  it.each([76, 77, 103, 114, 115])('re-derives a v%i day to pick up the split and carries days without sources', async previous => {
     const settled = daysAgo(10)
     const gone = daysAgo(12)
+    const stale = previous === 115 ? { [PERSONAL]: share(5, 3) } : undefined
     await writeFile(join(cacheRoot, `daily-cache.v${previous}.json`), JSON.stringify({
       version: previous,
       savingsConfigHash: 'cfg',
       tzKey: currentTzKey(),
       lastComputedDate: daysAgo(1),
-      days: [dayOf(settled, { codex: slice(5, 3) }), dayOf(gone, { codex: slice(7, 4) })],
+      days: [dayOf(settled, { codex: slice(5, 3, stale) }), dayOf(gone, { codex: slice(7, 4) })],
       complete: true,
       watermarkTrusted: true,
     }))
@@ -287,7 +289,7 @@ describe('daily cache version for the account split', () => {
       days: [dayOf(daysAgo(10), { codex: slice(5, 3) })], complete: true, watermarkTrusted: true,
     }))
     const loaded = await loadDailyCache()
-    expect(loaded.version).toBe(115)
+    expect(loaded.version).toBe(116)
     expect(loaded.complete).toBe(false)
     expect(loaded.days[0]!.carried).toBe(true)
   })
@@ -300,7 +302,7 @@ describe('daily cache version for the account split', () => {
       days: [dayOf(date, { codex: slice(5, 3, accounts) })], complete: true, watermarkTrusted: true,
     }))
     const hydrated = await ensureCacheHydrated(async () => [], () => [], 'cfg', () => true)
-    expect(hydrated.version).toBe(115)
+    expect(hydrated.version).toBe(116)
     expect(hydrated.days.find(day => day.date === date)?.providers.codex).toMatchObject({ cost: 5, calls: 3, accounts })
   })
 })

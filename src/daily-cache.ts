@@ -550,7 +550,9 @@ import type { DateRange, ProjectSummary } from './types.js'
 // usage apart. Totals and calls are unchanged, so no
 // PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed: surviving days re-derive
 // to pick the split up, carried days keep none and report it as unattributed.
-export const DAILY_CACHE_VERSION = 115
+// v116: rebuild sealed account splits after correcting Codex attribution.
+// Call counts are unchanged. Keep days whose sources are gone.
+export const DAILY_CACHE_VERSION = 116
 const MIN_SUPPORTED_VERSION = 28
 
 /// Providers whose per-day CALL COUNT means something different at

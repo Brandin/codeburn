@@ -34,7 +34,7 @@ const LOCAL_MODEL = 'gpt-4o'
 const ts = new Date().toISOString()
 const emptyCat = { turns: 0, costUSD: 0, savingsUSD: 0, retries: 0, editTurns: 0, oneShotTurns: 0 }
 
-type CallOpts = { requestCount?: number; account?: string }
+type CallOpts = { requestCount?: number; account?: string; timestamp?: string }
 
 function modelFor(provider: string): string {
   if (provider === 'openai-platform') return PLATFORM_MODEL
@@ -63,7 +63,7 @@ function makeCall(provider: string, costUSD: number, key: string, opts: CallOpts
     hasAgentSpawn: false,
     hasPlanMode: false,
     speed: 'standard' as const,
-    timestamp: ts,
+    timestamp: opts.timestamp ?? ts,
     bashCommands: [],
     deduplicationKey: key,
     ...(opts.requestCount != null ? { requestCount: opts.requestCount } : {}),
@@ -79,8 +79,8 @@ function makeProject(provider: string, project: string, costUSD: number, key: st
     sessions: [{
       sessionId: `${key}-sess`,
       project,
-      firstTimestamp: ts,
-      lastTimestamp: ts,
+      firstTimestamp: opts.timestamp ?? ts,
+      lastTimestamp: opts.timestamp ?? ts,
       totalCostUSD: costUSD,
       totalSavingsUSD: 0,
       totalInputTokens: 1000,
@@ -90,7 +90,7 @@ function makeProject(provider: string, project: string, costUSD: number, key: st
       apiCalls: calls,
       turns: [{
         userMessage: '',
-        timestamp: ts,
+        timestamp: opts.timestamp ?? ts,
         sessionId: `${key}-sess`,
         category: 'coding',
         retries: 0,
@@ -209,6 +209,7 @@ beforeAll(async () => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   setIncludeGatewayInTotals(false)
   setIncludeOpenAIPlatformInTotals(false)
   resetProviderAccountResolvers()
@@ -301,6 +302,36 @@ describe('openai-platform: org usage is shown but not totalled', () => {
     } finally {
       globalThis.fetch = originalFetch
     }
+  })
+
+  it('updates sealed history with the same backfill and corrected bill as the monthly headline', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-30T15:00:00Z'))
+    const bill = (day: number, cost: number, requestCount = 4) => makeProject(
+      'openai-platform', 'OpenAI Platform', cost, `bill-${day}`,
+      { timestamp: `2026-10-${day}T12:00:00Z`, requestCount, account: 'default' },
+    )
+    cachedDays = [
+      ...aggregateProjectsIntoDays([localProject(), gatewayProject()], () => '2026-10-21'),
+      ...aggregateProjectsIntoDays([bill(22, 1), bill(23, 7, 8)]),
+    ]
+    // Missing date, new slice on an existing date, corrected estimate, then
+    // a partial fetch that cannot replace the richer cached bill.
+    corpus = [bill(20, 2), bill(21, 3), bill(22, 5), bill(23, 4)]
+    const month = getDateRange('month')
+    const excluded = await buildMenubarPayloadForRange(month, opts)
+    expect(excluded.current.cost).toBeCloseTo(LOCAL_COST)
+    expect(excluded.history.daily.reduce((sum, day) => sum + day.cost, 0)).toBeCloseTo(LOCAL_COST)
+
+    setIncludeOpenAIPlatformInTotals(true)
+    const included = await buildMenubarPayloadForRange(month, opts)
+    expect(included.current.cost).toBeCloseTo(LOCAL_COST + 17)
+    expect(included.history.daily.filter(d => d.cost > 0).map(d => [d.date, d.cost, d.calls])).toEqual([
+      ['2026-10-20', 2, 4],
+      ['2026-10-21', LOCAL_COST + 3, 5],
+      ['2026-10-22', 5, 4],
+      ['2026-10-23', 7, 8],
+    ])
   })
 
   it('labels its overview row and footnote, and keeps By tool shares at 100%', async () => {

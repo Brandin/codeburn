@@ -88,6 +88,18 @@ afterEach(() => {
 })
 
 describe('openai-platform issues in the menubar payload', () => {
+  it.each(['MY-ORG', 'My Org'])('shows only the refused account selected by %s', async account => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    process.env['OPENAI_ADMIN_KEY_MY_ORG'] = BUSINESS_KEY
+    process.env['OPENAI_ADMIN_KEY_OTHER'] = 'sk-proj-fixture-unrecognized'
+    const payload = await buildMenubarPayloadForRange(getDateRange('week'), {
+      provider: 'openai-platform', account, optimize: false, timeline: false,
+    })
+    expect(payload.current.providerDetails![0]!.issues).toEqual([
+      { accountId: 'my-org', label: 'My Org', kind: 'accessDenied', message: OPENAI_PLATFORM_ACCESS_DENIED },
+    ])
+  })
+
   it('names the refused key on the provider row, with no key material', async () => {
     const payload = await buildMenubarPayloadForRange(getDateRange('week'), { provider: 'all', optimize: false, timeline: false })
     const row = payload.current.providerDetails!.find(p => p.id === 'openai-platform')!

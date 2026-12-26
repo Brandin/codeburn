@@ -378,12 +378,27 @@ describe('OpenAI Platform quota against a stubbed Admin API', () => {
     process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
     stub({ [PERSONAL_KEY]: org(() => json(MISSING_SCOPES, 403)) })
     const [denied] = await collectOpenAIPlatformAccounts()
+    expect(denied!.limitUnread).toBe(true)
     expect(denied!.notes).toContain(spendLimitStatusNote(403))
 
     clearOpenAIPlatformState()
     stub({ [PERSONAL_KEY]: org(() => json({ error: { message: 'Not found' } }, 404)) })
     const [none] = await collectOpenAIPlatformAccounts()
+    expect(none!.limitUnread).toBeUndefined()
     expect(none!.notes?.some(n => n.includes('spend limit'))).toBe(false)
+  })
+
+  it('identifies a duplicate bill in quota when only one key can read usage', async () => {
+    process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+    process.env['OPENAI_ADMIN_KEY_BUSINESS'] = PROJECT_KEY
+    const read = org(() => json({}, 404))
+    stub({
+      [PERSONAL_KEY]: read,
+      [PROJECT_KEY]: url => url.pathname.endsWith('/completions') ? json(MISSING_SCOPES, 403) : read(url),
+    })
+    const [personal, business] = await collectOpenAIPlatformAccounts()
+    expect(personal!.spend).toEqual({ monthToDateUsd: 5, todayUsd: 1 })
+    expect(business!.notes).toContain(sameOrgNote('Personal'))
   })
 
   it.each([

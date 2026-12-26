@@ -483,6 +483,28 @@ export function openAIPlatformSourcePath(key: Pick<OpenAIPlatformKey, 'id' | 'ke
   return `${SOURCE_PREFIX}/${key.id}/${key.keyHash}`
 }
 
+export type OpenAIPlatformOrgPrints = {
+  /** Both endpoints answered and at least one had data. */
+  orgPrint?: string
+  /** A nonempty bill, including every dated line item. */
+  costPrint?: string
+}
+
+/** When usage failed, an identical bill can identify a single complete
+ *  response. Never let a partial response join conflicting organizations. */
+export function resolveOpenAIPlatformOrgPrints(reads: readonly (OpenAIPlatformOrgPrints | null)[]): (string | undefined)[] {
+  const byBill = new Map<string, string | null>()
+  for (const read of reads) {
+    if (!read?.costPrint || !read.orgPrint) continue
+    const known = byBill.get(read.costPrint)
+    byBill.set(read.costPrint, known === undefined || known === read.orgPrint ? read.orgPrint : null)
+  }
+  return reads.map(read => {
+    if (!read?.costPrint || read.orgPrint) return read?.orgPrint
+    return byBill.get(read.costPrint) ?? undefined
+  })
+}
+
 // ── Fetch issues ───────────────────────────────────────────────────────
 
 /** A key whose usage fetch failed, for the providerDetails row. The message

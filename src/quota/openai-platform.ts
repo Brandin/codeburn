@@ -18,7 +18,7 @@
 // usage by hours), named in a note whenever it counts.
 
 import { readConfig } from '../config.js'
-import { getOpenAIPlatformKeys, readOpenAIPlatformKeyValue, type OpenAIPlatformKey } from '../providers/openai-platform-keys.js'
+import { getOpenAIPlatformKeys, readOpenAIPlatformKeyValue, resolveOpenAIPlatformOrgPrints, type OpenAIPlatformKey, type OpenAIPlatformOrgPrints } from '../providers/openai-platform-keys.js'
 import type { OpenAIPlatformDailySpend } from '../providers/openai-platform.js'
 import type { QuotaCommandWindow } from './index.js'
 
@@ -34,6 +34,8 @@ export type PlatformAccountReport = {
   ringKind?: 'spend-limit' | 'credits-estimate'
   spend: { monthToDateUsd: number; todayUsd: number } | null
   limit?: { thresholdUsd: number; enforcing: boolean }
+  /** Spend was available, but the limit lookup failed. */
+  limitUnread?: true
   credits?: { anchorUsd: number; asOf: string; spentSinceUsd: number; remainingUsd: number; expiresAt?: string }
   error?: string
   notes?: string[]
@@ -152,7 +154,10 @@ export function buildPlatformAccountReport(input: {
   const monthStart = `${today.slice(0, 7)}-01`
   const monthToDateUsd = sumDays(spend.byDay, monthStart, today)
   const todayUsd = sumDays(spend.byDay, today, today)
-  const connected = { ...base, available: true, connection: 'connected' as const, spend: { monthToDateUsd, todayUsd } }
+  const connected = {
+    ...base, available: true, connection: 'connected' as const, spend: { monthToDateUsd, todayUsd },
+    ...(!limit && limitNote ? { limitUnread: true as const } : {}),
+  }
   const estimated = spend.estimatedByDay ?? new Map<string, number>()
   const lagNotes = (from: string) => {
     const unbilled = sumDays(estimated, from, today)
@@ -265,7 +270,7 @@ const defaultDeps: PlatformQuotaDeps = {
   now: () => new Date(),
 }
 
-type AccountRead = { report: PlatformAccountReport; orgPrint?: string }
+type AccountRead = { report: PlatformAccountReport } & OpenAIPlatformOrgPrints
 
 async function readAccount(key: OpenAIPlatformKey, anchor: OpenAIPlatformBalanceAnchor | undefined, now: Date, deps: PlatformQuotaDeps): Promise<AccountRead> {
   const monthStart = `${now.toISOString().slice(0, 7)}-01`
@@ -279,7 +284,7 @@ async function readAccount(key: OpenAIPlatformKey, anchor: OpenAIPlatformBalance
   const unread = read && 'unread' in read ? read.unread : undefined
   const limit = read && !('unread' in read) ? read : null
   const report = buildPlatformAccountReport({ key, spend, limit, ...(unread ? { limitNote: unread } : {}), ...(anchor ? { anchor } : {}), now })
-  return { report, ...(spend.ok && spend.orgPrint ? { orgPrint: spend.orgPrint } : {}) }
+  return spend.ok ? { report, orgPrint: spend.orgPrint, costPrint: spend.costPrint } : { report }
 }
 
 /** Every configured key's report, personal/default first then by label (the
@@ -314,9 +319,12 @@ export async function collectOpenAIPlatformAccounts(opts: { timeoutMs?: number; 
   }))
   // Two different admin keys of one org answer the same org-wide pages: the
   // later account says so, as the usage rows count that org once.
+  const prints = resolveOpenAIPlatformOrgPrints(reads)
   return reads.map((read, i) => {
-    const first = read.orgPrint ? reads.slice(0, i).find(other => other.orgPrint === read.orgPrint) : undefined
-    if (!first) return read.report
+    const print = prints[i]
+    const firstIndex = print ? prints.indexOf(print) : i
+    if (firstIndex === i) return read.report
+    const first = reads[firstIndex]!
     return { ...read.report, notes: [sameOrgNote(first.report.label), ...(read.report.notes ?? [])] }
   })
 }

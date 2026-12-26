@@ -97,12 +97,32 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   globalThis.fetch = originalFetch
   setIncludeOpenAIPlatformInTotals(false)
   delete process.env['CODEBURN_WSL']
 })
 
 describe('openai-platform end to end', () => {
+  it('keeps today’s UTC bucket when the fetch finishes after the morning report cutoff', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-30T09:00:00Z'))
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    globalThis.fetch = async input => {
+      vi.setSystemTime(new Date('2026-10-30T09:00:02Z'))
+      const costs = new URL(String(input)).pathname.endsWith('/costs')
+      return Response.json(page(utcMidnightDaysAgo(0), costs
+        ? [{ line_item: 'gpt-4.1, input', amount: { value: 3, currency: 'usd' } }]
+        : [{ model: 'gpt-4.1', input_tokens: 1000, num_model_requests: 2 }]))
+    }
+
+    const payload = await buildMenubarPayloadForRange(getDateRange('today'), {
+      provider: 'openai-platform', optimize: false, timeline: false,
+    })
+    expect(payload.current).toMatchObject({ cost: 3, calls: 2 })
+    expect(payload.history.daily.find(d => d.date === '2026-10-30')).toMatchObject({ cost: 3, calls: 2 })
+  })
+
   it('parses one project per admin key, each call keyed by its key id', async () => {
     const projects = await parseAllSessions(getDateRange('week').range, 'openai-platform')
 

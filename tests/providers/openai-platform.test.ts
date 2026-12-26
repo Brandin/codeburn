@@ -11,6 +11,7 @@ import {
   errorBodyText,
   getOpenAIPlatformKeys,
   openAIPlatformEnvFingerprint,
+  openAIPlatformIssues,
   openAIPlatformRowTimestamp,
   openAIPlatformSourcePath,
   openaiPlatform,
@@ -627,6 +628,88 @@ describe('openai-platform provider', () => {
       ])
     })
 
+    it('recognizes the same bill and usage across result, bucket, property and page order', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve((url, init) => {
+        if (bearerOf(init) !== `Bearer ${BUSINESS_KEY}`) return fixtureHandler(url)
+        const pages = url.pathname.endsWith('/costs') ? COSTS : USAGE
+        const data = pages.flatMap(p => p.data!).reverse().map(bucket => ({
+          start_time: bucket.start_time,
+          results: bucket.results!.map(result => Object.fromEntries(Object.entries(result).reverse())).reverse(),
+        }))
+        return json({ data })
+      })
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toHaveLength(8)
+      expect(await collect(business!)).toEqual([])
+      // Reusing a wider fetch must compare only the requested buckets.
+      const inner = { start: new Date('2026-10-28T00:00:00Z'), end: NOW }
+      expect(await collect(business!, new Set(), inner)).toEqual([])
+    })
+
+    it.each(['personal', 'business'])('counts a matching bill once with all usage when %s cannot read usage', async failed => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      const denied = failed === 'personal' ? PERSONAL_KEY : BUSINESS_KEY
+      serve((url, init) => bearerOf(init) === `Bearer ${denied}` && url.pathname.endsWith('/completions')
+        ? json({ error: 'Missing scopes' }, 403)
+        : fixtureHandler(url))
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      const calls = await collect(personal!)
+      expect(calls).toHaveLength(8)
+      expect(calls.find(c => c.requestCount === 12)).toMatchObject({ account: 'personal', inputTokens: 55000, costUSD: 3.3 })
+      expect(await collect(business!)).toEqual([])
+      expect(openAIPlatformIssues().map(i => i.accountId)).toEqual([failed])
+    })
+
+    it('keeps matching bills separate when usage differs and cannot identify a third key', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      process.env['OPENAI_ADMIN_KEY'] = DEFAULT_KEY
+      serve((url, init) => {
+        if (!url.pathname.endsWith('/completions') || bearerOf(init) === `Bearer ${PERSONAL_KEY}`) return fixtureHandler(url)
+        if (bearerOf(init) === `Bearer ${DEFAULT_KEY}`) return json({}, 503)
+        const page = structuredClone(USAGE[url.searchParams.has('page') ? 1 : 0]!)
+        page.data![0]!.results![0]!.num_model_requests = 42
+        return json(page)
+      })
+      const [personal, partial, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toHaveLength(8)
+      expect(await collect(partial!)).toHaveLength(5)
+      expect(await collect(business!)).toHaveLength(8)
+    })
+
+    it('does not merge equal dollar totals on different line items when usage fails', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve((url, init) => {
+        const business = bearerOf(init) === `Bearer ${BUSINESS_KEY}`
+        if (url.pathname.endsWith('/completions')) return business ? json({}, 503) : json({ data: [] })
+        const line_item = business ? 'storage' : 'search'
+        return json({ data: [{ start_time: OCT_27, results: [{ line_item, amount: { value: 1 } }] }] })
+      })
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toMatchObject([{ costUSD: 1, model: 'search' }])
+      expect(await collect(business!)).toMatchObject([{ costUSD: 1, model: 'storage' }])
+    })
+
+    it('respects distinct organization headers even when a bill matches and usage fails', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve((url, init) => {
+        const business = bearerOf(init) === `Bearer ${BUSINESS_KEY}`
+        if (url.pathname.endsWith('/completions')) return business ? json({}, 503) : fixtureHandler(url)
+        const res = fixtureHandler(url)
+        res.headers.set('OpenAI-Organization', business ? 'org-fixturebusiness' : 'org-fixturepersonal')
+        return res
+      })
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toHaveLength(8)
+      expect(await collect(business!)).toHaveLength(5)
+      expect(stderrLines().join('')).not.toContain('org-fixture')
+    })
+
     it('starts every key\'s fetch on the first source parse, not one key after another', async () => {
       process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
       process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
@@ -711,6 +794,17 @@ describe('openai-platform provider', () => {
       // A closed day keeps its noon.
       expect(calls.find(c => c.timestamp.startsWith('2026-10-29'))!.timestamp).toBe('2026-10-29T12:00:00.000Z')
       expect(openAIPlatformRowTimestamp('2026-10-30', Date.parse('2026-10-30T20:00:00.000Z'))).toBe('2026-10-30T12:00:00.000Z')
+    })
+
+    it('does not move today’s UTC bucket into a closed local day west of UTC', async () => {
+      process.env.TZ = 'America/Los_Angeles'
+      vi.setSystemTime(new Date('2026-10-30T09:00:00Z'))
+      process.env['OPENAI_ADMIN_KEY'] = DEFAULT_KEY
+      serve(fixtureHandler)
+      const yesterday = { start: new Date(2026, 9, 29), end: new Date(2026, 9, 30, 0, 0, 0, -1) }
+      const calls = await collect(await onlySource(), new Set(), yesterday)
+      const partial = calls.find(c => c.timestamp.startsWith('2026-10-30'))!
+      expect(Date.parse(partial.timestamp)).toBeGreaterThan(yesterday.end.getTime())
     })
   })
 
