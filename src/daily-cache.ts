@@ -915,8 +915,9 @@ function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undef
       && (p.settled === undefined || (p.source === 'token' && p.settled === true))
       && (p.source === 'token' || p.source === 'other' || p.source === 'estimated')
       && (typeof p.model === 'string' || (p.model === null && p.source === 'estimated')))) {
-      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source, utcDay, settled }) => ({
+      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source, utcDay, settled, isLocalSavings }) => ({
         model, row, cost, source, ...(utcDay ? { utcDay } : {}), ...(settled ? { settled } : {}),
+        ...(isLocalSavings === true ? { isLocalSavings } : {}),
       }))
     }
     if (isRecord(a.models)) clean.models = sanitizeModels(a.models)

@@ -230,6 +230,40 @@ describe('openai-platform end to end', () => {
     expect(current.costBasis).toBeUndefined()
   })
 
+  it.each([
+    { local: 'gpt-4.1-2025-04-14', initial: 0, cost: 3, estimatedCostUSD: 0, savings: 2.5 },
+    { local: 'gpt-4.1', initial: 3, cost: 2, estimatedCostUSD: 2, savings: 5 },
+  ])('reapplies savings for $local when a cached bill gains an exact Usage match', async ({ local, initial, cost, estimatedCostUSD, savings }) => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    setLocalModelSavings({ [local]: 'gpt-4o' })
+    const bill = [{ line_item: 'gpt-4.1, input', amount: { value: 3 } }]
+    const usage = [{ model: 'gpt-4.1-2025-04-14', num_model_requests: 20, input_tokens: 1_000_000 }]
+    let outage: 'costs' | 'usage' | undefined
+    stubHistoricalDay(`savings-rematch-${local}`, (_, costs) => {
+      if (costs) return outage === 'costs' ? null : bill
+      return outage === 'usage' ? null : usage
+    }, 1)
+    expect((await report('all')).current.cost).toBe(initial)
+
+    // A Costs-only refresh must still use the cached dated model's rule.
+    outage = 'usage'
+    refresh()
+    expect((await report('all')).current.cost).toBe(initial)
+
+    usage.push({ model: 'gpt-4.1', num_model_requests: 80, input_tokens: 2_000_000 })
+    outage = 'costs'
+    refresh()
+    const partial = (await report('all')).current
+    outage = undefined
+    refresh()
+    const fresh = (await report('all')).current
+    expect(fresh).toMatchObject({ cost, estimatedCostUSD, calls: 100, localModelSavings: { totalUSD: savings } })
+    expect(partial.cost).toBe(fresh.cost)
+    expect(partial.estimatedCostUSD).toBe(fresh.estimatedCostUSD)
+    expect(partial.costBasis).toEqual(fresh.costBasis)
+    expect(partial.topModels).toEqual(fresh.topModels)
+  })
+
   it('keeps signed model contributions separate for cost basis across settlement', async () => {
     stubHistoricalDay('signed-variants', (key, costs) => {
       if (key === BUSINESS_KEY) return costs ? [] : [{ model: 'gpt-4o', num_model_requests: 1, input_tokens: 400_000 }]

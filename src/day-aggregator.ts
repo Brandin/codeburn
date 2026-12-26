@@ -4,7 +4,7 @@ import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCat
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
 import { countsAsSession } from './session-output.js'
 import { projectOriginKey } from './git-origin.js'
-import { billableOutputTokens, modelRowKey, ownValue } from './models.js'
+import { billableOutputTokens, getPricedLocalSavingsBaseline, modelRowKey, ownValue } from './models.js'
 
 function emptyEntry(date: string): DailyEntry {
   return {
@@ -291,12 +291,20 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
             const utcDay = call.timestamp.slice(0, 10)
             for (const charge of call.platformCharges ?? []) {
               const prices = sliceAccount.platformPrices ??= []
-              prices.push({ ...charge, utcDay, row: modelRowKey(charge.model), cost: call.isLocalSavings ? 0 : charge.cost })
+              // Keep the original amount. The line's own savings rule only
+              // applies if no Usage model matches it on the next refresh.
+              prices.push({
+                ...charge, utcDay, row: modelRowKey(charge.model),
+                ...(getPricedLocalSavingsBaseline(charge.model) ? { isLocalSavings: true } : {}),
+              })
             }
             const estimate = call.isEstimated ? call.costUSD : call.platformUsageEstimate
             if (estimate !== undefined) {
               const prices = sliceAccount.platformPrices ??= []
-              prices.push({ utcDay, model: call.model, row: dayModelKey, cost: estimate, source: 'estimated' })
+              prices.push({
+                utcDay, model: call.model, row: dayModelKey, cost: estimate, source: 'estimated',
+                ...(call.isLocalSavings ? { isLocalSavings: true } : {}),
+              })
             }
           }
           sliceAccount.calls += callWeight
