@@ -106,8 +106,18 @@ describe('the reset line of the Windows dock', () => {
     expect(line({ resetsAt: iso(1), usedPct: 100 })).toBeNull()
   })
 
-  it('is off until chosen and needs the 80% size', () => {
-    expect(hasResetLine(parseDockPrefs({}), 1.2)).toBe(false)
+  it('shows reset times by default on new docks and upgrades with no saved choice', () => {
+    expect(hasResetLine(parseDockPrefs({}), 1.2)).toBe(true)
+    const upgraded = parseDockPrefs({ enabled: true, providers: ['codex', 'claude'], scale: 0.8 })
+    expect(hasResetLine(upgraded, upgraded.scale)).toBe(true)
+  })
+
+  it('respects a saved opt-out even at the largest size', () => {
+    const off = parseDockPrefs({ showResetTime: false, scale: 1.2 })
+    expect(hasResetLine(off, off.scale)).toBe(false)
+  })
+
+  it('needs the 80% size even when enabled', () => {
     const on = parseDockPrefs({ showResetTime: true })
     expect([0.6, 0.75, 0.6 + 4 * 0.05, 1.2].map((scale) => hasResetLine(on, scale))).toEqual([false, false, true, true])
   })

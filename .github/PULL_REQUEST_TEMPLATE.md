@@ -2,6 +2,10 @@
 
 <!-- What does this PR do? 1-3 bullet points. -->
 
+<!-- For upstream updates, include the reviewed revisions and each behavior
+     change, its effect on upgrades, Brandin's decision and the test evidence.
+     See AGENTS.md. If no behavior changed, say so. -->
+
 ## Testing / Verification
 
 - [ ] I have tested this locally against real data (not just unit tests)
