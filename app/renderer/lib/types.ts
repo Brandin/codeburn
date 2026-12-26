@@ -1522,10 +1522,10 @@ export interface CodeburnBridge {
    *  the CLI on its stdin only, never in argv. */
   platformKeyList?(): Promise<PlatformKeyList>
   platformKeySet?(label: string, key: string): Promise<ActionResult>
-  platformKeyRemove?(label: string): Promise<ActionResult>
+  platformKeyRemove?(id: string): Promise<ActionResult>
   platformBalanceList?(): Promise<PlatformBalanceList>
-  platformBalanceSet?(label: string, amount: string, asOf?: string, expires?: string): Promise<ActionResult>
-  platformBalanceRemove?(label: string): Promise<ActionResult>
+  platformBalanceSet?(id: string, amount: string, asOf?: string, expires?: string): Promise<ActionResult>
+  platformBalanceRemove?(id: string): Promise<ActionResult>
   exportData(format: string, provider: string, outPath: string): Promise<ExportResult>
   chooseDirectory(): Promise<string | null>
   cliStatus(): Promise<{ found: boolean; path: string | null; error?: string }>

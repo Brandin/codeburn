@@ -13,10 +13,10 @@ import { OpenAIPlatformPane } from './SettingsOpenAIPlatform'
 const mocks = vi.hoisted(() => ({
   platformKeyList: vi.fn<() => Promise<PlatformKeyList>>(),
   platformKeySet: vi.fn<(label: string, key: string) => Promise<ActionResult>>(),
-  platformKeyRemove: vi.fn<(label: string) => Promise<ActionResult>>(),
+  platformKeyRemove: vi.fn<(id: string) => Promise<ActionResult>>(),
   platformBalanceList: vi.fn<() => Promise<PlatformBalanceList>>(),
-  platformBalanceSet: vi.fn<(label: string, amount: string, asOf?: string, expires?: string) => Promise<ActionResult>>(),
-  platformBalanceRemove: vi.fn<(label: string) => Promise<ActionResult>>(),
+  platformBalanceSet: vi.fn<(id: string, amount: string, asOf?: string, expires?: string) => Promise<ActionResult>>(),
+  platformBalanceRemove: vi.fn<(id: string) => Promise<ActionResult>>(),
   openExternal: vi.fn<(url: string) => Promise<void>>(),
   companionStatus: vi.fn(),
 }))
@@ -147,7 +147,7 @@ describe('Settings → OpenAI Platform', () => {
     const personal = await screen.findByTestId('platform-key-personal')
     await user.click(within(personal).getByRole('button', { name: 'Remove key' }))
     await user.click(within(personal).getByRole('button', { name: 'Confirm' }))
-    expect(mocks.platformKeyRemove).toHaveBeenCalledWith('Personal')
+    expect(mocks.platformKeyRemove).toHaveBeenCalledWith('personal')
     await waitFor(() => expect(mocks.platformKeyList).toHaveBeenCalledTimes(2))
   })
 
@@ -160,7 +160,7 @@ describe('Settings → OpenAI Platform', () => {
     await user.type(within(project).getByLabelText('Balance in USD'), '25.50')
     fireEvent.change(within(project).getByLabelText('Expires'), { target: { value: '2027-01-01' } })
     await user.click(within(project).getByRole('button', { name: 'Save balance' }))
-    expect(mocks.platformBalanceSet).toHaveBeenCalledWith('Project', '25.50', localDayKey(), '2027-01-01')
+    expect(mocks.platformBalanceSet).toHaveBeenCalledWith('project', '25.50', localDayKey(), '2027-01-01')
     await waitFor(() => expect(within(project).queryByLabelText('Balance in USD')).toBeNull())
   })
 
@@ -173,7 +173,7 @@ describe('Settings → OpenAI Platform', () => {
     expect((within(personal).getByLabelText('As of') as HTMLInputElement).value).toBe('2026-10-25')
     fireEvent.change(within(personal).getByLabelText('Expires'), { target: { value: '2027-12-31' } })
     await user.click(within(personal).getByRole('button', { name: 'Save balance' }))
-    expect(mocks.platformBalanceSet).toHaveBeenCalledWith('Personal', '50', '2026-10-25', '2027-12-31')
+    expect(mocks.platformBalanceSet).toHaveBeenCalledWith('personal', '50', '2026-10-25', '2027-12-31')
   })
 
   it('refuses an amount or a date that is not one', async () => {
@@ -192,12 +192,38 @@ describe('Settings → OpenAI Platform', () => {
     expect(mocks.platformBalanceSet).not.toHaveBeenCalled()
   })
 
-  it('removes a balance entry', async () => {
+  it('updates and removes only the second of two keys displayed as Default', async () => {
+    mocks.platformKeyList.mockResolvedValue({ keys: [
+      { id: 'default', label: 'Default', keyHash: '123456abcdef', kind: 'admin', source: 'env' },
+      { id: 'default-2', label: 'Default', keyHash: 'fedcba654321', kind: 'admin', source: 'env' },
+    ] })
+    mocks.platformBalanceList.mockResolvedValue({ balances: [
+      { id: 'default', label: 'Default', amountUsd: 10, asOf: '2026-01-03' },
+      { id: 'default-2', label: 'Default', amountUsd: 50, asOf: '2026-01-04' },
+    ] })
     const user = userEvent.setup()
     renderPane()
-    const personal = await screen.findByTestId('platform-key-personal')
-    await user.click(within(personal).getByRole('button', { name: 'Remove balance' }))
-    expect(mocks.platformBalanceRemove).toHaveBeenCalledWith('Personal')
+    const second = within(await screen.findByTestId('platform-key-default-2'))
+    expect(screen.getAllByText('Default')).toHaveLength(2)
+    await user.click(second.getByRole('button', { name: 'Update' }))
+    const amount = second.getByLabelText('Balance in USD')
+    await user.clear(amount)
+    await user.type(amount, '75')
+    await user.click(second.getByRole('button', { name: 'Save balance' }))
+    await user.click(await second.findByRole('button', { name: 'Remove balance' }))
+    expect(mocks.platformBalanceSet.mock.calls).toEqual([['default-2', '75', '2026-01-04', undefined]])
+    expect(mocks.platformBalanceRemove.mock.calls).toEqual([['default-2']])
+  })
+
+  it('removes an orphaned balance by its own id', async () => {
+    const user = userEvent.setup()
+    mocks.platformBalanceList.mockResolvedValue({ balances: [
+      { id: 'default-2', label: 'Default', amountUsd: 5, asOf: '2026-01-02' },
+    ] })
+    renderPane()
+    await screen.findByText(/no key with this label/)
+    await user.click(screen.getByRole('button', { name: 'Remove balance' }))
+    expect(mocks.platformBalanceRemove).toHaveBeenCalledWith('default-2')
   })
 
   it('points at the CLI on a host that does not carry key entry', () => {

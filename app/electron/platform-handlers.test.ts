@@ -123,6 +123,18 @@ describe('OpenAI Platform bridge channels', () => {
     expect(invalidateQuota).toHaveBeenCalledTimes(2)
   })
 
+  it('passes a disambiguated environment id through both balance actions without relaxing key labels', async () => {
+    const { handlers, actions } = harness()
+    const id = `${'a'.repeat(32)}-2`
+    await handlers['codeburn:platformBalanceSet']!(id, '25')
+    await handlers['codeburn:platformBalanceRemove']!(id)
+    expect(await handlers['codeburn:platformKeySet']!(id, FAKE_KEY)).toMatchObject({ ok: false, error: { kind: 'bad-args' } })
+    expect(actions.map(action => action.args)).toEqual([
+      ['platform-balance', 'set', id, '25'],
+      ['platform-balance', 'remove', id],
+    ])
+  })
+
   it('refuses a balance with a bad amount or date', async () => {
     const { handlers, spawnCliAction } = harness()
     expect(await handlers['codeburn:platformBalanceSet']!('Personal', '-3')).toMatchObject({ ok: false, error: { kind: 'bad-args' } })

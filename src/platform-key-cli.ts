@@ -225,8 +225,12 @@ export function registerOpenAIPlatformCommands(program: Command): void {
     .option('--as-of <date>', 'Day the balance was read, YYYY-MM-DD (default: today, local date)')
     .option('--expires <date>', 'Day the credit expires, YYYY-MM-DD')
     .action(async (label: string, amountUsd: string, opts: { asOf?: string; expires?: string }) => {
-      if (!checkLabel(label, 'platform-balance set')) return
-      const id = openAIPlatformKeyId(label)
+      // Desktop sends the id from platform-key list. A generated environment
+      // id can exceed the label limit, and its display label may be shared.
+      const configured = getOpenAIPlatformKeys()
+      const exact = configured.find(k => k.id === label)
+      if (!exact && !checkLabel(label, 'platform-balance set')) return
+      const id = exact?.id ?? openAIPlatformKeyId(label)
       // Plain decimals only (25, 25.50, .5): no sign, exponent or currency symbol.
       const amount = /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(amountUsd.trim()) ? Number(amountUsd.trim()) : NaN
       if (!Number.isFinite(amount) || amount <= 0) {
@@ -252,7 +256,7 @@ export function registerOpenAIPlatformCommands(program: Command): void {
         [id]: { amountUsd: amount, asOf, ...(opts.expires ? { expiresAt: opts.expires } : {}) },
       }
       await saveConfig(config)
-      const key = getOpenAIPlatformKeys().find(k => k.id === id)
+      const key = exact ?? configured.find(k => k.id === id)
       const display = key?.label ?? openAIPlatformKeyLabel(label)
       console.log(`Saved OpenAI Platform balance "${display}": ${money(amount)} as of ${asOf}${opts.expires ? `, expires ${opts.expires}` : ''}`)
       if (!key) process.stderr.write(`codeburn: note: no OpenAI Platform key is labelled "${display}" yet; add one with codeburn platform-key set ${display}\n`)
@@ -262,10 +266,11 @@ export function registerOpenAIPlatformCommands(program: Command): void {
     .command('remove <label>')
     .description('Forget the balance entered for <label>.')
     .action(async (label: string) => {
-      const id = openAIPlatformKeyId(label)
-      const display = openAIPlatformKeyLabel(label) || label
       const config = await readConfig()
       const entries = { ...(config.openaiPlatformBalances ?? {}) }
+      // A balance can outlive its key. Prefer its exact id even in that case.
+      const id = Object.hasOwn(entries, label) ? label : openAIPlatformKeyId(label)
+      const display = getOpenAIPlatformKeys().find(k => k.id === id)?.label ?? (openAIPlatformKeyLabel(label) || label)
       if (!id || !Object.hasOwn(entries, id)) {
         console.log(`No OpenAI Platform balance "${display}"`)
         return

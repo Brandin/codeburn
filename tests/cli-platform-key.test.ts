@@ -136,6 +136,25 @@ describe('codeburn platform-key', () => {
 })
 
 describe('codeburn platform-balance', () => {
+  it('keeps duplicate environment labels separate even when the generated id exceeds the label limit', () => {
+    const suffix = 'A'.repeat(32)
+    const env = { [`OPENAI_ADMIN_KEY_${suffix}`]: PERSONAL_KEY, [`OPENAI_ADMIN_KEY_${suffix}_`]: ENV_KEY }
+    const first = suffix.toLowerCase()
+    const second = `${first}-2`
+    const label = 'A' + 'a'.repeat(31)
+    const initial = run(['platform-balance', 'set', label, '10', '--as-of', '2026-01-03'], { env })
+    expect(initial.status, initial.stderr).toBe(0)
+    const saved = run(['platform-balance', 'set', second, '75', '--as-of', '2026-01-04'], { env })
+    expect(saved.status, saved.stderr).toBe(0)
+    expect(saved.stdout).toContain(`Saved OpenAI Platform balance "${label}"`)
+    const entries = () => JSON.parse(readFileSync(configPath(), 'utf-8')).openaiPlatformBalances
+    const original = { amountUsd: 10, asOf: '2026-01-03' }
+    expect(entries()).toEqual({ [first]: original, [second]: { amountUsd: 75, asOf: '2026-01-04' } })
+    const removed = run(['platform-balance', 'remove', second], { env })
+    expect(removed.stdout.trim()).toBe(`Removed OpenAI Platform balance "${label}"`)
+    expect(entries()).toEqual({ [first]: original })
+  })
+
   it('sets, lists and removes a balance entry in config.json', () => {
     const set = run(['platform-balance', 'set', 'personal', '25.5', '--as-of', '2026-10-01', '--expires', '2026-12-31'])
     expect(set.status, set.stderr).toBe(0)

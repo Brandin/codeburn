@@ -400,6 +400,12 @@ export function vPlatformLabel(label: unknown): string {
   if (!PLATFORM_LABEL.test(value) || value.startsWith('-') || !/[A-Za-z0-9]/.test(value)) throw new CliError('bad-args', 'invalid key label')
   return value
 }
+// Environment ids can outgrow a label, e.g. when the CLI appends "-2".
+// Keep accepting labels from older callers. New key labels still use vPlatformLabel.
+function vPlatformTarget(target: unknown): string {
+  if (typeof target === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(target)) return target
+  return vPlatformLabel(target)
+}
 /** Shape only, and never quoted back in an error: the CLI makes the real checks
  *  (the admin-key warning among them) and names a saved key by its hash. */
 export function vPlatformKey(key: unknown): string {
@@ -997,17 +1003,17 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
       args: ['platform-key', 'set', vPlatformLabel(label)],
       stdin: `${vPlatformKey(key)}\n`,
     })),
-    'codeburn:platformKeyRemove': platformAction((label: unknown) => ({ args: ['platform-key', 'remove', vPlatformLabel(label)] })),
+    'codeburn:platformKeyRemove': platformAction((id: unknown) => ({ args: ['platform-key', 'remove', vPlatformTarget(id)] })),
     'codeburn:platformBalanceList': run(() => ['platform-balance', 'list', '--format', 'json']),
     // The CLI dates an entry without --as-of to its own local today.
-    'codeburn:platformBalanceSet': platformAction((label: unknown, amount: unknown, asOf?: unknown, expires?: unknown) => ({
+    'codeburn:platformBalanceSet': platformAction((id: unknown, amount: unknown, asOf?: unknown, expires?: unknown) => ({
       args: [
-        'platform-balance', 'set', vPlatformLabel(label), vAmount(amount),
+        'platform-balance', 'set', vPlatformTarget(id), vAmount(amount),
         ...(asOf ? ['--as-of', vDay(asOf)] : []),
         ...(expires ? ['--expires', vDay(expires)] : []),
       ],
     })),
-    'codeburn:platformBalanceRemove': platformAction((label: unknown) => ({ args: ['platform-balance', 'remove', vPlatformLabel(label)] })),
+    'codeburn:platformBalanceRemove': platformAction((id: unknown) => ({ args: ['platform-balance', 'remove', vPlatformTarget(id)] })),
     'codeburn:setPlan': runAction((id: string, provider: string) => ['plan', 'set', vToken(id), '--provider', vProvider(provider)]),
     'codeburn:resetPlan': runAction((provider: string) => ['plan', 'reset', '--provider', vProvider(provider)]),
     // Not plain runAction: `export` prints prose and exits 0 when every period

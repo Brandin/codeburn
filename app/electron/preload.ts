@@ -83,10 +83,10 @@ const bridge = {
   // to the main process, which hands it to the CLI on stdin only.
   platformKeyList: () => invoke('codeburn:platformKeyList'),
   platformKeySet: (label: string, key: string) => invoke('codeburn:platformKeySet', label, key),
-  platformKeyRemove: (label: string) => invoke('codeburn:platformKeyRemove', label),
+  platformKeyRemove: (id: string) => invoke('codeburn:platformKeyRemove', id),
   platformBalanceList: () => invoke('codeburn:platformBalanceList'),
-  platformBalanceSet: (label: string, amount: string, asOf?: string, expires?: string) => invoke('codeburn:platformBalanceSet', label, amount, asOf, expires),
-  platformBalanceRemove: (label: string) => invoke('codeburn:platformBalanceRemove', label),
+  platformBalanceSet: (id: string, amount: string, asOf?: string, expires?: string) => invoke('codeburn:platformBalanceSet', id, amount, asOf, expires),
+  platformBalanceRemove: (id: string) => invoke('codeburn:platformBalanceRemove', id),
   setPlan: (id: string, provider: string) => invoke('codeburn:setPlan', id, provider),
   resetPlan: (provider: string) => invoke('codeburn:resetPlan', provider),
   exportData: (format: string, provider: string, outPath: string) => invoke('codeburn:exportData', format, provider, outPath),

@@ -97,13 +97,14 @@ export function OpenAIPlatformPane({ refreshToken, onConfigMutated }: { refreshT
 
 function KeyRow({ row, badge, balance, onChanged }: { row: PlatformKeyRow; badge: string; balance?: PlatformBalanceRow; onChanged: () => void }) {
   const [editing, setEditing] = useState(false)
+  // Two environment keys can both display as "Default". Only the id identifies the row.
   const remove = () => {
-    void codeburn.platformKeyRemove!(row.label)
+    void codeburn.platformKeyRemove!(row.id)
       .then(result => { if (report(result, t('platform.keys.removed'))) onChanged() })
       .catch(rejected(t('platform.keys.failed')))
   }
   const removeBalance = () => {
-    void codeburn.platformBalanceRemove!(row.label)
+    void codeburn.platformBalanceRemove!(row.id)
       .then(result => { if (report(result, t('platform.balance.removed'))) onChanged() })
       .catch(rejected(t('platform.balance.failed')))
   }
@@ -135,7 +136,7 @@ function KeyRow({ row, badge, balance, onChanged }: { row: PlatformKeyRow; badge
           {!editing ? <button type="button" className="btnp" onClick={() => setEditing(true)}>{balance ? t('platform.balance.update') : t('platform.balance.set')}</button> : null}
         </span>
       </div>
-      {editing ? <BalanceForm label={row.label} current={balance} onCancel={() => setEditing(false)} onSaved={() => { setEditing(false); onChanged() }} /> : null}
+      {editing ? <BalanceForm id={row.id} current={balance} onCancel={() => setEditing(false)} onSaved={() => { setEditing(false); onChanged() }} /> : null}
     </div>
   )
 }
@@ -149,7 +150,7 @@ function balanceLine(entry: PlatformBalanceRow): string {
 
 function OrphanBalanceRow({ entry, onChanged }: { entry: PlatformBalanceRow; onChanged: () => void }) {
   const remove = () => {
-    void codeburn.platformBalanceRemove!(entry.label)
+    void codeburn.platformBalanceRemove!(entry.id)
       .then(result => { if (report(result, t('platform.balance.removed'))) onChanged() })
       .catch(rejected(t('platform.balance.failed')))
   }
@@ -223,7 +224,7 @@ function AddKeyForm({ onSaved }: { onSaved: () => void }) {
   )
 }
 
-function BalanceForm({ label, current, onCancel, onSaved }: { label: string; current?: PlatformBalanceRow; onCancel: () => void; onSaved: () => void }) {
+function BalanceForm({ id, current, onCancel, onSaved }: { id: string; current?: PlatformBalanceRow; onCancel: () => void; onSaved: () => void }) {
   const [amount, setAmount] = useState(current ? String(current.amountUsd) : '')
   // An update starts from the entry's own day: re-dating it would drop the
   // spend since that day from the estimate. A new entry starts from today.
@@ -235,7 +236,7 @@ function BalanceForm({ label, current, onCancel, onSaved }: { label: string; cur
     if (!validAmount(amount)) { setError(t('platform.balance.badAmount')); return }
     if (!validDay(asOf) || (expires !== '' && !validDay(expires))) { setError(t('platform.balance.badDate')); return }
     setError('')
-    void codeburn.platformBalanceSet!(label, amount.trim(), asOf, expires || undefined)
+    void codeburn.platformBalanceSet!(id, amount.trim(), asOf, expires || undefined)
       .then(result => {
         if (!result.ok) { setError(result.stderr.trim() || t('platform.balance.failed')); return }
         showToast(result.stdout.trim() || t('platform.balance.saved'), 'ok')
