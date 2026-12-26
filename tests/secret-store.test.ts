@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   SECRET_COMMAND_TIMEOUT_MS,
+  SECRET_PROMPT_TIMEOUT_MS,
   createSecretStore,
   defaultSecretRunner,
   openSecretStore,
@@ -29,7 +30,7 @@ function exitError(status: number): Error {
   return Object.assign(new Error(`exit ${status}`), { status })
 }
 
-function fakeRunner(opts: { secretToolDaemon?: boolean } = {}): Fake {
+function fakeRunner(opts: { secretToolError?: Error } = {}): Fake {
   const keychain = new Map<string, string>()
   const calls: SecretCommand[] = []
   const run = (cmd: SecretCommand): string => {
@@ -54,9 +55,8 @@ function fakeRunner(opts: { secretToolDaemon?: boolean } = {}): Fake {
       if (op === 'find-generic-password') { if (!keychain.has(id)) throw exitError(44); return `${keychain.get(id)}\n` }
       if (op === 'delete-generic-password') { if (!keychain.delete(id)) throw exitError(44); return '' }
     }
-    if (cmd.command === 'which' || cmd.command === 'where') return '/usr/bin/secret-tool\n'
-    if (cmd.command === 'secret-tool') {
-      if (opts.secretToolDaemon === false) throw exitError(2)
+    if (cmd.command === '/usr/bin/secret-tool') {
+      if (opts.secretToolError) throw opts.secretToolError
       const id = `${rest[rest.indexOf('service') + 1]}|${rest[rest.indexOf('account') + 1]}`
       if (verb === 'store') { keychain.set(id, cmd.input!); return '' }
       if (verb === 'lookup') { if (!keychain.has(id)) throw exitError(1); return keychain.get(id)! }
@@ -193,18 +193,39 @@ describe('secret store', () => {
     expect(store.retrieve()).toBe(SECRET)
   })
 
-  it('Linux: libsecret over stdin when its daemon answers, else the 0600 file', async () => {
+  it('Linux: probes, stores and reopens libsecret entries using only the system executable', async () => {
     const runner = fakeRunner()
     const store = createSecretStore(spec, { platform: 'linux', runner })
     expect(store.method()).toBe('secret-tool')
     store.store(SECRET)
-    const storeCall = runner.calls.find(c => c.command === 'secret-tool' && c.args[0] === 'store')!
-    expect(storeCall.input).toBe(SECRET)
-    expect(storeCall.args.join(' ')).not.toContain(SECRET)
     expect(await store.retrieveAsync()).toBe(SECRET)
 
-    const noDaemon = createSecretStore(spec, { platform: 'linux', runner: fakeRunner({ secretToolDaemon: false }) })
-    expect(noDaemon.method()).toBe('file')
+    const saved = { spec, method: store.method() }
+    const reopened = openSecretStore(spec, saved.method, runner)
+    expect(reopened.retrieve()).toBe(SECRET)
+    expect(await retrieveSecrets([saved], runner)).toEqual([SECRET])
+    reopened.delete()
+    expect(await reopened.retrieveAsync()).toBeNull()
+
+    const [probe, ...operations] = runner.calls
+    expect(probe).toMatchObject({ command: '/usr/bin/secret-tool', args: ['lookup', 'service', '__codeburn_probe__', 'account', '__probe__'] })
+    expect(probe!.timeoutMs ?? SECRET_COMMAND_TIMEOUT_MS).toBe(SECRET_COMMAND_TIMEOUT_MS)
+    expect(operations.map(call => call.args[0])).toEqual(['store', 'lookup', 'lookup', 'lookup', 'clear', 'lookup'])
+    expect(operations[0]!.input).toBe(SECRET)
+    for (const call of operations) {
+      expect(call.command).toBe('/usr/bin/secret-tool')
+      expect(call.args.join(' ')).not.toContain(SECRET)
+      expect(call.timeoutMs).toBe(SECRET_PROMPT_TIMEOUT_MS)
+    }
+  })
+
+  it.each([
+    ['the executable is missing', Object.assign(new Error('missing'), { code: 'ENOENT' })],
+    ['the daemon is unavailable', exitError(2)],
+  ] as const)('Linux: falls back to the file when %s', (_, secretToolError) => {
+    const runner = fakeRunner({ secretToolError })
+    expect(createSecretStore(spec, { platform: 'linux', runner }).method()).toBe('file')
+    expect(runner.calls.map(call => call.command)).toEqual(['/usr/bin/secret-tool'])
   })
 
   it('file backend: plaintext under the given path, 0600 where POSIX modes exist', async () => {

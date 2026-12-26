@@ -2,8 +2,8 @@
  * OS secret storage, one named secret per store.
  *
  * Backends: the macOS Keychain (`/usr/bin/security`), libsecret
- * (`secret-tool`) on Linux, Windows DPAPI (CurrentUser, through PowerShell and
- * .NET's ProtectedData) and a 0600 file when no keychain is available.
+ * (`/usr/bin/secret-tool`) on Linux, Windows DPAPI (CurrentUser, through
+ * PowerShell and .NET's ProtectedData) and a 0600 file when no keychain is available.
  * `codeburn sync` keeps its refresh token here (src/sync/credentials.ts) and
  * the OpenAI Platform admin keys live here too
  * (src/providers/openai-platform-keys.ts), each under its own name.
@@ -175,17 +175,20 @@ class KeychainStore implements SecretStore {
 
 // --- Linux libsecret ---
 
+// Keep both the probe and saved entries independent of the caller's PATH.
+const SECRET_TOOL = '/usr/bin/secret-tool'
+
 class SecretToolStore implements SecretStore {
   constructor(private spec: SecretStoreSpec, private runner: SecretRunner) {}
 
   private lookup(): SecretCommand {
-    return { command: 'secret-tool', args: ['lookup', 'service', this.spec.service, 'account', this.spec.account], timeoutMs: SECRET_PROMPT_TIMEOUT_MS }
+    return { command: SECRET_TOOL, args: ['lookup', 'service', this.spec.service, 'account', this.spec.account], timeoutMs: SECRET_PROMPT_TIMEOUT_MS }
   }
 
   store(secret: string): void {
     // Secret passed via stdin — never appears in argv or shell string
     this.runner.run({
-      command: 'secret-tool',
+      command: SECRET_TOOL,
       args: ['store', `--label=${this.spec.service}`, 'service', this.spec.service, 'account', this.spec.account],
       input: secret,
       timeoutMs: SECRET_PROMPT_TIMEOUT_MS,
@@ -210,7 +213,7 @@ class SecretToolStore implements SecretStore {
 
   delete(): void {
     try {
-      this.runner.run({ command: 'secret-tool', args: ['clear', 'service', this.spec.service, 'account', this.spec.account], timeoutMs: SECRET_PROMPT_TIMEOUT_MS })
+      this.runner.run({ command: SECRET_TOOL, args: ['clear', 'service', this.spec.service, 'account', this.spec.account], timeoutMs: SECRET_PROMPT_TIMEOUT_MS })
     } catch { /* may not exist */ }
   }
 
@@ -388,22 +391,13 @@ class FileStore implements SecretStore {
 
 // --- Factory ---
 
-function isCommandAvailable(cmd: string, platform: NodeJS.Platform, runner: SecretRunner): boolean {
-  try {
-    runner.run({ command: platform === 'win32' ? 'where' : 'which', args: [cmd] })
-    return true
-  } catch {
-    return false
-  }
-}
-
 function secretToolWorks(runner: SecretRunner): boolean {
-  // Also verify the keyring daemon is running
+  // One lookup checks both the executable and the keyring daemon.
   try {
-    runner.run({ command: 'secret-tool', args: ['lookup', 'service', '__codeburn_probe__', 'account', '__probe__'] })
+    runner.run({ command: SECRET_TOOL, args: ['lookup', 'service', '__codeburn_probe__', 'account', '__probe__'] })
     return true
   } catch (err) {
-    // Exit code 1 = not found (keyring works). Other errors = keyring not running.
+    // Exit code 1 means no matching entry. A missing executable has no exit code.
     return (err as { status?: number }).status === 1
   }
 }
@@ -427,6 +421,6 @@ export function createSecretStore(spec: SecretStoreSpec, opts: SecretStoreOption
   const platform = opts.platform ?? process.platform
   if (platform === 'darwin') return new KeychainStore(spec, runner)
   if (platform === 'win32') return new DpapiStore(spec, runner)
-  if (isCommandAvailable('secret-tool', platform, runner) && secretToolWorks(runner)) return new SecretToolStore(spec, runner)
+  if (secretToolWorks(runner)) return new SecretToolStore(spec, runner)
   return new FileStore(spec)
 }
