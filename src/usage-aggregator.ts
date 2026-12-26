@@ -750,8 +750,14 @@ function sliceDayToProject(day: DailyEntry, matches: ProjectFilter): DailyEntry 
         a.projects && Object.keys(a.projects).every(key => Object.hasOwn(sliced.projects, key)))
       if (kept.length) accounts = Object.fromEntries(kept)
     }
+    // Platform has one project per key, so its retained keys also identify
+    // the cached usage when the live parse could only read Costs.
+    let details: ProviderDaySlice | undefined
+    if (name === 'openai-platform' && accounts) {
+      details = accounts === slice.accounts ? slice : Object.values(accounts).reduce<ProviderDaySlice>(addSliceInto, emptyAccountDaySlice())
+    }
     Object.defineProperty(providers, name, {
-      value: { cost: sliced.cost, calls: sliced.calls, savingsUSD: sliced.savingsUSD, sessions: sliced.sessions, projects: sliced.projects, ...(accounts ? { accounts } : {}) },
+      value: { ...details, cost: sliced.cost, calls: sliced.calls, savingsUSD: sliced.savingsUSD, sessions: sliced.sessions, projects: sliced.projects, ...(accounts ? { accounts } : {}) },
       enumerable: true, writable: true, configurable: true,
     })
   }
@@ -1065,7 +1071,7 @@ export function buildDurableOverviewFromNormalizedIndex(
   const sessionCount = uniquePeriodSessionCount(scanProjects, historicalDays)
   data.sessions = sessionCount.sessions
   data.sessionCountBasis = sessionCount.basis
-  if (hasProjectFilter) {
+  if (hasProjectFilter && pf !== 'openai-platform') {
     data.inputTokens = scan.inputTokens
     data.outputTokens = scan.outputTokens
     data.cacheReadTokens = scan.cacheReadTokens
@@ -1319,14 +1325,14 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   const sessionCount = uniquePeriodSessionCount(liveProjects, sessionCountCacheDays)
   data.sessions = sessionCount.sessions
   data.sessionCountBasis = sessionCount.basis
-  // Tokens/models/categories have no per-project split in the day cache, so
-  // sliceDayToProject drops them (see there). Under a project filter they come
+  // Outside Platform, tokens/models/categories have no per-project split in
+  // the day cache. Under a project filter they come
   // from the live parse instead: exact for the filtered projects, bounded by
   // source retention like every other scan-derived field above, and consistent
   // with the By Model / By Activity panels that read the same parse. Cost, calls,
   // sessions and savings stay durable — sliced out of the cache, expired days
   // included.
-  if (hasProjectFilter) {
+  if (hasProjectFilter && pf !== 'openai-platform') {
     data.inputTokens = scanData.inputTokens
     data.outputTokens = scanData.outputTokens
     data.cacheReadTokens = scanData.cacheReadTokens
@@ -1334,7 +1340,7 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   }
   // Platform can also keep a missing account's models and categories.
   // Other providers' account splits only carry totals.
-  if (hasProjectFilter || (accountMatches && pf !== 'openai-platform')) {
+  if ((hasProjectFilter || accountMatches) && pf !== 'openai-platform') {
     data.models = scanData.models
     data.categories = scanData.categories
   }
@@ -2275,10 +2281,9 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // authoritative for matching live rows of that slug. Cost is per-contributor
   // (cache ?? live) otherwise. Days recorded before the projects rollup existed
   // have totals but no project split, so this list can sum to less than the
-  // headline — an honest gap. An account scope has no per-project split to
-  // read from its day shares, so its projects come from its calls alone, as a
-  // Claude config's do.
-  currentData.projects = accountMatches
+  // headline. Only Platform has per-account project breakdowns. Other
+  // account scopes take their projects from the live calls alone.
+  currentData.projects = accountMatches && pf !== 'openai-platform'
     ? buildPayloadProjects(scanProjects, null, home, null)
     : buildPayloadProjects(scanProjects, cacheDaysForPeriod, home, sessionCountCacheDays)
 

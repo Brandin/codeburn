@@ -715,6 +715,10 @@ export type AccountDaySlice = {
   cacheWriteTokens: number
   /// Platform usage answered for this key, but no billed row did.
   estimateOnly?: true
+  /// Evidence from the current Platform fetch only. Reloading a daily
+  /// cache must not treat a past alias match as proof on a later refresh.
+  platformAliases?: string[]
+  platformCostsOnly?: true
   /// On multi-key Platform days only. A partial refresh needs to carry the
   /// missing key's breakdowns along with its totals. Older splits lack them.
   models?: Record<string, ModelDayStats>
@@ -1813,6 +1817,35 @@ function platformShares(slice: ProviderDaySlice): Map<string, AccountDaySlice> {
   return new Map(entries)
 }
 
+// Costs and Usage are independent reads. Keep every usage counter, but only
+// the new bill's dollars, including lines with no matching usage model.
+function withBilledCosts<T extends { cost: number }>(usage?: Record<string, T>, bill?: Record<string, T>): Record<string, T> {
+  const rows = { ...bill }
+  for (const [name, stats] of Object.entries(usage ?? {})) {
+    const cost = Object.hasOwn(rows, name) ? rows[name]!.cost : 0
+    setOwn(rows, name, { ...stats, cost })
+  }
+  return rows
+}
+
+function platformBillWithUsage(usage: AccountDaySlice, bill: AccountDaySlice): AccountDaySlice {
+  const merged = { ...usage, cost: bill.cost, platformAliases: bill.platformAliases }
+  delete merged.estimateOnly
+  merged.models = withBilledCosts(usage.models, bill.models)
+  creditCarriedRemainder(merged, merged.models)
+  merged.categories = withBilledCosts(usage.categories, bill.categories)
+  // Each key has one project. Its label can change when a key is added
+  // or another key starts representing the same organization.
+  const projects = Object.entries(bill.projects ?? {})
+  if (projects.length === 1) {
+    const [name, project] = projects[0]!
+    merged.projects = { [name]: { ...project, calls: usage.calls, sessions: usage.sessions, savingsUSD: usage.savingsUSD } }
+  } else {
+    merged.projects = withBilledCosts(usage.projects, bill.projects)
+  }
+  return merged
+}
+
 /// Platform bills can include storage or tool charges with no requests. A
 /// request count can establish coverage only within one key, never across
 /// keys. A complete key can be repriced in either direction while another
@@ -1822,26 +1855,54 @@ export function reconcilePlatformSlice(cached: ProviderDaySlice, fresh: Provider
   if (!cached.accounts || !fresh.accounts || fresh === cached) return whole
   const previous = platformShares(cached)
   const selected = platformShares(fresh)
+  // A suppressed alias is covered by the responding key, not an unavailable
+  // account. Compare against the richest usage for that org exactly once.
+  let rekeyed = false
+  for (const [key, current] of selected) {
+    for (const alias of current.platformAliases ?? []) {
+      const other = previous.get(alias)
+      if (!other || selected.has(alias)) continue
+      const prior = previous.get(key)
+      if (!prior || other.calls > prior.calls) previous.set(key, other)
+      previous.delete(alias)
+      rekeyed = true
+    }
+  }
   // When one key takes another's place (including a different key serving
   // the same org), the cache has no org identity to prove they are distinct.
   // Never stack two sets of bills with conflicting attribution.
   const missing = [...previous.keys()].some(key => !selected.has(key))
   if (missing && [...selected.keys()].some(key => !previous.has(key))) return whole
   let retained = 0
+  let repriced = false
   for (const [key, prior] of previous) {
     const current = selected.get(key)
+    if (current?.platformCostsOnly && !current.estimateOnly && current.calls === 0
+      && (prior.calls > 0 || TOKEN_KEYS.some(k => prior[k] > 0))) {
+      selected.set(key, platformBillWithUsage(prior, current))
+      repriced = true
+      continue
+    }
     // A failed Costs request can leave a complete Usage response. Pricing
     // those same requests locally cannot correct a bill already received.
     const lostBill = current?.estimateOnly && !prior.estimateOnly && prior.cost > 0
     if (current && (current.calls > prior.calls || (current.calls === prior.calls && !lostBill))) continue
-    selected.set(key, prior)
+    selected.set(key, current?.platformAliases ? { ...prior, platformAliases: current.platformAliases } : prior)
     retained++
   }
-  if (!retained) return fresh
-  if (retained === selected.size) return cached
+  if (!retained && !repriced) return fresh
+  if (retained === selected.size && !rekeyed) return cached
 
-  const merged: ProviderDaySlice = { ...emptyAccountDaySlice(), accounts: Object.fromEntries(selected) }
-  for (const share of selected.values()) addSliceInto(merged, share)
+  const accounts = Object.fromEntries(selected)
+  const merged: ProviderDaySlice = { ...emptyAccountDaySlice(), accounts }
+  for (const [key, share] of selected) {
+    addSliceInto(merged, share)
+    // Keep a single key's breakdown only on the provider, as on a fresh day.
+    if (selected.size === 1) {
+      const { models, categories, projects, ...totals } = share
+      accounts[key] = totals
+    }
+  }
   // An older split may name the missing key but have no model attribution.
   creditCarriedRemainder(merged, merged.models ??= {})
   return merged

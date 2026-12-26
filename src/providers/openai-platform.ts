@@ -460,12 +460,15 @@ async function pagesForSource(source: SessionSource, dateRange: DateRange) {
   // results, join them before pricing so a bill replaces its estimate.
   const matches = reads.filter((read, i): read is FetchedPages => read !== null && prints[i] === print)
   if (matches.length === 1) return { key, pages }
+  // Only this fetch can tell the daily cache which missing keys were
+  // deliberately folded into this one. Carry local ids, never org prints.
+  const aliases = keys.filter((k, i) => k !== key && prints[i] === print && callAccountKey(k.id)).map(k => k.id)
   const hasResults = (pages: OpenAIPlatformPage<unknown>[] | null) => pages && !bucketResults(pages).next().done
   const complete = matches.find(read => hasResults(read.costPages) && hasResults(read.usagePages))
-  if (complete) return { key, pages: complete }
+  if (complete) return { key, pages: complete, aliases }
   const costPages = matches.find(read => hasResults(read.costPages))?.costPages ?? pages.costPages
   const usagePages = matches.find(read => hasResults(read.usagePages))?.usagePages ?? pages.usagePages
-  return { key, pages: { costPages, usagePages } }
+  return { key, pages: { costPages, usagePages }, aliases }
 }
 
 /** Drop memoized fetches, decrypted keys, issues and warn-once state (tests). */
@@ -745,6 +748,8 @@ function createParser(
           provider: 'openai-platform',
           model: row.model,
           ...(account ? { account } : {}),
+          ...(read.aliases?.length ? { platformAliases: read.aliases } : {}),
+          ...(usagePages === null ? { platformCostsOnly: true } : {}),
           ...(row.requestCount > 1 ? { requestCount: row.requestCount } : {}),
           ...(row.requestCount === 0 ? { supplementaryAccounting: true } : {}),
           inputTokens: row.inputTokens,

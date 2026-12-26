@@ -184,6 +184,10 @@ export type ParsedProviderCall = {
   // the machine. Set it through `callAccountKey`, which enforces the length
   // the session cache accepts.
   account?: string
+  // OpenAI Platform only. Local account ids deduplicated into this key
+  // during this fetch, and whether Costs answered without a Usage response.
+  platformAliases?: string[]
+  platformCostsOnly?: true
   // Reasoning effort the provider recorded for this call, validated against
   // the provider's own level vocabulary at parse time. Display metadata
   // only: never inferred from current config or token counts, and absent

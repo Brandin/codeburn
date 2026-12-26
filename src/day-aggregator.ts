@@ -281,6 +281,8 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           slice.cacheWriteTokens! += call.usage.cacheCreationInputTokens
 
           const sliceAccount = ensureAccount(slice, call.account ?? NO_ACCOUNT_KEY)
+          if (call.platformAliases) sliceAccount.platformAliases = call.platformAliases
+          if (call.platformCostsOnly) sliceAccount.platformCostsOnly = true
           sliceAccount.calls += callWeight
           sliceAccount.cost += call.costUSD
           sliceAccount.savingsUSD += callSavings
@@ -320,6 +322,9 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
       addSliceInto(slice, part)
       const share = slice.accounts && Object.hasOwn(slice.accounts, key) ? slice.accounts[key] : undefined
       if (!share) continue
+      const source = part.accounts?.[key]
+      if (source?.platformAliases) share.platformAliases = source.platformAliases
+      if (source?.platformCostsOnly) share.platformCostsOnly = true
       if (!billedPlatformSlices.has(part)) share.estimateOnly = true
       // Single-key days already carry these maps on the provider itself.
       if (parts.size > 1) {

@@ -3221,6 +3221,8 @@ function providerCallToCachedCall(call: ParsedProviderCall): CachedCall {
     ...(call.toolErrors ? { toolErrors: call.toolErrors } : {}),
     ...(call.nanoAiu != null ? { nanoAiu: call.nanoAiu } : {}),
     ...(call.requestCount != null ? { requestCount: call.requestCount } : {}),
+    ...(call.platformAliases ? { platformAliases: call.platformAliases } : {}),
+    ...(call.platformCostsOnly ? { platformCostsOnly: true } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
     ...(call.account ? { account: call.account } : {}),
@@ -3450,6 +3452,7 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
     ...(call.toolErrors ? { toolErrors: call.toolErrors } : {}),
     ...(call.nanoAiu != null ? { nanoAiu: call.nanoAiu } : {}),
     ...(call.requestCount != null ? { requestCount: call.requestCount } : {}),
+    ...(call.platformCostsOnly ? { platformCostsOnly: true } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
     ...(call.account ? { account: call.account } : {}),
@@ -3458,6 +3461,9 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
       ? { supplementaryAccounting: true }
       : {}),
   })
+  // Alias ids belong to local reconciliation. Keep them out of serialized
+  // calls, including the shallow copies passed to sync plugins.
+  if (call.platformAliases) Object.defineProperty(apiCall, 'platformAliases', { value: call.platformAliases })
   // Devin keeps its parse-time price because its cached model may differ from the pricing ID.
   apiCall.costBasis = call.billing === 'subscription' && storedCostUSD === 0 ? 'included'
     : apiCall.isEstimated ? 'estimated'

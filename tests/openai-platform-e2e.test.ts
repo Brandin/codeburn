@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { getDateRange } from '../src/cli-date.js'
 import { setIncludeOpenAIPlatformInTotals } from '../src/config.js'
+import { loadDailyCache } from '../src/daily-cache.js'
 import { loadPricing } from '../src/models.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
 import { clearOpenAIPlatformState } from '../src/providers/openai-platform.js'
@@ -89,9 +90,7 @@ beforeEach(() => {
   process.env['CODEBURN_WSL'] = 'off'
   process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
   process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
-  clearSessionCache()
-  clearLoadCacheMemo()
-  clearOpenAIPlatformState()
+  refresh()
   fetchStub.mockClear()
   globalThis.fetch = fetchStub as unknown as typeof fetch
 })
@@ -103,7 +102,144 @@ afterEach(() => {
   delete process.env['CODEBURN_WSL']
 })
 
+function refresh() {
+  clearSessionCache()
+  clearLoadCacheMemo()
+  clearOpenAIPlatformState()
+}
+
+const report = (provider: string, account?: string) =>
+  buildMenubarPayloadForRange(getDateRange('week'), { provider, account, optimize: false, timeline: false })
+
+// All refreshes refer to the same closed bucket, even after the clock
+// advances far enough to trigger a cache write. A null result means HTTP 403.
+function stubHistoricalDay(cache: string, results: (key: string, costs: boolean) => unknown[] | null) {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-10-28T15:00:00Z'))
+  process.env['CODEBURN_CACHE_DIR'] = join(home, cache)
+  const day = utcMidnightDaysAgo(2)
+  globalThis.fetch = async (input, init) => {
+    const key = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? ''
+    const rows = results(key, new URL(String(input)).pathname.endsWith('/costs'))
+    return rows ? Response.json(page(day, rows)) : new Response(null, { status: 403 })
+  }
+  setIncludeOpenAIPlatformInTotals(true)
+}
+
 describe('openai-platform end to end', () => {
+  it('updates a sealed estimate from Costs alone without losing Usage, including on a later reseal', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const date = '2026-10-26'
+    let bill: number | null = null
+    let requests: number | null = 100
+    stubHistoricalDay('costs-only', (_, costs) => {
+      if (costs) return bill === null ? null : [{ line_item: 'gpt-4.1, input', amount: { value: bill } }]
+      return requests === null ? null : [{
+        model: 'gpt-4.1', num_model_requests: requests, input_tokens: 6_000_000,
+        input_cached_tokens: 2_000_000, input_cache_write_tokens: 500_000, output_tokens: 125_000,
+      }]
+    })
+    const counters = { calls: 100, inputTokens: 3_500_000, outputTokens: 125_000, cacheReadTokens: 2_000_000, cacheWriteTokens: 500_000 }
+    expect((await report('all')).current).toMatchObject({ cost: 10, ...counters })
+
+    requests = null
+    for (const cost of [15, 6]) {
+      if (cost === 6) vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+      bill = cost
+      refresh()
+      for (const [provider, account] of [['all'], ['openai-platform'], ['openai-platform', 'personal']]) {
+        const { current, history, periodTotals } = await report(provider, account)
+        expect(current).toMatchObject({ cost, ...counters })
+        if (provider === 'all') expect(periodTotals?.week).toMatchObject({ cost, ...counters })
+        expect(current.topModels).toMatchObject([{ cost, ...counters }])
+        expect(current.topActivities).toMatchObject([{ cost, turns: 1 }])
+        expect(current.topProjects).toMatchObject([{ cost, sessions: 1 }])
+        expect(history.daily.find(d => d.date === date)).toMatchObject({ cost, ...counters, topModels: [{ cost, calls: 100 }] })
+      }
+    }
+    const sealed = (await loadDailyCache()).days.find(d => d.date === date)!
+    expect(sealed).toMatchObject({ cost: 6, ...counters })
+    const share = sealed.providers['openai-platform']!.accounts!.personal!
+    expect(share).toMatchObject({ cost: 6, ...counters })
+    expect(share.estimateOnly).toBeUndefined()
+
+    // A real, thinner Usage response is still a partial parse.
+    requests = 30
+    bill = 1
+    refresh()
+    expect((await report('all')).current).toMatchObject({ cost: 6, ...counters })
+  })
+
+  it.each(['split endpoints', 'missing storage'])('counts recovered aliases once with %s', async scenario => {
+    const storage = scenario === 'missing storage'
+    const storageKey = 'sk-admin-fixture-storage-e2e'
+    if (storage) process.env['OPENAI_ADMIN_KEY_STORAGE'] = storageKey
+    let recovered = false
+    stubHistoricalDay(scenario, (key, costs) => {
+      if (key === storageKey) {
+        if (recovered) return null
+        return costs ? [{ line_item: 'File storage', amount: { value: 90 } }] : []
+      }
+      // Without org headers the first read cannot identify the alias. Only
+      // the second read proves Personal and Business represent the same org.
+      const personal = key === PERSONAL_KEY
+      if (!recovered && (storage ? personal : personal === costs)) return null
+      return costs
+        ? [{ line_item: 'gpt-4.1, input', amount: { value: 2 } }]
+        : [{ model: 'gpt-4.1', num_model_requests: 12, input_tokens: 100_000 }]
+    })
+    const initial = await report('all')
+    expect(initial.current.cost).toBeCloseTo(storage ? 92 : 2.2)
+    recovered = true
+    refresh()
+    const cost = storage ? 92 : 2
+    for (const provider of ['all', 'openai-platform']) {
+      const { current, history } = await report(provider)
+      expect(current).toMatchObject({ cost, calls: 12, inputTokens: 100_000 })
+      expect(history.daily.find(d => d.date === '2026-10-26')).toMatchObject({ cost, calls: 12 })
+      expect(current.topProjects.reduce((sum, p) => sum + p.cost, 0)).toBe(cost)
+    }
+    expect((await report('openai-platform', 'business')).current.cost).toBe(0)
+    expect((await report('openai-platform', 'personal')).current.cost).toBe(2)
+    if (storage) expect((await report('openai-platform', 'storage')).current.cost).toBe(90)
+
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    refresh()
+    await report('all')
+    const sealed = (await loadDailyCache()).days.find(d => d.date === '2026-10-26')!
+    expect(sealed).toMatchObject({ cost, calls: 12 })
+    expect(Object.keys(sealed.providers['openai-platform']!.accounts!).sort()).toEqual(storage ? ['personal', 'storage'] : ['personal'])
+  })
+
+  it('keeps the filtered usage breakdown when only one key answers with a new bill', async () => {
+    let updated = false
+    stubHistoricalDay('filtered-costs', (key, costs) => {
+      if (key === BUSINESS_KEY) {
+        if (updated) return null
+        return costs ? [{ line_item: 'File storage', amount: { value: 90 } }] : []
+      }
+      if (!costs) return updated ? null : [{ model: 'gpt-4.1', input_tokens: 1000, num_model_requests: 1 }]
+      return updated ? [
+        { line_item: 'gpt-4.1, input', amount: { value: 4 } },
+        { line_item: 'File storage', amount: { value: 1 } },
+      ] : [{ line_item: 'gpt-4.1, input', amount: { value: 2 } }]
+    })
+    expect((await report('all')).current.cost).toBe(92)
+    updated = true
+    refresh()
+    const combined = await report('all')
+    expect(combined.current).toMatchObject({ cost: 95, calls: 1, inputTokens: 1000 })
+    expect(combined.current.providerDetails.find(p => p.id === 'openai-platform')?.accounts).toMatchObject([
+      { id: 'personal', cost: 5, calls: 1, inputTokens: 1000 }, { id: 'business', cost: 90, calls: 0 },
+    ])
+    const personal = await buildMenubarPayloadForRange(getDateRange('week'), {
+      provider: 'openai-platform', account: 'personal', exclude: ['Business'], optimize: false, timeline: false,
+    })
+    expect(personal.current).toMatchObject({ cost: 5, calls: 1, inputTokens: 1000 })
+    expect(personal.current.topModels).toMatchObject([{ cost: 4, calls: 1, inputTokens: 1000 }, { cost: 1, calls: 0 }])
+    expect(personal.history.daily.find(d => d.date === '2026-10-26')).toMatchObject({ cost: 5, calls: 1, inputTokens: 1000 })
+  })
+
   it('keeps a failed key’s zero-request storage bill through refresh, then accepts its correction', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-10-28T15:00:00Z'))
@@ -119,13 +255,6 @@ describe('openai-platform end to end', () => {
       return Response.json(page(day, costs
         ? [{ line_item: business ? 'File storage' : 'gpt-4.1, input', amount: { value: business ? storage : usage, currency: 'usd' } }]
         : business ? [] : [{ model: 'gpt-4.1', input_tokens: 1000, num_model_requests: 1 }]))
-    }
-    const report = (provider: string, account?: string) =>
-      buildMenubarPayloadForRange(getDateRange('week'), { provider, account, optimize: false, timeline: false })
-    const refresh = () => {
-      clearSessionCache()
-      clearLoadCacheMemo()
-      clearOpenAIPlatformState()
     }
     setIncludeOpenAIPlatformInTotals(true)
     expect((await report('all')).current).toMatchObject({ cost: 92, calls: 1 })
@@ -146,6 +275,7 @@ describe('openai-platform end to end', () => {
     const scoped = await report('openai-platform', 'business')
     expect(scoped.current).toMatchObject({ cost: 90, calls: 0 })
     expect(scoped.current.topModels).toMatchObject([{ cost: 90, calls: 0 }])
+    expect(scoped.current.topProjects).toMatchObject([{ cost: 90 }])
     expect(scoped.history.daily.find(d => d.date === date)).toMatchObject({ cost: 90, calls: 0, topModels: [{ cost: 90 }] })
     expect((await report('openai-platform', 'personal')).current.cost).toBe(2)
     const filtered = await buildMenubarPayloadForRange(getDateRange('week'), {
