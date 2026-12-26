@@ -231,18 +231,41 @@ describe('10. a tool with simply no login is one short line and one footer', () 
 })
 
 describe('9. small ones', () => {
-  it('rewrites the store only when a figure changed or the reading is ten minutes old', async () => {
+  it('records each successful Claude account poll after a minute and keeps the last success on failure', async () => {
     signIn(mainDir, UUID_A)
     const at = () => JSON.parse(readFileSync(storeFile(), 'utf8')).readings[`claude-account:${A}`].at
-    await run(async () => connected('Pro', 0.4), T0)
-    await run(async () => connected('Pro', 0.4), new Date(T0.getTime() + 2 * 60_000))
+    const poll = (seconds: number, result = connected('Pro', 0.22)) => collectQuota({
+      readers: [{ id: 'claude', name: 'Claude', read: async () => result }],
+      remember: true, now: () => new Date(T0.getTime() + seconds * 1000),
+    })
+    await poll(0)
+    await poll(30)
     expect(at()).toBe(T0.toISOString())
-    const changed = new Date(T0.getTime() + 4 * 60_000)
-    await run(async () => connected('Pro', 0.5), changed)
-    expect(at()).toBe(changed.toISOString())
-    const later = new Date(changed.getTime() + 11 * 60_000)
-    await run(async () => connected('Pro', 0.5), later)
-    expect(at()).toBe(later.toISOString())
+    await poll(60)
+    const lastSuccess = new Date(T0.getTime() + 60_000).toISOString()
+    expect(at()).toBe(lastSuccess)
+    const offline = await poll(180, failing)
+    expect(offline.providers[0]!.lastReading?.at).toBe(lastSuccess)
+    expect(at()).toBe(lastSuccess)
+    await poll(300)
+    expect(at()).toBe(new Date(T0.getTime() + 300_000).toISOString())
+    await poll(305, connected('Pro', 0.23))
+    expect(at()).toBe(new Date(T0.getTime() + 305_000).toISOString())
+  })
+
+  it('keeps the ten-minute write limit for unchanged readings from other providers', async () => {
+    const at = () => JSON.parse(readFileSync(storeFile(), 'utf8')).readings.codex.at
+    const poll = (minutes: number, percent: number) => collectQuota({
+      readers: [{ id: 'codex', name: 'Codex', read: async () => ({ ...connected('Plus', percent), provider: 'codex' }) }],
+      remember: true, now: () => new Date(T0.getTime() + minutes * 60_000),
+    })
+    await poll(0, 0.4)
+    await poll(2, 0.4)
+    expect(at()).toBe(T0.toISOString())
+    await poll(4, 0.5)
+    expect(at()).toBe(new Date(T0.getTime() + 4 * 60_000).toISOString())
+    await poll(14, 0.5)
+    expect(at()).toBe(new Date(T0.getTime() + 14 * 60_000).toISOString())
   })
 
   it('says why the default folder cannot be removed', async () => {
