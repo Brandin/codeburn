@@ -35,6 +35,7 @@ import type { GrokBuildAccountReport } from './grok-build.js'
 import { CLAUDE_ACCOUNT_KEY, MAX_READING_AGE_MS, loadLastReadings, lockLastReadings, saveLastReadings, toLastReading, type LastReading } from './last-reading.js'
 import { KEYCHAIN_TIMEOUT_MS, readKeychainPassword, type KeychainOutcome } from './security.js'
 import { footerHasStep, type ProviderName, type QuotaProvider } from './types.js'
+import { carryWindows, publishWindows } from './mission-windows.js'
 import type { DateRange } from '../types.js'
 import { wslHomes } from '../wsl.js'
 import { fetchZaiQuota } from './zai.js'
@@ -294,6 +295,7 @@ export function toCommandProvider(id: ProviderName, name: string, quota: QuotaPr
     ...(footerNote && !baseNotes.includes(footerNote) ? [footerNote] : []),
   ]
   const windows = toWindows(quota)
+  if (id === 'codex') carryWindows(quota, windows)
   const state = stateOf(quota)
   return {
     id,
@@ -599,6 +601,7 @@ export async function collectQuota(options: {
   const platformAccounts = await platformTask
   if (platformAccounts.length > 0) providers.push(platformProviderRow(platformAccounts[0]!))
   const grokBuildAccounts = await grokBuildTask
+  await publishWindows(codexAccounts)
 
   return {
     providers,
