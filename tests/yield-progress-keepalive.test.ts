@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 
@@ -21,7 +21,7 @@ vi.mock('child_process', async () => {
     ...actual,
     execFileSync: (file: string, args: string[], options: object) => {
       const out = actual.execFileSync(file, args, options)
-      if (clock.slow && file === 'git') {
+      if (clock.slow && isAbsolute(file) && /^git(?:\.exe)?$/i.test(basename(file))) {
         vi.setSystemTime(Date.now() + clock.callMs)
         clock.events.push('git')
       }

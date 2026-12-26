@@ -4,6 +4,7 @@ import { tmpdir } from 'os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
 import { cachedProjectIdentitiesForRange } from './daily-cache.js'
 import { fingerprint, fitsAnswer, readRepoFile, sweepRepoFiles, writeRepoFile, type Answers, type Fingerprint } from './yield-git-cache.js'
+import { gitLaunch } from './yield-git-launch.js'
 import { gitInvocationsIn } from './bash-utils.js'
 import { reportUnmatchedProjectPatterns } from './project-filter-warnings.js'
 import { beatProgressIfDue, filterProjectsByName, parseAllSessions } from './parser.js'
@@ -92,21 +93,7 @@ const SAFE_REF_PATTERN = /^[A-Za-z0-9._/\-]+$/
 // Node's 1 MB default would cut off a commit or tree list from a long history.
 const GIT_MAX_BUFFER = 512 * 1024 * 1024
 
-/**
- * Every git call reads only. No transport can run: GIT_ALLOW_PROTOCOL naming
- * no protocol wins over any protocol setting in a repository's config, so a
- * lazy fetch of a partial clone's missing objects fails instead of running
- * the remote. Also: no lazy fetch where git knows the switch, no prompt, no
- * optional lock writes, no signature program, and no caller variable that
- * points git at another repository or object store. Config passed through
- * the environment (GIT_CONFIG_*) is kept: it may carry settings such as
- * safe.directory that git needs to read at all, and the switches here win.
- */
-function gitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
-  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE']) delete env[name]
-  return env
-}
+const GIT_OPTIONS = ['-c', 'log.showSignature=false', '-c', 'protocol.allow=never']
 
 /** A git that hangs (a network-mounted repository, say) must not hang the report. */
 const GIT_TIMEOUT_MS = 120_000
@@ -118,16 +105,20 @@ function beat(): void {
   if (Date.now() - yieldStartedAt < BEAT_BUDGET_MS) beatProgressIfDue()
 }
 
-/** Throws when git fails, times out or its output overflows: for lists a verdict depends on. */
-function listGit(args: string[], cwd: string, input?: string, timeout = GIT_TIMEOUT_MS): string {
+/** Throws when git fails, times out or its output overflows. Large listings go straight to a file. */
+function listGit(args: string[], cwd: string, options: { input?: string; timeout?: number; stdin?: number; stdout?: number } = {}): string {
   try {
-    return execFileSync('git', [...GIT_OPTIONS, ...args], { cwd, input, timeout, env: gitEnv(), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER }).trim()
+    const { file, env } = gitLaunch()
+    const { input, timeout = GIT_TIMEOUT_MS, stdin, stdout } = options
+    const out = execFileSync(file, [...GIT_OPTIONS, ...args], {
+      cwd, input, timeout, env, encoding: 'utf-8', stdio: [stdin ?? 'pipe', stdout ?? 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER,
+    })
+    return stdout === undefined ? out.trim() : ''
   } finally {
     beat()
   }
 }
 
-const GIT_OPTIONS = ['-c', 'log.showSignature=false', '-c', 'protocol.allow=never']
 const LINES_CHUNK = 64 * 1024
 
 /** Like `listGit`, for a listing too large to hold: git writes to a private temporary file, read back a chunk at a time. */
@@ -136,7 +127,7 @@ function eachGitLine(args: string[], cwd: string, timeout: number, onLine: (line
   try {
     const fd = openSync(join(dir, 'out'), 'wx+', 0o600)
     try {
-      try { execFileSync('git', [...GIT_OPTIONS, ...args], { cwd, timeout, env: gitEnv(), stdio: ['pipe', fd, 'pipe'], maxBuffer: GIT_MAX_BUFFER }) } finally { beat() }
+      listGit(args, cwd, { timeout, stdout: fd })
       const chunk = Buffer.alloc(LINES_CHUNK)
       let rest = Buffer.alloc(0)
       for (let position = 0, read; (read = readSync(fd, chunk, 0, LINES_CHUNK, position)) > 0; position += read) {
@@ -165,7 +156,7 @@ function patchIdsOfOutput(args: string[], cwd: string, input?: string): string {
     const path = join(dir, 'out')
     const fd = openSync(path, 'wx+', 0o600)
     try {
-      try { execFileSync('git', [...GIT_OPTIONS, ...args], { cwd, input, timeout: GIT_TIMEOUT_MS, env: gitEnv(), stdio: ['pipe', fd, 'pipe'], maxBuffer: GIT_MAX_BUFFER }) } finally { beat() }
+      listGit(args, cwd, { input, stdout: fd })
       const size = fstatSync(fd).size
       // A patch over the buffer limit failed when it was held in memory; it still does.
       if (size > GIT_MAX_BUFFER) throw new Error('git output over the buffer limit')
@@ -175,10 +166,9 @@ function patchIdsOfOutput(args: string[], cwd: string, input?: string): string {
     }
     const stdin = openSync(path, 'r')
     try {
-      return execFileSync('git', [...GIT_OPTIONS, 'patch-id', '--stable'], { cwd, timeout: GIT_TIMEOUT_MS, env: gitEnv(), encoding: 'utf-8', stdio: [stdin, 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER }).trim()
+      return listGit(['patch-id', '--stable'], cwd, { stdin })
     } finally {
       closeSync(stdin)
-      beat()
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -290,7 +280,7 @@ function once(listings: Listings | undefined, cwd: string, key: string, read: ()
 }
 
 function listGitOnce(args: string[], cwd: string, listings: Listings | undefined, input?: string, scope: GitScope | null = 'full'): string {
-  return once(listings, cwd, [input ?? '', ...args].join('\0'), () => listGit(args, cwd, input), scope)
+  return once(listings, cwd, [input ?? '', ...args].join('\0'), () => listGit(args, cwd, { input }), scope)
 }
 
 /** Like `runGit`; a failure is kept for the run, as an answer (no such ref, say), and never saved. */
@@ -621,7 +611,7 @@ function unreachableCommits(cwd: string, commonDir: string, listings: Listings):
   }, 'full', value => !value || value.split('\n').every(isObjectId))
   if (!lost) return none
   const input = lost + '\n'
-  const read = (args: string[]) => once(listings, cwd, [input, ...args].join('\0'), () => listGit(args, cwd, input, left()), 'full')
+  const read = (args: string[]) => once(listings, cwd, [input, ...args].join('\0'), () => listGit(args, cwd, { input, timeout: left() }), 'full')
   return {
     log: read(['log', '--no-walk=unsorted', '--stdin', COMMIT_FORMAT]),
     parents: read(['log', '--no-walk=unsorted', '--stdin', '--format=%H %P']),
@@ -1411,7 +1401,7 @@ function resolveCommits(cwd: string, ids: readonly string[], listings: Listings)
   // A missing object in a partial clone would be fetched on demand.
   if (isPartialClone(cwd, listings)) return found
   // Which objects an id names depends on the object store alone, which the full fingerprint covers.
-  const read = (args: string[], input: string) => once(listings, cwd, [input, ...args].join('\0'), () => listGit(args, cwd, input, RESOLVE_MS), 'full')
+  const read = (args: string[], input: string) => once(listings, cwd, [input, ...args].join('\0'), () => listGit(args, cwd, { input, timeout: RESOLVE_MS }), 'full')
   const types = read(['cat-file', '--batch-check=%(objecttype) %(objectname)'], ids.join('\n') + '\n').split('\n')
   const shas = new Map(ids.flatMap((id, index) => {
     const [type, sha = ''] = (types[index] ?? '').split(' ')

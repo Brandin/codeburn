@@ -10,9 +10,27 @@ import * as fs from 'fs'
 import type { ProjectSummary, SessionSummary } from '../src/types.js'
 import { computeYield } from '../src/yield.js'
 
-const { parseAllSessionsMock } = vi.hoisted(() => ({
+const { parseAllSessionsMock, oldGit } = vi.hoisted(() => ({
   parseAllSessionsMock: vi.fn(),
+  oldGit: { enabled: false, hideConfig: false, configRead: false },
 }))
+
+vi.mock('child_process', async original => {
+  const actual = await original<typeof import('child_process')>()
+  return {
+    ...actual,
+    execFileSync(file: string, args: string[], options: { env: NodeJS.ProcessEnv }) {
+      if (!oldGit.enabled) return actual.execFileSync(file, args, options)
+      if (args.includes('config')) {
+        oldGit.configRead = true
+        if (oldGit.hideConfig) throw Object.assign(new Error('no match'), { status: 1 })
+      }
+      const env = { ...options.env }
+      delete env.GIT_NO_LAZY_FETCH
+      return actual.execFileSync(file, args, { ...options, env })
+    },
+  }
+})
 
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>()
@@ -307,13 +325,11 @@ describe('yield git listings', () => {
   /**
    * A blobless clone whose remote is an ext:: script that leaves a marker:
    * any fetch git attempts runs it. `promisor` replaces the clone's own
-   * partial-clone settings; `wrapper` puts a git first on PATH that drops
-   * GIT_NO_LAZY_FETCH (as older git ignores it) and, with `hideConfig`, hides
-   * every `git config` answer, so only the transport block stands in the way.
+   * partial-clone settings. The mock drops GIT_NO_LAZY_FETCH as older git
+   * would and can hide every `git config` answer to test the transport block alone.
    */
-  async function partialClone(opts: { promisor?: string; wrapper?: boolean; hideConfig?: boolean } = {}): Promise<{ category: string; transportRan: boolean }> {
+  async function partialClone(opts: { promisor?: string; legacy?: boolean; hideConfig?: boolean } = {}): Promise<{ category: string; transportRan: boolean }> {
     const root = await mkdtemp(join(tmpdir(), 'codeburn-yield-partial-'))
-    const path = process.env.PATH
     try {
       const source = join(root, 'source')
       const clone = join(root, 'clone')
@@ -343,20 +359,16 @@ describe('yield git listings', () => {
         git(clone, ['config', 'remote.origin.promisor', opts.promisor])
       }
       await rm(source, { recursive: true, force: true })
-      if (opts.wrapper) {
-        const bin = join(root, 'bin')
-        await mkdir(bin)
-        const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim()
-        const hide = opts.hideConfig ? 'for a in "$@"; do [ "$a" = config ] && exit 1; done\n' : ''
-        await writeFile(join(bin, 'git'), `#!/bin/sh\nunset GIT_NO_LAZY_FETCH\n${hide}exec '${realGit}' "$@"\n`, { mode: 0o755 })
-        process.env.PATH = `${bin}:${path}`
-      }
+      oldGit.enabled = !!opts.legacy
+      oldGit.hideConfig = !!opts.hideConfig
+      oldGit.configRead = false
 
       parseAllSessionsMock.mockResolvedValue([{ project: 'app', projectPath: clone, sessions: [makeSession({ sessionId: 'partial' })] } as ProjectSummary])
       const summary = await computeYield(range)
+      if (opts.legacy) expect(oldGit.configRead).toBe(true)
       return { category: summary.details[0]!.category, transportRan: existsSync(marker) }
     } finally {
-      process.env.PATH = path
+      oldGit.enabled = false
       await rm(root, { recursive: true, force: true })
     }
   }
@@ -366,12 +378,12 @@ describe('yield git listings', () => {
   })
 
   it('knows a partial clone by any true promisor value, even where git ignores GIT_NO_LAZY_FETCH', async () => {
-    expect(await partialClone({ promisor: 'yes', wrapper: true })).toEqual({ category: 'productive', transportRan: false })
-    expect(await partialClone({ promisor: '1', wrapper: true })).toEqual({ category: 'productive', transportRan: false })
+    expect(await partialClone({ promisor: 'yes', legacy: true })).toEqual({ category: 'productive', transportRan: false })
+    expect(await partialClone({ promisor: '1', legacy: true })).toEqual({ category: 'productive', transportRan: false })
   })
 
   it('runs no transport even when a partial clone goes unrecognised and git ignores GIT_NO_LAZY_FETCH', async () => {
-    expect((await partialClone({ wrapper: true, hideConfig: true })).transportRan).toBe(false)
+    expect((await partialClone({ legacy: true, hideConfig: true })).transportRan).toBe(false)
   })
 
   it('reports a session untracked, not productive or abandoned, when git cannot list the history', async () => {
