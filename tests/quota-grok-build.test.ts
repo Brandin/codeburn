@@ -27,6 +27,17 @@ describe('Grok Build usage decode', () => {
     })).toBeCloseTo(72.115, 2)
   })
 
+  it.each([
+    { planUsage: { autoPercentUsed: 0.5 }, expected: 0.5 },
+    { planUsage: { apiPercentUsed: 1 }, expected: 1 },
+    { planUsage: { totalPercentUsed: '0.5' }, expected: 0.5 },
+    { planUsage: { autoPercentUsed: 0.5, apiPercentUsed: 2, totalPercentUsed: 80 }, expected: 2 },
+    { planUsage: { autoPercentUsed: -1, totalPercentUsed: 105 }, expected: 100 },
+    { planUsage: { limit: 200, totalSpend: 1, apiPercentUsed: 80 }, expected: 0.5 },
+  ])('decodes $planUsage as $expected% used', ({ planUsage, expected }) => {
+    expect(decodeGrokBuildUsage({ planUsage })?.window.usedPct).toBe(expected)
+  })
+
   it('reads a weekly window from both billing cycle boundaries', () => {
     const decoded = decodeGrokBuildUsage({
       billingCycleStart: NOW,

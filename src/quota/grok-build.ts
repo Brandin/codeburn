@@ -54,7 +54,8 @@ function clampPct(value: number): number {
 function asPercent(value: unknown): number | null {
   const parsed = num(value)
   if (parsed === null || parsed < 0) return null
-  return clampPct(parsed <= 1 ? parsed * 100 : parsed)
+  // The dashboard's *PercentUsed fields are already in percent, even below 1%.
+  return clampPct(parsed)
 }
 
 function cycleDate(value: unknown): Date | undefined {
