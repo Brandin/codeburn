@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { describe, expect, it, vi } from 'vitest'
 
 import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
 import { decodeGrokBuildUsage, grokBuildUsedPct } from '../src/quota/grok-build.js'
@@ -7,7 +11,10 @@ import {
   grokBuildKeyId,
   grokBuildLabelProblem,
   readGrokBuildKeyValues,
+  saveGrokBuildKey,
 } from '../src/providers/grok-build-keys.js'
+import type { SecretStore } from '../src/secret-store.js'
+import { accountBadges } from '../windows/src/lib/accounts'
 import { projectQuotaWindow } from '../windows/src/lib/plan'
 
 const NOW = Date.parse('2026-12-24T12:00:00.000Z')
@@ -25,6 +32,7 @@ describe('Grok Build key labels', () => {
 describe('Grok Build environment keys', () => {
   const first = 'crsr_test_grok_build_first'
   const second = 'crsr_test_grok_build_second'
+  const numbered = 'crsr_test_grok_build_numbered'
 
   it('gives the plain key and a distinct DEFAULT key separate ids and labels', async () => {
     const env = { CURSOR_API_KEY_DEFAULT: second, CURSOR_API_KEY: first }
@@ -38,8 +46,65 @@ describe('Grok Build environment keys', () => {
     ]))
   })
 
+  it('keeps the explicit DEFAULT_2 account on its ring when DEFAULT is added', async () => {
+    const original = { CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT_2: numbered }
+    const before = getGrokBuildKeys({ env: original })
+    const env = { ...original, CURSOR_API_KEY_DEFAULT: second }
+    const keys = getGrokBuildKeys({ env })
+    expect.soft(keys).toEqual([...before, expect.objectContaining({ id: 'default-3', label: 'Default 3' })])
+    expect.soft(accountBadges(keys)).toEqual({ default: 'D', 'default-2': 'D2', 'default-3': 'D3' })
+    expect(await readGrokBuildKeyValues({ env })).toEqual(new Map([
+      ['default', first],
+      ['default-2', numbered],
+      ['default-3', second],
+    ]))
+  })
+
+  it('only shadows a stored Default 2 when the environment explicitly names it', async ({ onTestFinished }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'codeburn-grok-keys-'))
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+    let value: string | null = null
+    const retrieveAsync = vi.fn(async () => value)
+    const store: SecretStore = {
+      store: secret => { value = secret },
+      retrieve: () => value,
+      retrieveAsync,
+      delete: () => { value = null },
+      method: () => 'keychain',
+    }
+    const env = { CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT: second }
+    const opts = { env, metadataPath: join(dir, 'keys.json'), createStore: () => store, openStore: () => store }
+    const saved = await saveGrokBuildKey('Default 2', numbered, opts)
+    expect.soft(saved.shadowedByEnv).toBeUndefined()
+    const keys = getGrokBuildKeys(opts)
+    expect.soft(keys).toMatchObject([
+      { id: 'default', label: 'Default', source: 'env' },
+      { id: 'default-2', label: 'Default 2', source: 'store' },
+      { id: 'default-3', label: 'Default 3', source: 'env' },
+    ])
+    expect.soft(accountBadges(keys)).toEqual({ default: 'D', 'default-2': 'D2', 'default-3': 'D3' })
+    expect(retrieveAsync).toHaveBeenCalledTimes(1) // Save verification only.
+    expect.soft(await readGrokBuildKeyValues(opts)).toEqual(new Map([
+      ['default', first],
+      ['default-2', numbered],
+      ['default-3', second],
+    ]))
+    expect(retrieveAsync).toHaveBeenCalledTimes(2)
+
+    const override = 'crsr_test_grok_build_override'
+    const explicit = { ...opts, env: { ...env, CURSOR_API_KEY_DEFAULT_2: override } }
+    expect((await saveGrokBuildKey('Default 2', numbered, explicit)).shadowedByEnv).toBe(true)
+    expect(getGrokBuildKeys(explicit)[1]).toMatchObject({ id: 'default-2', source: 'env' })
+    expect((await readGrokBuildKeyValues(explicit)).get('default-2')).toBe(override)
+    expect(retrieveAsync).toHaveBeenCalledTimes(3) // No lookup for the shadowed key.
+  })
+
+  it('does not reserve a numbered alias discarded as an exact duplicate', async () => {
+    const env = { CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT: second, CURSOR_API_KEY_DEFAULT_2: second }
+    expect(await readGrokBuildKeyValues({ env })).toEqual(new Map([['default', first], ['default-2', second]]))
+  })
+
   it('deduplicates values before assigning ids and skips an occupied -2 suffix', async () => {
-    const numbered = 'crsr_test_grok_build_numbered'
     const env = {
       CURSOR_API_KEY_TEAM__A: second,
       CURSOR_API_KEY_TEAM_A_2: numbered,
@@ -52,11 +117,13 @@ describe('Grok Build environment keys', () => {
       ['team-a-2', numbered],
       ['team-a-3', second],
     ]))
-    expect(getGrokBuildKeys({ env })).toMatchObject([
+    const keys = getGrokBuildKeys({ env })
+    expect(keys).toMatchObject([
       { id: 'team-a', label: 'Team A' },
       { id: 'team-a-2', label: 'Team A 2' },
       { id: 'team-a-3', label: 'Team A 3' },
     ])
+    expect(accountBadges(keys)).toEqual({ 'team-a': 'T', 'team-a-2': 'T2', 'team-a-3': 'T3' })
   })
 })
 

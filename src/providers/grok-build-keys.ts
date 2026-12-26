@@ -103,7 +103,7 @@ export function grokBuildSecretSpec(id: string, metadataPath: string = grokBuild
   }
 }
 
-function envKeyEntries(env: NodeJS.ProcessEnv): GrokBuildKeyEntry[] {
+function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredGrokBuildKey[]): GrokBuildKeyEntry[] {
   let plain: string | undefined
   const suffixed: Array<{ name: string; suffix: string; value: string }> = []
   for (const [name, raw] of Object.entries(env)) {
@@ -127,11 +127,17 @@ function envKeyEntries(env: NodeJS.ProcessEnv): GrokBuildKeyEntry[] {
   }
   if (plain && !seen.has(plain)) kept.unshift({ id: 'default', value: plain })
 
-  const ids = new Set<string>()
+  // An explicit env id wins over the same stored id. Generated suffixes must
+  // leave every stored id and every retained env name available to its owner.
+  const reserved = new Set([...kept, ...stored].map(key => key.id))
+  const assigned = new Set<string>()
   return kept.map(row => {
     let id = row.id
-    for (let n = 2; ids.has(id); n++) id = `${row.id}-${n}`
-    ids.add(id)
+    if (assigned.has(id)) {
+      let n = 2
+      do { id = `${row.id}-${n++}` } while (reserved.has(id) || assigned.has(id))
+    }
+    assigned.add(id)
     return { id, label: titleCase(id), value: row.value, keyHash: hashKey(row.value), source: 'env' }
   })
 }
@@ -229,7 +235,7 @@ export async function saveGrokBuildKey(
 
   const spec = grokBuildSecretSpec(id, metadataPath)
   const store = createStore(spec)
-  const saved = await withMetadataLock(metadataPath, async assertOwner => {
+  const { saved, stored } = await withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredGrokBuildKeys(metadataPath)
     const previous = existing.find(k => k.id === id)
     const others = existing.filter(k => k.id !== id)
@@ -245,14 +251,15 @@ export async function saveGrokBuildKey(
         throw new GrokBuildKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
       }
       const row: StoredGrokBuildKey = { id, label: displayLabel, keyHash: hashKey(secret), storage: store.method() }
-      writeStoredKeys(metadataPath, [...others, row])
+      const stored = [...others, row]
+      writeStoredKeys(metadataPath, stored)
       if (previous && previous.storage !== row.storage) openStore(spec, previous.storage).delete()
-      return row
+      return { saved: row, stored }
     } finally {
       valueMemo.delete(id)
     }
   })
-  const shadowed = envKeyEntries(opts.env).some(k => k.id === id)
+  const shadowed = envKeyEntries(opts.env, stored).some(k => k.id === id)
   return { ...saved, ...(shadowed ? { shadowedByEnv: true as const } : {}) }
 }
 
@@ -286,8 +293,8 @@ function orderKeys(keys: GrokBuildKey[]): GrokBuildKey[] {
 
 /** Configured keys without values. Env wins over a stored key with the same id. */
 export function getGrokBuildKeys(opts: GrokBuildKeyOptions): GrokBuildKey[] {
-  const env = envKeyEntries(opts.env)
   const stored = readStoredGrokBuildKeys(opts.metadataPath ?? grokBuildKeysMetadataPath())
+  const env = envKeyEntries(opts.env, stored)
   const byId = new Map<string, GrokBuildKey>()
   for (const key of stored) byId.set(key.id, { id: key.id, label: key.label, keyHash: key.keyHash, source: 'store' })
   for (const key of env) byId.set(key.id, { id: key.id, label: key.label, keyHash: key.keyHash, source: 'env' })
@@ -301,8 +308,8 @@ export async function readGrokBuildKeyValues(
   opts: GrokBuildKeyOptions,
 ): Promise<Map<string, string>> {
   const { metadataPath, openStore, runner } = storeOptions(opts)
-  const env = envKeyEntries(opts.env)
   const stored = readStoredGrokBuildKeys(metadataPath)
+  const env = envKeyEntries(opts.env, stored)
   const out = new Map<string, string>()
   for (const key of env) out.set(key.id, key.value)
 
