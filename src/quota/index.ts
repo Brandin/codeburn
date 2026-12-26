@@ -108,8 +108,8 @@ export type ClaudeProfileToday = {
  *  account is known to be signed in, or CodeBurn cannot tell which one is. */
 export type RememberedAccount = { id: string; label: string; state: 'otherAccountSignedIn' | 'signedInAccountUnknown'; lastReading: LastReading }
 
-/** One Codex login's live limit. Present only when two or more homes have an
- *  auth.json. `providers[]` still carries the ~/.codex login as `codex`. */
+/** One Codex login's live limit. Present only for multiple distinct logins.
+ *  `providers[]` still carries the ~/.codex login as `codex`. */
 export type CodexAccountReport = {
   exportKey?: string
   checkedAt?: string
@@ -376,11 +376,39 @@ function accountFromProvider(home: CodexAccountHome, row: QuotaCommandProvider):
   }
 }
 
-function accountFromQuota(home: CodexAccountHome, quota: QuotaProvider | 'timeout'): CodexAccountReport {
-  if (quota === 'timeout') {
-    return { id: home.id, label: home.label, path: home.path, available: false, windows: [], error: 'Timed out.' }
+async function collectCodexQuota(
+  homes: CodexAccountHome[],
+  readDefault: () => Promise<QuotaCommandProvider>,
+  readHome: typeof readCodexAccount,
+  timeoutMs: number,
+): Promise<{ provider: QuotaCommandProvider; accounts?: CodexAccountReport[] }> {
+  // Only a known workspace match can replace the default read. Without
+  // ~/.codex/auth.json, discovery can also return just the pinned homes.
+  const pinnedIndex = homes.findIndex(home => home.matchesPrimary)
+  const primary = pinnedIndex < 0 ? await readDefault() : undefined
+  if (primary && homes.length < 2) return { provider: primary }
+  const primaryCheckedAt = new Date().toISOString()
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const timedOut = new Promise<'timeout'>(resolve => { controller.signal.addEventListener('abort', () => resolve('timeout')) })
+  try {
+    const readings = await Promise.all(homes.map(async home => {
+      if (home.primary && primary) return { home, row: primary, checkedAt: primaryCheckedAt }
+      const quota = await Promise.race([readHome(home, controller.signal), timedOut])
+      const row = quota === 'timeout' ? timedOutRow('codex', 'Codex') : toCommandProvider('codex', 'Codex', quota)
+      return { home, row, checkedAt: new Date().toISOString() }
+    }))
+    const provider = primary ?? readings[pinnedIndex]!.row
+    if (homes.length < 2) return { provider }
+    const accounts = readings.map(({ home, row, checkedAt }) => {
+      const account = accountFromProvider(home, row)
+      return home.exportKey ? { ...account, exportKey: home.exportKey, checkedAt } : account
+    })
+    return { provider, accounts }
+  } finally {
+    clearTimeout(timer)
   }
-  return accountFromProvider(home, toCommandProvider('codex', home.label, quota))
 }
 
 function toProfileRow(source: ClaudeConfigSource, quota: QuotaProvider | 'timeout'): ClaudeProfileReport {
@@ -461,14 +489,12 @@ export async function collectQuota(options: {
   let cursorKeychain: Promise<KeychainOutcome> | undefined
   const readCursorKeychain: CursorKeychainReader = (service, accounts) =>
     (cursorKeychain ??= readKeychainPassword(service, accounts))
-  let primaryCodexCheckedAt: string | undefined
-  const providersTask = Promise.all(readers.map(async entry => {
+  const readProvider = async (entry: typeof readers[number]) => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const timedOut = new Promise<'timeout'>(resolve => { controller.signal.addEventListener('abort', () => resolve('timeout')) })
     try {
       const quota = await Promise.race([entry.read(controller.signal, readCursorKeychain), timedOut])
-      if (entry.id === 'codex') primaryCodexCheckedAt = new Date().toISOString()
       if (quota === 'timeout') {
         return timedOutRow(entry.id, entry.name)
       }
@@ -476,6 +502,15 @@ export async function collectQuota(options: {
     } finally {
       clearTimeout(timer)
     }
+  }
+  let codexAccounts: CodexAccountReport[] | undefined
+  const providersTask = Promise.all(readers.map(async entry => {
+    if (entry.id !== 'codex' || !options.codexAccountHomes) return readProvider(entry)
+    const { provider, accounts } = await collectCodexQuota(
+      await homesTask, () => readProvider(entry), options.codexAccountReader ?? readCodexAccount, timeoutMs,
+    )
+    codexAccounts = accounts
+    return provider
   }))
   const profilesTask: Promise<{ rows: ClaudeProfileReport[]; today: Map<string, ClaudeProfileToday> } | undefined> = profileSources.length === 0
     ? Promise.resolve(undefined)
@@ -561,30 +596,6 @@ export async function collectQuota(options: {
     remembered = await rememberReadings(providers, claudeProfiles ?? [], rowSource, loginsBefore, profileSources.length > 0, options.now?.() ?? new Date(), lock !== null).catch(() => [])
     await lock?.release()
   }
-  let codexAccounts: CodexAccountReport[] | undefined
-  const homes = await homesTask
-  if (homes.length > 1 && providers.some(row => row.id === 'codex')) {
-    const codexRow = providers.find(row => row.id === 'codex')
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
-    const timedOut = new Promise<'timeout'>(resolve => { controller.signal.addEventListener('abort', () => resolve('timeout')) })
-    const read = options.codexAccountReader ?? readCodexAccount
-    try {
-      codexAccounts = await Promise.all(homes.map(async home => {
-        // The default Codex row is already this login. A second fetch would
-        // refresh ~/.codex/auth.json twice in one command.
-        const primary = home.primary ? codexRow : undefined
-        const account = primary
-          ? accountFromProvider(home, primary)
-          : accountFromQuota(home, await Promise.race([read(home, controller.signal), timedOut]))
-        const checkedAt = primary ? primaryCodexCheckedAt : new Date().toISOString()
-        return home.exportKey && checkedAt ? { ...account, exportKey: home.exportKey, checkedAt } : account
-      }))
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
   const platformAccounts = await platformTask
   if (platformAccounts.length > 0) providers.push(platformProviderRow(platformAccounts[0]!))
   const grokBuildAccounts = await grokBuildTask

@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import type { CodexAccountHome } from '../src/codex-accounts.js'
+import { discoverCodexAccountHomes, type CodexAccountHome } from '../src/codex-accounts.js'
 import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
 import type { QuotaProvider } from '../src/quota/types.js'
 
@@ -26,15 +29,125 @@ const homes: CodexAccountHome[] = [
   { id: 'business', label: 'Business', path: '/home/ada/.codex_business', authPath: '/home/ada/.codex_business/auth.json', primary: false },
 ]
 
+function discover(workspaces: Record<string, string>) {
+  const homeDir = mkdtempSync(join(tmpdir(), 'codeburn-quota-homes-'))
+  onTestFinished(() => rmSync(homeDir, { recursive: true, force: true }))
+  for (const [dir, accountId] of Object.entries(workspaces)) {
+    mkdirSync(join(homeDir, dir))
+    writeFileSync(join(homeDir, dir, 'auth.json'), JSON.stringify({ tokens: { account_id: accountId } }))
+  }
+  return () => discoverCodexAccountHomes({ homeDir, codexHome: null, configHomes: [] })
+}
+
 describe('collectQuota codex accounts', () => {
-  it('keeps the ~/.codex row and reports the other login without reading it twice', async () => {
-    const readAccount = vi.fn(async () => business)
+  it('reads only the pinned homes and reuses the default workspace even when it sorts last', async () => {
+    const reads: string[] = []
     const report = await collectQuota({
-      readers: [{ id: 'codex', name: 'Codex', read: async () => personal }],
+      provider: 'codex',
+      readers: [{ id: 'codex', name: 'Codex', read: async () => { reads.push('.codex'); return personal } }],
+      codexAccountHomes: discover({ '.codex': 'one', '.codex_personal': 'one', '.codex_business': 'two' }),
+      codexAccountReader: async home => {
+        reads.push(home.id)
+        return home.id === 'personal' ? personal : business
+      },
+    })
+
+    expect(reads.sort()).toEqual(['business', 'personal'])
+    expect(report.codexAccounts).toMatchObject([
+      { id: 'business', label: 'Business', path: expect.stringContaining('.codex_business'), plan: 'Business' },
+      { id: 'personal', label: 'Personal', path: expect.stringContaining('.codex_personal'), plan: 'Plus' },
+    ])
+    expect(report.providers).toMatchObject([
+      { id: 'codex', name: 'Codex', plan: 'Plus', windows: report.codexAccounts![1]!.windows },
+    ])
+    expect(JSON.stringify(report)).not.toMatch(/matchesPrimary|accountId|authPath/)
+  })
+
+  it('reads a single pinned duplicate once without adding an accounts list', async () => {
+    const readDefault = vi.fn(async () => personal)
+    const readAccount = vi.fn(async (_home: CodexAccountHome) => business)
+    const report = await collectQuota({
+      provider: 'codex',
+      readers: [{ id: 'codex', name: 'Codex', read: readDefault }],
+      codexAccountHomes: discover({ '.codex': 'team', '.codex_business': 'team' }),
+      codexAccountReader: readAccount,
+    })
+    expect(readDefault).not.toHaveBeenCalled()
+    expect(readAccount.mock.calls.map(([home]) => home.id)).toEqual(['business'])
+    expect(report.providers).toMatchObject([{ id: 'codex', plan: 'Business' }])
+    expect(report.codexAccounts).toBeUndefined()
+  })
+
+  it('keeps a failed default workspace on both rows without retrying or borrowing a healthy login', async () => {
+    const readDefault = vi.fn(async () => business)
+    const failed: QuotaProvider = {
+      provider: 'codex', connection: 'terminalFailure', planLabel: null, primary: null,
+      details: [], footerLines: ['Login expired.'], loginExpired: true,
+    }
+    const report = await collectQuota({
+      provider: 'codex',
+      readers: [{ id: 'codex', name: 'Codex', read: readDefault }],
+      codexAccountHomes: discover({ '.codex': 'two', '.codex_personal': 'one', '.codex_business': 'two' }),
+      codexAccountReader: async home => home.id === 'business' ? failed : personal,
+    })
+    expect(readDefault).not.toHaveBeenCalled()
+    expect(report.providers).toMatchObject([
+      { id: 'codex', available: false, state: 'loginExpired', status: 'loginExpired', error: 'Login expired.' },
+    ])
+    expect(report.codexAccounts).toMatchObject([
+      { id: 'business', available: false, windows: [], error: 'Login expired.' },
+      { id: 'personal', available: true, plan: 'Plus' },
+    ])
+  })
+
+  it('starts the other home while the pinned default is pending and shares its timeout with the provider', async () => {
+    const events: string[] = []
+    const report = await collectQuota({
+      provider: 'codex',
+      timeoutMs: 10,
+      readers: [{ id: 'codex', name: 'Codex', read: async () => { throw new Error('duplicate read') } }],
+      codexAccountHomes: discover({ '.codex': 'two', '.codex_business': 'two', '.codex_personal': 'one' }),
+      codexAccountReader: async (home, signal) => {
+        events.push(home.id)
+        if (home.id === 'personal') return personal
+        signal.addEventListener('abort', () => events.push('timeout'))
+        return new Promise<QuotaProvider>(() => {})
+      },
+    })
+    expect(events).toEqual(['business', 'personal', 'timeout'])
+    expect(report.providers).toMatchObject([{ id: 'codex', state: 'unavailable', error: 'Timed out.' }])
+    expect(report.codexAccounts).toMatchObject([
+      { id: 'business', available: false, error: 'Timed out.' },
+      { id: 'personal', available: true, plan: 'Plus' },
+    ])
+  })
+
+  it('keeps the default reader when neither pinned workspace is known to match it', async () => {
+    const readDefault = vi.fn(async (): Promise<QuotaProvider> => ({
+      provider: 'codex', connection: 'disconnected', planLabel: null, primary: null, details: [], footerLines: [],
+    }))
+    const report = await collectQuota({
+      provider: 'codex',
+      readers: [{ id: 'codex', name: 'Codex', read: readDefault }],
+      codexAccountHomes: discover({ '.codex_personal': 'one', '.codex_business': 'two' }),
+      codexAccountReader: async home => home.id === 'personal' ? personal : business,
+    })
+    expect(readDefault).toHaveBeenCalledTimes(1)
+    expect(report.providers).toMatchObject([{ id: 'codex', state: 'noLogin' }])
+    expect(report.codexAccounts?.map(row => row.plan)).toEqual(['Business', 'Plus'])
+  })
+
+  it('keeps the ~/.codex row and reports the other login without reading it twice', async () => {
+    const readDefault = vi.fn(async () => personal)
+    const readAccount = vi.fn(async (_home: CodexAccountHome) => business)
+    const report = await collectQuota({
+      provider: 'codex',
+      readers: [{ id: 'codex', name: 'Codex', read: readDefault }],
       codexAccountHomes: async () => homes,
       codexAccountReader: readAccount,
     })
 
+    expect(readDefault).toHaveBeenCalledTimes(1)
     expect(readAccount).toHaveBeenCalledTimes(1)
     expect(readAccount.mock.calls[0]?.[0]).toMatchObject({ id: 'business' })
     expect(report.providers.map(row => ({ id: row.id, plan: row.plan }))).toEqual([{ id: 'codex', plan: 'Plus' }])
@@ -60,12 +173,15 @@ describe('collectQuota codex accounts', () => {
     expect(table).not.toContain('Codex (Plus)')
   })
 
-  it('omits codexAccounts when the caller found only one home', async () => {
+  it('reads the default once and omits codexAccounts when it is the only home', async () => {
+    const readDefault = vi.fn(async () => personal)
     const report = await collectQuota({
-      readers: [{ id: 'codex', name: 'Codex', read: async () => personal }],
-      codexAccountHomes: async () => [],
+      provider: 'codex',
+      readers: [{ id: 'codex', name: 'Codex', read: readDefault }],
+      codexAccountHomes: discover({ '.codex': 'one' }),
       codexAccountReader: async () => { throw new Error('no second login to read') },
     })
+    expect(readDefault).toHaveBeenCalledTimes(1)
     expect(report.codexAccounts).toBeUndefined()
     expect(renderQuotaTable(report, { color: false })).toContain('Codex (Plus)')
   })

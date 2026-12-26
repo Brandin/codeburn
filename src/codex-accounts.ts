@@ -27,8 +27,10 @@ export type CodexAccountHome = {
   /** Directory that holds this login's auth.json. */
   path: string
   authPath: string
-  /** The Codex app login at ~/.codex. The single Codex quota row already reads it. */
+  /** The Codex app home at ~/.codex. */
   primary: boolean
+  /** This pinned home replaced ~/.codex during workspace deduplication. */
+  matchesPrimary?: true
 }
 
 const SIBLING_HOME = /^\.codex[_-].+/
@@ -159,8 +161,8 @@ function distinctLogins<T extends { primary: boolean; accountId?: string }>(home
 }
 
 /**
- * Homes that each hold a Codex `auth.json`. Returns nothing unless at least two
- * exist, so a machine with one login keeps the single Codex quota row.
+ * Homes to read for quota. A single login only needs an entry when a pinned
+ * home replaces the default as the source for the Codex provider row.
  * `~/.codex` is always a candidate. So is `CODEX_HOME` when it points somewhere
  * else, every sibling `~/.codex_*` / `~/.codex-*`, and `codexHomes` in config.json.
  */
@@ -189,13 +191,15 @@ export async function discoverCodexAccountHomes(
     const accountId = raw ? authIdentity(raw).accountId : undefined
     found.push({ id, label, path: dir, authPath, primary: key === primaryKey, ...(accountId ? { accountId } : {}) })
   }
+  const primaryId = found.find(home => home.primary)?.accountId
   const homes: CodexAccountHome[] = distinctLogins(found).map(({ id, label, path, authPath, primary, accountId }) => ({
     id, label, path, authPath, primary,
+    ...(!primary && accountId && accountId === primaryId ? { matchesPrimary: true as const } : {}),
     ...(process.env['CODEBURN_MISSION_CONTROL_EXPORT'] === '1' && accountId
       ? { exportKey: createHash('sha256').update('mission-control:codex:v1:' + accountId).digest('hex') } : {}),
   }))
 
-  if (homes.length < 2) return []
+  if (homes.length < 2 && !homes[0]?.matchesPrimary) return []
   homes.sort((a, b) => Number(b.primary) - Number(a.primary) || a.label.localeCompare(b.label))
   return homes
 }
