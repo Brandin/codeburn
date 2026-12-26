@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'fs'
-import { execFileSync } from 'child_process'
 import { isAbsolute, join } from 'path'
 import { homedir } from 'os'
+import { probeClaudeVersion } from '../cli-helpers.js'
 import type { ActionKind, ActionPlan, PlannedChange } from './types.js'
 import { sha256 } from './backup.js'
 import {
@@ -56,23 +56,6 @@ type ResolvedPaths = {
   // Not a path, but resolved from the same context: the injectable installed-
   // version probe the defer-alwaysload version gate consults.
   claudeVersion: () => string | null
-}
-
-// `claude --version` prints e.g. "2.1.130 (Claude Code)"; any failure (binary
-// missing, timeout, non-zero exit) yields null and version-gated plans
-// degrade to a manual note instead of guessing.
-const CLAUDE_VERSION_PROBE_TIMEOUT_MS = 3000
-
-function probeClaudeVersion(): string | null {
-  try {
-    return execFileSync('claude', ['--version'], {
-      encoding: 'utf-8',
-      timeout: CLAUDE_VERSION_PROBE_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
-  } catch {
-    return null
-  }
 }
 
 function resolvePaths(ctx: PlanContext): ResolvedPaths {
