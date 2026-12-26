@@ -14,6 +14,7 @@ import {
   capacityLine,
   estimateSource,
   isEstimate,
+  limitWarning,
   platformWindows,
   ringCaption,
   type PlatformAccount,
@@ -997,7 +998,7 @@ function PlatformGlance({
               </div>
             </div>
           ) : (
-            <p className="dock-budget-line">No spend limit or balance entry set</p>
+            <p className="dock-budget-line">{limitWarning(account) ?? 'No spend limit or balance entry set'}</p>
           )}
         </section>
       ) : null}

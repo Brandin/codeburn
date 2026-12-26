@@ -103,6 +103,18 @@ describe('OpenAI Platform rings', () => {
     expect(estimateSource(limited)).toBeNull()
   })
 
+  it('keeps spend visible when the monthly limit alone could not be read', () => {
+    const key = account({ id: 'work', label: 'Work' })
+    const note = "This key cannot read the organization's spend limit (HTTP 403), so no limit ring is shown."
+    const failed = { ...key, limitUnread: true as const }
+    const legacy = { ...key, notes: [note] }
+    for (const answer of [failed, legacy]) {
+      expect(summaryLines(answer)).toEqual(['$12.40 this month · $1.20 today', 'Monthly spend limit unavailable'])
+      expect(summaryForAccount(quota([answer]), 'openai-platform', 'work')?.connection).toBe('connected')
+    }
+    expect(summaryLines(key)).toEqual(['$12.40 this month · $1.20 today'])
+  })
+
   it('captions a ring by its window, without the Monthly every limit shares', () => {
     expect(ringCaption(limited)).toBe('Hard limit')
     expect(ringCaption(estimated)).toBe('Credits (est.)')

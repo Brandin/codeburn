@@ -28,6 +28,7 @@ export type PlatformAccount = {
   ringKind?: 'spend-limit' | 'credits-estimate'
   spend: { monthToDateUsd: number; todayUsd: number } | null
   limit?: { thresholdUsd: number; enforcing: boolean }
+  limitUnread?: true
   credits?: { anchorUsd: number; asOf: string; spentSinceUsd: number; remainingUsd: number; expiresAt?: string }
   error?: string
   notes?: string[]
@@ -92,13 +93,25 @@ export function accountProblem(account: PlatformAccount): string | null {
   return account.available ? null : account.error ?? null
 }
 
+/// Older CLIs report a partial read in the notes alone. A 404 means no limit
+/// and carries no failure note.
+export function limitWarning(account: PlatformAccount): string | null {
+  if (account.limit) return null
+  const unread = account.limitUnread || account.notes?.some(note =>
+    /^(?:This key cannot|Could not) read the organization's spend limit\b/i.test(note),
+  )
+  return unread ? 'Monthly spend limit unavailable' : null
+}
+
 /// Every line a hover card or settings row has room for, in reading order.
 export function summaryLines(account: PlatformAccount): string[] {
   const problem = accountProblem(account)
   if (problem) return [problem]
   const capacity = capacityLine(account)
+  const warning = limitWarning(account)
   return [
     ...(capacity ? [isEstimate(account) ? `${capacity} (estimate)` : capacity] : []),
     ...(spendLine(account) ? [spendLine(account)!] : []),
+    ...(warning ? [warning] : []),
   ]
 }
