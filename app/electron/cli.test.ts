@@ -524,6 +524,51 @@ describe('spawnCli', () => {
   })
 })
 
+describe('spawnCli cancellation (an AbortSignal ends the child)', { timeout: 30_000 }, () => {
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+
+  it('kills a running child and rejects the moment its signal aborts', async () => {
+    const pidFile = join(dir, 'pid')
+    fakeBin('hang-pid.js', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`)
+    const abort = new AbortController()
+    const read = spawnCli(['quota', '--provider', 'openai-platform', '--format', 'json'], { signal: abort.signal, timeoutMs: 20_000 })
+    await waitFor(() => readMaybe(pidFile) !== '', 10_000)
+    abort.abort()
+    await expect(read).rejects.toMatchObject({ kind: 'nonzero', message: 'codeburn cancelled' } satisfies Partial<CliError>)
+    const pid = Number(readMaybe(pidFile))
+    await waitFor(() => !alive(pid), 10_000)
+  })
+
+  it('never spawns a read aborted while it queued for a run slot, and frees no slot it never held', async () => {
+    const startsFile = join(dir, 'starts')
+    fakeBin('hang-log.js', `require('node:fs').appendFileSync(${JSON.stringify(startsFile)}, process.argv.slice(2).join(' ') + '\\n'); setInterval(() => {}, 1000)`)
+    const starts = () => readMaybe(startsFile).split('\n').filter(Boolean)
+    // Wait for each fixture to log its start. Windows can start the second
+    // process first even when the scheduler granted the two slots in order.
+    spawnCli(['quota', '--a'], { timeoutMs: 20_000 }).catch(() => {})
+    await waitFor(() => starts().length === 1, 10_000)
+    spawnCli(['quota', '--b'], { timeoutMs: 20_000 }).catch(() => {})
+    await waitFor(() => starts().length === 2, 10_000)
+    const abort = new AbortController()
+    const queued = spawnCli(['platform-key', 'list', '--format', 'json'], { signal: abort.signal })
+    abort.abort()
+    await expect(queued).rejects.toMatchObject({ message: 'codeburn cancelled' })
+    // A third read still waits: the aborted one handed back no slot it never took.
+    spawnCli(['quota', '--c'], { timeoutMs: 20_000 }).catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(starts()).toEqual(['quota --a', 'quota --b'])
+  })
+
+  it('refuses a signal that has already aborted without spawning', async () => {
+    const startsFile = join(dir, 'starts')
+    fakeBin('log.js', `require('node:fs').appendFileSync(${JSON.stringify(startsFile)}, 's'); process.stdout.write('{}')`)
+    const abort = new AbortController()
+    abort.abort()
+    await expect(spawnCli(['quota'], { signal: abort.signal })).rejects.toMatchObject({ message: 'codeburn cancelled' })
+    expect(readMaybe(startsFile)).toBe('')
+  })
+})
+
 describe('no-output watchdog (timeoutMs bounds SILENCE, not total runtime)', { timeout: 30_000 }, () => {
   /** First stderr write is immediate after Node boot: that only removes the extra
    *  setInterval delay. The spawn-time silence timer still includes Node boot;
@@ -782,6 +827,32 @@ describe('spawnCli coalescing (read-only)', () => {
     fakeBin('action-counter.js', `require('fs').appendFileSync(${JSON.stringify(countFile)},'x'); process.stdout.write('done')`)
     await Promise.all([spawnCliAction(['currency', 'EUR']), spawnCliAction(['currency', 'EUR'])])
     expect(readFileSync(countFile, 'utf8')).toBe('xx') // two independent spawns
+  })
+
+  it('writes an action stdin to the child and closes it, keeping it out of argv', async () => {
+    const stdinFile = join(dir, 'stdin')
+    const argvFile = join(dir, 'argv')
+    fakeBin('stdin-reader.js', `const fs = require('fs'); let input = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', chunk => { input += chunk });
+      process.stdin.on('end', () => {
+        fs.writeFileSync(${JSON.stringify(stdinFile)}, input);
+        fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+        process.stdout.write('saved');
+      });`)
+    // A fake key in the shape OpenAI issues; nothing here is a real credential.
+    const result = await spawnCliAction(['platform-key', 'set', 'Personal'], { timeoutMs: 10_000, stdin: 'sk-admin-test-0123456789\n' })
+    expect(result).toMatchObject({ ok: true, stdout: 'saved', code: 0 })
+    expect(readFileSync(stdinFile, 'utf8')).toBe('sk-admin-test-0123456789\n')
+    expect(JSON.parse(readFileSync(argvFile, 'utf8'))).toEqual(['platform-key', 'set', 'Personal'])
+  })
+
+  it('gives an action without stdin an empty, closed input as before', async () => {
+    const stdinFile = join(dir, 'stdin')
+    fakeBin('stdin-empty.js', `let input = ''; process.stdin.on('data', chunk => { input += chunk });
+      process.stdin.on('end', () => { require('fs').writeFileSync(${JSON.stringify(stdinFile)}, input); process.stdout.write('done') });`)
+    await expect(spawnCliAction(['currency', 'EUR'], { timeoutMs: 10_000 })).resolves.toMatchObject({ ok: true, stdout: 'done' })
+    expect(readFileSync(stdinFile, 'utf8')).toBe('')
   })
 
   it('runs a fresh read after a config-mutating action', async () => {

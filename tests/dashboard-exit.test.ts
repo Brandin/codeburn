@@ -41,6 +41,9 @@ vi.mock('../src/usage-aggregator.js', async (importOriginal) => {
     buildDurablePeriod: vi.fn(async () => ({
       data: { cost: 99, savingsUSD: 0, calls: 1, sessions: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
       carriedCostUSD: 0,
+      days: [],
+      liveProjects: [],
+      sessionCountCacheDays: [],
     })),
   }
 })

@@ -16,7 +16,7 @@ import { readdirSync, readFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 
-import { PROVIDER_ENV_VARS } from '../src/session-cache.js'
+import { PROVIDER_ENV_FAMILIES, PROVIDER_ENV_VARS } from '../src/session-cache.js'
 import { getAllProviders } from '../src/providers/index.js'
 
 // ── src/providers/<file> → provider registry name(s) ────────────────────
@@ -73,7 +73,24 @@ const FILE_PROVIDERS: Record<string, string[]> = {
   // the cached report (parser.ts:2875/2888) cannot keep serving the previous
   // account's usage after a swap.
   'vercel-gateway.ts': ['vercel-gateway'],
+  // Admin-key discovery for the registered (lazy) openai-platform network
+  // provider; reads a credential family by prefix, see FAMILY_SCANS below.
+  'openai-platform-keys.ts': ['openai-platform'],
 }
+
+// ── Prefix-scanned credential families ──────────────────────────────────
+// A file that reads a family by prefix (`OPENAI_ADMIN_KEY` and every
+// `OPENAI_ADMIN_KEY_*`) has no literal name to resolve: it hands the whole
+// `process.env` to a scanner. Such a read is accepted only in a file listed
+// here, only as a bare `process.env` (a default parameter or an argument),
+// only when the file names the prefix in a string const, and only when every
+// provider the file serves declares the same prefix in PROVIDER_ENV_FAMILIES
+// (session-cache.ts), whose digest moves the fingerprint on any key change.
+const FAMILY_SCANS: Record<string, string> = {
+  'openai-platform-keys.ts': 'OPENAI_ADMIN_KEY',
+}
+
+const BARE_ENV = /^process\.env\s*[),]/
 
 // ── Allowlisted reads ────────────────────────────────────────────────────
 // Reads that must NOT invalidate a cache section, one-line reason each.
@@ -112,6 +129,7 @@ const ALLOWLIST: Record<string, string> = {
   'copilot.ts:CODEBURN_COPILOT_SESSION_STORE_DB': COPILOT_STORE_DEFERRED,
   'copilot.ts:XDG_CONFIG_HOME': COPILOT_DEFERRED,
   'copilot.ts:LOCALAPPDATA': COPILOT_DEFERRED,
+  'openai-platform-keys.ts:CODEBURN_SECRET_STORE': 'openai-platform-keys.ts — picks the backend a NEW key is saved to (platform-key set); a saved key is read from the backend its metadata records, so discovery and parsing never change with it',
 }
 
 // ── Static extraction ───────────────────────────────────────────────────
@@ -197,7 +215,19 @@ describe('provider env declarations (#920)', () => {
         continue
       }
 
+      const family = FAMILY_SCANS[entry.name]
+      if (family) {
+        if (![...source.matchAll(STRING_CONST)].some(m => m[3] === family)) {
+          problems.push(`src/providers/${entry.name} is listed in FAMILY_SCANS for '${family}' but names no such string const — the scan it declares is not in the file.`)
+        }
+        for (const provider of served) {
+          if (PROVIDER_ENV_FAMILIES[provider]?.prefix !== family) {
+            problems.push(`provider '${provider}' scans the '${family}*' env family in src/providers/${entry.name} but PROVIDER_ENV_FAMILIES['${provider}'] does not declare it — a key change would serve the stale section.`)
+          }
+        }
+      }
       for (const { line, expr } of unresolvable) {
+        if (family && BARE_ENV.test(expr)) continue
         problems.push(
           `src/providers/${entry.name}:${line}: unresolvable env read \`${expr}\` — resolve it to a literal name (e.g. \`const IDENT = 'NAME'\` in the same file) so the guard can verify it is declared; an unresolvable read must never be silently skipped.`,
         )
@@ -224,12 +254,30 @@ describe('provider env declarations (#920)', () => {
   it('every PROVIDER_ENV_VARS key is a real provider name from the registry', async () => {
     const names = new Set((await getAllProviders()).map(p => p.name))
     const problems: string[] = []
-    for (const key of Object.keys(PROVIDER_ENV_VARS)) {
+    for (const key of [...Object.keys(PROVIDER_ENV_VARS), ...Object.keys(PROVIDER_ENV_FAMILIES)]) {
       if (!names.has(key)) {
         // A typo'd key declares nothing and fails silently — the same defect
         // class #920 fixed. Do NOT delete the key or weaken the assertion;
         // surface it so the registry or the key gets corrected.
         problems.push(`PROVIDER_ENV_VARS key '${key}' is not a registered provider name — a typo'd key declares nothing and fails silently.`)
+      }
+    }
+    failWith(problems)
+    expect(problems).toEqual([])
+  })
+
+  it('every FAMILY_SCANS entry names a file that really hands process.env to a scanner', () => {
+    const problems: string[] = []
+    for (const fileName of Object.keys(FAMILY_SCANS)) {
+      let source: string
+      try {
+        source = readFileSync(join(PROVIDERS_DIR, fileName), 'utf8')
+      } catch {
+        problems.push(`FAMILY_SCANS names '${fileName}', which is not a file in src/providers — dead entry; remove it.`)
+        continue
+      }
+      if (!extractEnvReads(source).unresolvable.some(r => BARE_ENV.test(r.expr))) {
+        problems.push(`FAMILY_SCANS names '${fileName}' but it has no bare process.env read — dead entry; remove it.`)
       }
     }
     failWith(problems)

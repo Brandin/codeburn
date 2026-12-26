@@ -79,6 +79,14 @@ const bridge = {
   addAlias: (from: string, to: string) => invoke('codeburn:addAlias', from, to),
   removeAlias: (from: string) => invoke('codeburn:removeAlias', from),
   removeDevice: (name: string) => invoke('codeburn:removeDevice', name),
+  // OpenAI Platform admin keys and balance entries. The key rides the IPC call
+  // to the main process, which hands it to the CLI on stdin only.
+  platformKeyList: () => invoke('codeburn:platformKeyList'),
+  platformKeySet: (label: string, key: string) => invoke('codeburn:platformKeySet', label, key),
+  platformKeyRemove: (label: string) => invoke('codeburn:platformKeyRemove', label),
+  platformBalanceList: () => invoke('codeburn:platformBalanceList'),
+  platformBalanceSet: (label: string, amount: string, asOf?: string, expires?: string) => invoke('codeburn:platformBalanceSet', label, amount, asOf, expires),
+  platformBalanceRemove: (label: string) => invoke('codeburn:platformBalanceRemove', label),
   setPlan: (id: string, provider: string) => invoke('codeburn:setPlan', id, provider),
   resetPlan: (provider: string) => invoke('codeburn:resetPlan', provider),
   exportData: (format: string, provider: string, outPath: string) => invoke('codeburn:exportData', format, provider, outPath),

@@ -290,7 +290,7 @@ describe('exportCsv', () => {
     expect(turns).toBe('1')
   })
 
-  it('keeps every CSV header line byte-identical to v2', async () => {
+  it('keeps every CSV header stable, including the account column on records', async () => {
     const project = makeProject('app', 'planner')
     project.sessions[0]!.mcpBreakdown = { github: { calls: 1 } }
     const folder = await exportCsv([{ label: '30 Days', projects: [project] }], join(tmpDir, 'headers'))
@@ -305,7 +305,7 @@ describe('exportCsv', () => {
       'mcp.csv': 'Server,Calls,Share (%)',
       'models.csv': 'Period,Model,Cost (USD),Saved (USD),Share (%),API Calls,Edit Turns,One-shot Rate (%),Retries/Edit,Cost/Edit (USD),Input Tokens,Output Tokens,Cache Read Tokens,Cache Write Tokens',
       'projects.csv': 'Project,Cost (USD),Saved (USD),Avg/Session (USD),Share (%),API Calls,Sessions',
-      'records.csv': 'project,sessionId,timestamp,category,provider,subagentType,model,inputTokens,outputTokens,reasoningTokens,cacheWriteTokens,cacheReadTokens,cost,savings,costBasis,supplementary,estimated,unpriced,retained,totalOutputTokens',
+      'records.csv': 'project,sessionId,timestamp,category,provider,account,subagentType,model,inputTokens,outputTokens,reasoningTokens,cacheWriteTokens,cacheReadTokens,cost,savings,costBasis,supplementary,estimated,unpriced,retained,totalOutputTokens',
       'sessions.csv': 'Project,Session ID,Started At,Cost (USD),Saved (USD),API Calls,Turns,subagentType,model,retained',
       'shell-commands.csv': 'Command,Calls,Share (%)',
       'summary.csv': 'Period,Cost (USD),Saved (USD),API Calls,Sessions,Projects',

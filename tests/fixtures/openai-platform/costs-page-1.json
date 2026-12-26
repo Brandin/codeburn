@@ -1,0 +1,29 @@
+{
+  "object": "page",
+  "data": [
+    {
+      "object": "bucket",
+      "start_time": 1793059200,
+      "end_time": 1793145600,
+      "results": [
+        { "object": "organization.costs.result", "amount": { "value": 1.2, "currency": "usd" }, "line_item": "gpt-5.6-2026-08-01, input", "project_id": null, "quantity": 55000, "quantity_unit": "tokens" },
+        { "object": "organization.costs.result", "amount": { "value": 0.1, "currency": "usd" }, "line_item": "gpt-5.6-2026-08-01, cached input", "project_id": null, "quantity": 40000, "quantity_unit": "tokens" },
+        { "object": "organization.costs.result", "amount": { "value": 2, "currency": "usd" }, "line_item": "gpt-5.6-2026-08-01, output", "project_id": null, "quantity": 20000, "quantity_unit": "tokens" },
+        { "object": "organization.costs.result", "amount": { "value": 0.25, "currency": "usd" }, "line_item": "web search tool calls | gpt-5.6", "project_id": null, "quantity": null, "quantity_unit": null },
+        { "object": "organization.costs.result", "amount": { "value": 0.05, "currency": "usd" }, "line_item": "evals | gpt-4o-mini-2024-07-18, input", "project_id": null, "quantity": 1000, "quantity_unit": "tokens" }
+      ]
+    },
+    {
+      "object": "bucket",
+      "start_time": 1793145600,
+      "end_time": 1793232000,
+      "results": [
+        { "object": "organization.costs.result", "amount": { "value": 0.5, "currency": "usd" }, "line_item": "gpt-5.6-2026-08-01, input", "project_id": null, "quantity": 20000, "quantity_unit": "tokens" },
+        { "object": "organization.costs.result", "amount": { "value": 0.7, "currency": "usd" }, "line_item": "gpt-5.6-2026-08-01, output", "project_id": null, "quantity": 7000, "quantity_unit": "tokens" },
+        { "object": "organization.costs.result", "amount": { "value": 3, "currency": "eur" }, "line_item": "gpt-5.6-2026-08-01, output", "project_id": null, "quantity": 9000, "quantity_unit": "tokens" }
+      ]
+    }
+  ],
+  "has_more": true,
+  "next_page": "page_costs_2"
+}

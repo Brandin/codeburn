@@ -13,6 +13,7 @@ import { aggregateModelEfficiency } from './model-efficiency.js'
 import { callBillableOutputTokens, costBasisShares, countSessions, sessionModelBillableOutputTokens, type CostBasisShares } from './session-output.js'
 import { findUnpricedModels, hasPriceDiscounts } from './models.js'
 import { toolOf } from './tools.js'
+import { prepareProviderAccounts, resolveProviderAccount } from './provider-accounts.js'
 
 function escCsv(s: string): string {
   const sanitized = /^[\t\r=+\-@]/.test(s) ? `'${s}` : s
@@ -189,6 +190,9 @@ function buildRecordRows(projects: ProjectSummary[], split = false): Row[] {
             timestamp: call.timestamp || turn.timestamp || undefined,
             category: turn.category,
             provider: toolOf(call.provider),
+            // The login or key the call was billed to, by label; the raw
+            // account key stays in the caches.
+            account: call.account ? resolveProviderAccount(call.provider, call.account).label : undefined,
             subagentType: session.agentType?.trim() || undefined,
             model: call.model || undefined,
             inputTokens: call.usage.inputTokens,
@@ -433,7 +437,9 @@ function buildReadme(periods: PeriodExport[]): string {
     '  daily.csv             Day-by-day breakdown, Period column distinguishes the window.',
     '  activity.csv          Time spent per task category (Coding, Debugging, Exploration, etc.).',
     '  models.csv            Spend per model with token totals and cache usage.',
-    '  records.csv           One row per served call, with optional subagentType and model.',
+    '  records.csv           One row per served call, with optional account, subagentType and model.',
+    '                        account names the login or key a call was billed to (Codex',
+    '                        Personal / Business); empty when the provider records none.',
     '                        outputTokens and reasoningTokens are as the tool logged them;',
     '                        totalOutputTokens counts reasoning once and adds up to the daily totals.',
     '                        supplementary marks accounting-only rows: recovered tokens/cost that',
@@ -488,6 +494,7 @@ async function clearCodeburnExportFolder(path: string): Promise<void> {
 /// pre-existing file or a non-codeburn folder, so a typo like `-o ~/.ssh/id_ed25519` can't
 /// wipe a sensitive file (prior versions did `rm(path, { force: true })` unconditionally).
 export async function exportCsv(periods: PeriodExport[], outputPath: string): Promise<string> {
+  await prepareProviderAccounts()
   const thirtyDays = periods.find(p => p.label === '30 Days')
   const thirtyDayProjects = thirtyDays?.projects ?? periods[periods.length - 1]?.projects ?? []
   const split = await multipleIdentities()
@@ -542,6 +549,7 @@ export async function exportCsv(periods: PeriodExport[], outputPath: string): Pr
 }
 
 export async function exportJson(periods: PeriodExport[], outputPath: string): Promise<string> {
+  await prepareProviderAccounts()
   const thirtyDays = periods.find(p => p.label === '30 Days')
   const thirtyDayProjects = thirtyDays?.projects ?? periods[periods.length - 1]?.projects ?? []
   const split = await multipleIdentities()

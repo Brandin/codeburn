@@ -9,6 +9,7 @@ import type { CompanionStatus, MenubarCompanion } from './menubar'
 import { NO_MAC_MENUBAR, type MacMenubar } from './mac-menubar'
 import { readOptimizeSnapshot, sameLocalDay, writeOptimizeSnapshot, type OptimizeBlock, type OptimizeSnapshot } from './optimize-store'
 import { sanitizeError, type getQuota } from './quota'
+import { redactPlatformText } from './quota/openai-platform'
 import { cliErrorReason, durationBucket, type Telemetry } from './telemetry'
 import type { UpdateStatus } from './updates'
 
@@ -389,6 +390,41 @@ function priceOverrideArgs(model: string, rates: PriceRates | undefined): string
   ]
 }
 
+// OpenAI Platform keys and balance entries (Settings → OpenAI Platform), held
+// to the same rules as the tray's commands (windows/src-tauri). A label is a
+// positional argv value, so on top of the shared pattern it may not open with
+// "-" and must name something: the CLI files it under its lowercase slug.
+const PLATFORM_LABEL = /^[A-Za-z0-9 _-]{1,32}$/
+export function vPlatformLabel(label: unknown): string {
+  const value = typeof label === 'string' ? label.trim() : ''
+  if (!PLATFORM_LABEL.test(value) || value.startsWith('-') || !/[A-Za-z0-9]/.test(value)) throw new CliError('bad-args', 'invalid key label')
+  return value
+}
+/** Shape only, and never quoted back in an error: the CLI makes the real checks
+ *  (the admin-key warning among them) and names a saved key by its hash. */
+export function vPlatformKey(key: unknown): string {
+  const value = typeof key === 'string' ? key.trim() : ''
+  if (!/^sk-[\x21-\x7e]{8,1024}$/.test(value)) throw new CliError('bad-args', 'An OpenAI API key starts with "sk-".')
+  return value
+}
+/** A positive USD amount as a plain decimal string. A number is rounded to
+ *  micro-dollars first so float noise (0.1 + 0.2) never fails the shape. */
+export function vAmount(amount: unknown): string {
+  const raw = typeof amount === 'number'
+    ? (Number.isFinite(amount) ? String(Math.round(amount * 1e6) / 1e6) : '')
+    : typeof amount === 'string' ? amount.trim() : ''
+  if (!/^\d{1,9}(\.\d{1,6})?$/.test(raw) || Number(raw) <= 0) throw new CliError('bad-args', 'invalid amount')
+  return raw
+}
+/** A real calendar day as YYYY-MM-DD: 2026-02-30 has the shape and is refused. */
+export function vDay(value: unknown): string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new CliError('bad-args', 'invalid date')
+  const [year, month, day] = value.split('-').map(Number) as [number, number, number]
+  const date = new Date(Date.UTC(year, month - 1, day))
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) throw new CliError('bad-args', 'invalid date')
+  return value
+}
+
 function toEnvelopeError(err: unknown): { kind: string; message: string; stage?: string } {
   if (err instanceof CliError) return { kind: err.kind, message: sanitizeError(err.message), ...(err.kind === 'not-found' && err.detail ? { stage: err.detail } : {}) }
   return { kind: 'nonzero', message: sanitizeError(err instanceof Error ? err.message : String(err)) }
@@ -425,11 +461,13 @@ function cliErrorProps(err: unknown, argv: readonly string[] | undefined, starte
 
 export type Deps = {
   spawnCli: (args: string[], opts?: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; stale?: () => boolean }) => Promise<unknown>
-  spawnCliAction: (args: string[], opts?: { timeoutMs?: number }) => Promise<ActionResult>
+  spawnCliAction: (args: string[], opts?: { timeoutMs?: number; stdin?: string }) => Promise<ActionResult>
   /** End the running `yield` process, if any. */
   stopYield?: () => void
   resolveCodeburnPath: () => string | null
   getQuota: typeof getQuota
+  /** Drop the cached quota row, so a changed key set shows on the next poll. */
+  invalidateQuota?: (provider: 'openai-platform') => void
   /** Forward cold-start scan-progress events to the renderer splash. */
   emitProgress?: (event: unknown) => void
   /** Consent-gated anonymous telemetry; absent under tests unless injected. */
@@ -719,6 +757,21 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     }
   }
 
+  // OpenAI Platform key and balance changes. Not runAction: a key travels on
+  // the child's stdin and nowhere else, and the output is redacted with the
+  // platform rule so the CLI's "sk-admin-…" advice survives it. A change that
+  // landed drops the cached quota row, so Plans reads the new set next poll.
+  const platformAction = (build: (...args: any[]) => { args: string[]; stdin?: string }): Handler => async (...args: any[]) => {
+    try {
+      const { args: argv, stdin } = build(...args)
+      const result = await deps.spawnCliAction(argv, stdin === undefined ? undefined : { stdin })
+      if (result.ok) deps.invalidateQuota?.('openai-platform')
+      return { ok: true, value: { ...result, stdout: redactPlatformText(result.stdout), stderr: redactPlatformText(result.stderr) } }
+    } catch (err) {
+      return { ok: false, error: toEnvelopeError(err) }
+    }
+  }
+
   return {
     'codeburn:getQuota': async (force?: boolean, disabled?: string[]) => {
       try { return { ok: true, value: await deps.getQuota({ force: Boolean(force), disabled }) } }
@@ -938,6 +991,23 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     'codeburn:setPriceOverride': runAction((model: string, rates: PriceRates) => priceOverrideArgs(model, rates)),
     'codeburn:removePriceOverride': runAction((model: string) => ['price-override', '--remove', vToken(model)]),
     'codeburn:removeDevice': runAction((name: string) => ['devices', 'rm', vToken(name)]),
+    // Metadata only (label, kind, a 12-hex hash): listing never decrypts a key.
+    'codeburn:platformKeyList': run(() => ['platform-key', 'list', '--format', 'json']),
+    'codeburn:platformKeySet': platformAction((label: unknown, key: unknown) => ({
+      args: ['platform-key', 'set', vPlatformLabel(label)],
+      stdin: `${vPlatformKey(key)}\n`,
+    })),
+    'codeburn:platformKeyRemove': platformAction((label: unknown) => ({ args: ['platform-key', 'remove', vPlatformLabel(label)] })),
+    'codeburn:platformBalanceList': run(() => ['platform-balance', 'list', '--format', 'json']),
+    // The CLI dates an entry without --as-of to its own local today.
+    'codeburn:platformBalanceSet': platformAction((label: unknown, amount: unknown, asOf?: unknown, expires?: unknown) => ({
+      args: [
+        'platform-balance', 'set', vPlatformLabel(label), vAmount(amount),
+        ...(asOf ? ['--as-of', vDay(asOf)] : []),
+        ...(expires ? ['--expires', vDay(expires)] : []),
+      ],
+    })),
+    'codeburn:platformBalanceRemove': platformAction((label: unknown) => ({ args: ['platform-balance', 'remove', vPlatformLabel(label)] })),
     'codeburn:setPlan': runAction((id: string, provider: string) => ['plan', 'set', vToken(id), '--provider', vProvider(provider)]),
     'codeburn:resetPlan': runAction((provider: string) => ['plan', 'reset', '--provider', vProvider(provider)]),
     // Not plain runAction: `export` prints prose and exits 0 when every period

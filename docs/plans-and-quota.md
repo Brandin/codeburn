@@ -30,6 +30,18 @@ codeburn quota --provider codex # one provider only
 
 Providers you are not signed in to are listed with `available: false` and no error. Reads run in parallel with a short per-provider timeout, and the command always exits 0 so a status bar or tray can poll it safely.
 
+Codex quota is the ChatGPT login in `~/.codex/auth.json` (the account the Codex app is signed into), checked against `https://chatgpt.com/backend-api/wham/usage`. When a second home also has an `auth.json` (`CODEX_HOME` if it points somewhere else, a sibling such as `~/.codex_personal` or `~/.codex_business`, or a path in `codexHomes` in the CodeBurn config), `codeburn quota` adds a `codexAccounts` array and the table prints one block per login. A pinned `~/.codex_personal` stays Personal when the desktop app rewrites `~/.codex`, and a home that names a workspace already covered by another home is not listed again. `providers[]` still has a single `codex` row for the `~/.codex` login. Usage reports split each login's calls out separately; see [Codex accounts](providers/codex.md#accounts).
+
+Grok Build quota can also be read from a user API key. `codeburn grok-key set <label>` stores the key, CodeBurn exchanges it for that account's session, and `quota --format json` adds a `grokBuildAccounts` array with one row per key. The Capacity Dock draws one Grok ring per key. The Grok CLI login in `~/.grok` stays the fallback when no key is configured. `CURSOR_API_KEY` and `CURSOR_API_KEY_<LABEL>` win over a stored key with the same label.
+
+OpenAI Platform is read with an organization Admin key (`sk-admin-…` with Usage API: Read) from `codeburn platform-key set <label>`, the Windows tray or the desktop app, or from `OPENAI_ADMIN_KEY` / `OPENAI_ADMIN_KEY_<LABEL>`. OpenAI has no API for a prepaid credit balance, so each key gets at most one ring, in this order:
+
+1. **Monthly hard limit / Monthly spend limit:** the org's spend limit (`/v1/organization/spend_limit` with a threshold above 0; the API reports it in cents, so `10000` is $100) against month-to-date spend, resetting on the first of the month (UTC). "Hard" while OpenAI enforces it. A limit the key cannot read is said in a note.
+2. **Credits (est.):** with no limit, the balance you entered (`codeburn platform-balance set Personal 25.50`, or in the apps) minus the spend since that day, shown as `≈ $X left of $Y`. It is an estimate and never marks the account exhausted. Since 2026-10-28, ChatGPT Pro and Business plans add monthly API credit grants that expire and are spent before purchased credits, so the real balance can differ.
+3. **No ring:** month-to-date and today's spend as notes.
+
+Spend is the Costs API's billed dollars in UTC days, plus usage the bill has not reached yet priced at list rates (Costs lag usage by a few hours; a note says how much). Every key links to its billing page. A key OpenAI refuses (a `sk-proj-…` project key gets HTTP 403, "Missing scopes: api.usage.read") reads `Needs an organization Admin key (sk-admin-…) with Usage API: Read` instead of $0. `codeburn quota --format json` adds a `platformAccounts` array with one report per key and a single `openai-platform` row in `providers[]` for the first key (Personal, then Default, then by label), and the table prints one block per key. `codeburn quota --provider openai-platform` reads only these, without any other provider's credentials. See [OpenAI Platform](providers/openai-platform.md#capacity-codeburn-quota).
+
 ```json
 {
   "providers": [

@@ -53,6 +53,7 @@ For the architectural picture, see `../architecture.md`.
 | [Grok Build: desktop app](cursor.md) (Cursor until 2026-11-30) | SQLite | `src/providers/cursor.ts` | `tests/providers/cursor.test.ts` |
 | [Grok Build: `cursor-agent`](cursor-agent.md) | text / JSONL | `src/providers/cursor-agent.ts` | `tests/providers/cursor-agent.test.ts` |
 | [Goose](goose.md) | SQLite | `src/providers/goose.ts` | none |
+| [OpenAI Platform](openai-platform.md) | REST API (Admin API, per admin key) | `src/providers/openai-platform.ts` | `tests/providers/openai-platform.test.ts` |
 | [OpenCode](opencode.md) | SQLite | `src/providers/opencode.ts` | `tests/providers/opencode.test.ts` |
 | [Warp](warp.md) | SQLite | `src/providers/warp.ts` | `tests/providers/warp.test.ts` |
 | [Vercel AI Gateway](vercel-gateway.md) | REST API | `src/providers/vercel-gateway.ts` | `tests/providers/vercel-gateway.test.ts` |

@@ -222,6 +222,9 @@ export type ParsedApiCall = {
   /// effective route's default; absent here means the provider stated no
   /// fact, never that the call is unbilled.
   billing?: BillingMode
+  /// Opaque login/key the call was billed to (see ParsedProviderCall.account).
+  /// Resolved to a label at report time; the raw key never leaves local caches.
+  account?: string
   /// Reasoning effort the provider recorded for this call (see
   /// ParsedProviderCall.effort). Display metadata only; absent means the
   /// log recorded no usable level for this call.

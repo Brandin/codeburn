@@ -1,4 +1,4 @@
-import { projectDayKey, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { emptyAccountDaySlice, NO_ACCOUNT_KEY, projectDayKey, type AccountDaySlice, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import type { PeriodData } from './menubar-json.js'
 import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCategory } from './types.js'
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
@@ -79,6 +79,21 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
     }
     return p
   }
+  // Every slice's account split is built on the side and attached at the end,
+  // only to slices where some call named an account (see
+  // ProviderDaySlice.accounts).
+  const sliceAccounts = new Map<ProviderDaySlice, { keyed: boolean; accounts: Record<string, AccountDaySlice> }>()
+  const ensureAccount = (slice: ProviderDaySlice, key: string): AccountDaySlice => {
+    let entry = sliceAccounts.get(slice)
+    if (!entry) { entry = { keyed: false, accounts: {} }; sliceAccounts.set(slice, entry) }
+    if (key !== NO_ACCOUNT_KEY) entry.keyed = true
+    let a = Object.hasOwn(entry.accounts, key) ? entry.accounts[key] : undefined
+    if (!a) {
+      a = emptyAccountDaySlice()
+      Object.defineProperty(entry.accounts, key, { value: a, enumerable: true, writable: true, configurable: true })
+    }
+    return a
+  }
 
   // A session split across projects counts once per day and provider, on its
   // earliest slice; each project it touched still counts it.
@@ -101,10 +116,16 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
       if (countsOnce) sessionDay.sessions += 1
       ensureProject(sessionDay, session.project, project.projectPath).sessions += 1
       // A session belongs to exactly one provider; its calls all carry it.
-      const sessionProvider = session.turns.flatMap(t => t.assistantCalls)[0]?.provider
+      const sessionCalls = session.turns.flatMap(t => t.assistantCalls)
+      const sessionProvider = sessionCalls[0]?.provider
       if (sessionProvider) {
         const slice = ensureSlice(sessionDay, sessionProvider)
-        if (countsOnce) slice.sessions! += 1
+        if (countsOnce) {
+          slice.sessions! += 1
+          // Under its first call that names an account, as the live session
+          // counts attribute it (providerAccountsForPeriod).
+          ensureAccount(slice, sessionCalls.find(c => c.account)?.account ?? NO_ACCOUNT_KEY).sessions += 1
+        }
         ensureProject(slice, session.project, project.projectPath).sessions += 1
       }
 
@@ -248,6 +269,15 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           slice.cacheReadTokens! += call.usage.cacheReadInputTokens
           slice.cacheWriteTokens! += call.usage.cacheCreationInputTokens
 
+          const sliceAccount = ensureAccount(slice, call.account ?? NO_ACCOUNT_KEY)
+          sliceAccount.calls += callWeight
+          sliceAccount.cost += call.costUSD
+          sliceAccount.savingsUSD += callSavings
+          sliceAccount.inputTokens += call.usage.inputTokens
+          sliceAccount.outputTokens += billableOut
+          sliceAccount.cacheReadTokens += call.usage.cacheReadInputTokens
+          sliceAccount.cacheWriteTokens += call.usage.cacheCreationInputTokens
+
           const sliceProject = ensureProject(slice, session.project, project.projectPath)
           sliceProject.cost += call.costUSD
           sliceProject.calls += callWeight
@@ -271,6 +301,9 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
     }
   }
 
+  for (const [slice, { keyed, accounts }] of sliceAccounts) {
+    if (keyed) slice.accounts = accounts
+  }
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date))
 }
 

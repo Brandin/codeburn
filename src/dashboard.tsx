@@ -4,14 +4,15 @@ import { EventEmitter } from 'node:events'
 import React, { Fragment, useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { render, Box, Text, measureElement, useInput, useApp, useWindowSize, type DOMElement, type Instance, type RenderOptions } from 'ink'
 import { CATEGORY_LABELS, type DateRange, type ProjectSummary, type TaskCategory } from './types.js'
-import { formatCost, formatTokens, markEstimated, carriedCostNote, excludedGatewayNote, isEstimatedCost, ESTIMATED_COST_LEGEND } from './format.js'
+import { formatCost, formatTokens, markEstimated, carriedCostNote, excludedProviderNotes, isEstimatedCost, ESTIMATED_COST_LEGEND } from './format.js'
 import { maxOf } from './math-utils.js'
 import { formatSessionCount } from './session-count-label.js'
 import { aggregateModelEfficiency } from './model-efficiency.js'
 import { parseAllSessions, excludeAggregateOnlyProjects, filterProjectsByDateRange, filterProjectsByName, setInteractiveScanUI, withSinglePassParse, withColdFirstPaintFloor, filesParsedFromSourceCount, isCompleteSessionSnapshotAvailable } from './parser.js'
 import { findUnpricedModels, isExpectedFreeModel, loadPricing } from './models.js'
 import { aggregateModelTotals } from './model-breakdown.js'
-import { buildDurableOverviewFromNormalizedIndex, buildDurablePeriod, hydrateDailyCacheFromNormalizedProjects, loadDailyCacheForProvider, type ExcludedGatewayTotals } from './usage-aggregator.js'
+import { buildDurableOverviewFromNormalizedIndex, buildDurablePeriod, hydrateDailyCacheFromNormalizedProjects, loadDailyCacheForProvider, providerAccountsForPeriod, type ExcludedGatewayTotals, type ExcludedProviderTotals } from './usage-aggregator.js'
+import { prepareProviderAccounts, type ProviderAccountRow } from './provider-accounts.js'
 import { identitySplit } from './claude-identity.js'
 import { type DailyCache } from './daily-cache.js'
 import { exitAfterCacheCleanup } from './session-cache.js'
@@ -383,6 +384,12 @@ export type DurableOverview = {
   // Optional like OverviewDurable's: a fixture or an older persisted shape
   // simply has nothing to footnote. See excludedGatewayNote in format.ts.
   excludedGateway?: ExcludedGatewayTotals
+  // Every held-out aggregate-only provider (gateway, OpenAI Platform), one
+  // footnote each. See excludedProviderNotes in format.ts.
+  excludedProviders?: ExcludedProviderTotals[]
+  // Per-login rows under each provider used from two accounts (Codex
+  // Personal / Business), from the same day set as the headline.
+  providerAccounts?: Record<string, ProviderAccountRow[]>
 }
 
 function getDurableRange(period: Period, customRange: DateRange | null | undefined, day: string | null): DateRange {
@@ -398,10 +405,11 @@ async function computeDurableOverview(
   day: string | null,
 ): Promise<DurableOverview> {
   const range = getDurableRange(period, customRange, day)
-  const { data, carriedCostUSD, excludedGateway } = await buildDurablePeriod(
+  const { data, carriedCostUSD, excludedGateway, excludedProviders, days, liveProjects, sessionCountCacheDays } = await buildDurablePeriod(
     { range, label: PERIOD_LABELS[period] },
     { provider, project: projectFilter ?? [], exclude: excludeFilter ?? [] },
   )
+  const providerAccounts = providerAccountsForPeriod(days, liveProjects, sessionCountCacheDays)
   return {
     cost: data.cost,
     savingsUSD: data.savingsUSD,
@@ -414,6 +422,8 @@ async function computeDurableOverview(
     cacheWriteTokens: data.cacheWriteTokens,
     carriedCostUSD,
     excludedGateway,
+    ...(excludedProviders && excludedProviders.length > 0 ? { excludedProviders } : {}),
+    ...(providerAccounts ? { providerAccounts } : {}),
   }
 }
 
@@ -643,6 +653,17 @@ function Overview({ projects, label, width, planUsages, durable }: { projects: P
       <Text dimColor wrap="truncate-end">
         {formatTokens(totalInput)} in   {formatTokens(totalOutput)} out   {formatTokens(totalCacheRead)} cached   {formatTokens(totalCacheWrite)} written
       </Text>
+      {Object.entries(durable?.providerAccounts ?? {}).map(([provider, accounts]) => accounts.map(account => (
+        <Text key={`${provider}:${account.id}`} wrap="truncate-end">
+          <Text dimColor>  {getProviderDisplayName(provider)} · </Text>
+          <Text>{account.label}</Text>
+          <Text dimColor>  </Text>
+          <Text bold color={GOLD}>{formatCost(account.cost)}</Text>
+          <Text dimColor> cost   </Text>
+          <Text bold>{account.calls.toLocaleString()}</Text>
+          <Text dimColor> calls</Text>
+        </Text>
+      )))}
       {totalSavings > 0 && (
         <Text wrap="truncate-end">
           <Text color="green">{formatCost(totalSavings)}</Text>
@@ -652,9 +673,9 @@ function Overview({ projects, label, width, planUsages, durable }: { projects: P
       {durable && carriedCostNote(durable.carriedCostUSD) && (
         <Text dimColor wrap="truncate-end">  {carriedCostNote(durable.carriedCostUSD)}</Text>
       )}
-      {durable && excludedGatewayNote(durable.excludedGateway?.costUSD ?? 0) && (
-        <Text dimColor wrap="truncate-end">  {excludedGatewayNote(durable.excludedGateway?.costUSD ?? 0)}</Text>
-      )}
+      {durable && excludedProviderNotes(durable.excludedProviders ?? [{ provider: 'vercel-gateway', costUSD: durable.excludedGateway?.costUSD ?? 0 }]).map(note => (
+        <Text key={note} dimColor wrap="truncate-end">  {note}</Text>
+      ))}
       {activePlanUsages.length > 0 && (
         <>
           {activePlanUsages.map(planUsage => {
@@ -2432,6 +2453,8 @@ export async function buildDashboardHistoryIndex(
   const cache = provider === 'all'
     ? await hydrateDailyCacheFromNormalizedProjects(normalizedProjects, readyThrough === 'lifetime')
     : await loadDailyCacheForProvider(provider)
+  // selectDashboardHistoryIndex names account rows synchronously.
+  await prepareProviderAccounts()
   const planUsages = readyThrough === 'lifetime' && !options.preferCompleteSnapshot ? await getPlanUsages() : []
   return { provider, normalizedProjects, cache, planUsages, readyThrough, projectFilter, excludeFilter }
 }

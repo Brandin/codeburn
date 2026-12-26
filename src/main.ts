@@ -7,14 +7,15 @@ import { findUnpricedModels, modelRowKey, loadPricing, ownValue, sanitizeModelFo
 import { cachedProjectIdentitiesForRange } from './daily-cache.js'
 import { reportUnmatchedProjectPatterns } from './project-filter-warnings.js'
 import { getVercelGatewayApiKey } from './providers/vercel-gateway.js'
+import { getOpenAIPlatformKeys } from './providers/openai-platform-keys.js'
 import { BILLING_FILTER_VALUES, ROUTE_FILTER_VALUES, filterProjectsByBillingRoute } from './billing-filter.js'
-import { AGGREGATE_ONLY_PROVIDER, aggregateOnlyCostUSD, excludesAggregateOnlyProviders, parseAllSessions, filterProjectsByIdentity, filterProjectsByName, filterProjectsByDateRange, mergeProjectSplits, clearSessionCache, setInteractiveScanUI, computeCorpusFingerprint, isSessionHydrationComplete, startProgressKeepalive, stopProgressKeepalive, withLoadWindow, setExactProjectPaths } from './parser.js'
+import { AGGREGATE_ONLY_PROVIDER, OPENAI_PLATFORM_PROVIDER, aggregateOnlyCostByProvider, excludedAggregateOnlyProviders, parseAllSessions, filterProjectsByIdentity, filterProjectsByName, filterProjectsByDateRange, mergeProjectSplits, clearSessionCache, setInteractiveScanUI, computeCorpusFingerprint, isSessionHydrationComplete, startProgressKeepalive, stopProgressKeepalive, withLoadWindow, setExactProjectPaths } from './parser.js'
 import { allProviderNames, getAllProviders, safeDiscoverSessions } from './providers/index.js'
 import { toolOf } from './tools.js'
 import { getProvider } from './providers/index.js'
 import { getClaudeConfigDirs, getDesktopSessionsDirs } from './providers/claude.js'
 import { convertCost, formatCost } from './currency.js'
-import { ESTIMATED_COST_LEGEND, excludedGatewayNote, formatTokens, isEstimatedCost, renderStatusBar } from './format.js'
+import { ESTIMATED_COST_LEGEND, excludedProviderNote, formatTokens, isEstimatedCost, renderStatusBar } from './format.js'
 import { toDateString } from './daily-cache.js'
 import { statusSnapshotSemanticKey } from './status-snapshot-semantic.js'
 import { dateKey } from './day-aggregator.js'
@@ -24,7 +25,8 @@ import { behavioralCallWeight } from './behavioral-weight.js'
 import { CATEGORY_LABELS, type DateRange, type ProjectSummary, type TaskCategory } from './types.js'
 import type { AppliedFix } from './act/types.js'
 import { aggregateModelEfficiency } from './model-efficiency.js'
-import { advancePayloadClock, buildPayloadProjects, buildPeriodData, buildMenubarPayloadForRange, buildDurablePeriod, getDailyCacheConfigHash, SERVE_HYDRATION_ENV, type DurablePeriod } from './usage-aggregator.js'
+import { advancePayloadClock, buildPayloadProjects, buildPeriodData, buildMenubarPayloadForRange, buildDurablePeriod, getDailyCacheConfigHash, providerAccountsForPeriod, SERVE_HYDRATION_ENV, type DurablePeriod } from './usage-aggregator.js'
+import { prepareProviderAccounts, providerAccountsFingerprint } from './provider-accounts.js'
 import { aggregateProjectsIntoDays, dateKeyInTz } from './day-aggregator.js'
 import { buildPeriodDiffReport, defaultSevenDayRanges, diffSessions, dayKeyToRange, historyBasis, localRangeInfo } from './period-diff.js'
 import { loadStatusSnapshot, saveStatusSnapshot } from './session-cache.js'
@@ -47,6 +49,8 @@ import { runOptimize } from './optimize.js'
 import { registerActCommands } from './act/cli.js'
 import { registerGuardCommands } from './guard/cli.js'
 import { registerSyncCommands } from './sync/cli.js'
+import { registerOpenAIPlatformCommands } from './platform-key-cli.js'
+import { registerGrokBuildKeyCommands } from './grok-build-key-cli.js'
 import { registerPluginCommands, registerLoadedPluginCommands } from './plugins/cli.js'
 import { isContextProvider, runContextCommand } from './context-tree.js'
 import { renderCompare } from './compare.js'
@@ -57,7 +61,7 @@ import {
   uninstallAntigravityStatusLineHook,
 } from './antigravity-statusline.js'
 import { getProjectLinksConfigHash, knownOriginKeys, originRepoName, projectLinkFolder, setProjectLinks } from './git-origin.js'
-import { clearPlan, readConfig, readPlan, readPlans, saveConfig, savePlan, getConfigFilePath, setIncludeGatewayInTotals, gatewayIncludedInTotals, type CodeburnConfig, type Plan, type PlanId, type PlanProvider } from './config.js'
+import { clearPlan, readConfig, readPlan, readPlans, saveConfig, savePlan, getConfigFilePath, setIncludeGatewayInTotals, gatewayIncludedInTotals, setIncludeOpenAIPlatformInTotals, openAIPlatformIncludedInTotals, type CodeburnConfig, type Plan, type PlanId, type PlanProvider } from './config.js'
 import { clampResetDay, copilotCreditsNote, getPlanUsageOrNull, getPlanUsages, type PlanUsage } from './plan-usage.js'
 import { getPresetPlan, isPlanId, isPlanProvider, PLAN_IDS, PLAN_PROVIDERS, planDisplayName } from './plans.js'
 import { createRequire } from 'node:module'
@@ -515,6 +519,30 @@ function assertBilling(value: string | undefined, command: string): void {
   process.exit(1)
 }
 
+const ACCOUNT_OPTION_HELP = 'Filter by the login or key a call was billed to: an account id or label (e.g. personal, business, unattributed)'
+
+/** `--account`: any account id or label, so only an empty value is refused. Loads the resolvers the filter reads. */
+async function prepareAccountFilter(value: string | undefined, command: string): Promise<void> {
+  if (value === undefined) return
+  if (!value.trim()) {
+    process.stderr.write(`codeburn ${command}: --account needs an account id or label (e.g. personal, business).\n`)
+    process.exit(1)
+  }
+  await prepareProviderAccounts()
+}
+
+/// `gateway-totals` and `platform-totals` take the same four spellings:
+/// include or on counts the provider in headline totals, exclude or off holds
+/// it out. Null for anything else.
+const TOTALS_MODES_HELP = 'Modes: include (or on), exclude (or off).'
+const TOTALS_MODES_USAGE = '[include|exclude|on|off]'
+
+function parseTotalsMode(mode: string): boolean | null {
+  if (mode === 'include' || mode === 'on') return true
+  if (mode === 'exclude' || mode === 'off') return false
+  return null
+}
+
 async function resolveIdentityFlag(value: string | undefined, command: string): Promise<string[] | undefined> {
   if (value === undefined) return undefined
   const hashes = await resolveIdentity(value)
@@ -616,24 +644,37 @@ program.hook('preAction', async (thisCommand, actionCommand) => {
   setProxyPaths(config.proxyPaths ?? [])
   setProjectLinks(config.projectLinks)
   setIncludeGatewayInTotals(config.includeGatewayInTotals === true)
+  setIncludeOpenAIPlatformInTotals(config.includeOpenAIPlatformInTotals === true)
   if (thisCommand.opts<{ verbose?: boolean }>().verbose) {
     process.env['CODEBURN_VERBOSE'] = '1'
   }
   await loadCurrency()
 })
 
+// Whether an aggregate-only provider has a credential, i.e. can have a corpus.
+const AGGREGATE_ONLY_CONFIGURED: Readonly<Record<string, () => boolean>> = {
+  [AGGREGATE_ONLY_PROVIDER]: () => Boolean(getVercelGatewayApiKey()),
+  [OPENAI_PLATFORM_PROVIDER]: () => getOpenAIPlatformKeys().length > 0,
+}
+
 /// Every standalone report (`models`, `sessions`, `export`, `compare`,
 /// `compare-periods`, `spend`, `yield`, `audit`, `web`, `optimize`) leaves the
-/// aggregate-only gateway corpus out of its totals, the same rule the headline
-/// uses. Say so once, on stderr — beside the unmatched-`--project` warning that
-/// already lives at these call sites — so every stdout body (text, JSON, CSV)
-/// stays byte-identical to a run with no gateway credential. Gated on the
-/// credential: without one there is no gateway corpus and this costs nothing.
-async function reportExcludedGatewayCost(range: DateRange, provider?: string): Promise<void> {
-  if (!excludesAggregateOnlyProviders(provider) || !getVercelGatewayApiKey()) return
+/// held-out aggregate-only corpora (gateway, OpenAI Platform) out of its
+/// totals, the same rule the headline uses. Say so once per provider, on
+/// stderr — beside the unmatched-`--project` warning that already lives at
+/// these call sites — so every stdout body (text, JSON, CSV) stays
+/// byte-identical to a run with no gateway or admin key. Gated on each
+/// provider's credential: without one there is no corpus and this costs
+/// nothing.
+async function reportExcludedAggregateOnlyCost(range: DateRange, provider?: string): Promise<void> {
+  const excluded = excludedAggregateOnlyProviders(provider).filter(name => AGGREGATE_ONLY_CONFIGURED[name]?.() === true)
+  if (excluded.length === 0) return
   // Same memo entry the caller just filled, so this is a sum, not a re-parse.
-  const note = excludedGatewayNote(aggregateOnlyCostUSD(await parseAllSessions(range, provider, { includeAggregateOnly: true })))
-  if (note) process.stderr.write(`codeburn: ${note}\n`)
+  const costs = aggregateOnlyCostByProvider(await parseAllSessions(range, provider, { includeAggregateOnly: true }), excluded)
+  for (const name of excluded) {
+    const note = excludedProviderNote(name, costs.get(name) ?? 0)
+    if (note) process.stderr.write(`codeburn: ${note}\n`)
+  }
 }
 
 function buildJsonReport(projects: ProjectSummary[], period: string, periodKey: string, durable: DurablePeriod, withIdentities = false) {
@@ -652,6 +693,9 @@ function buildJsonReport(projects: ProjectSummary[], period: string, periodKey: 
   const totalProxiedUSD = projects.reduce((s, p) => s + p.totalProxiedCostUSD, 0)
   const netCostUSD = totalCostUSD - totalProxiedUSD
   const excludedGateway = durable.excludedGateway
+  // Same rule as the gateway row: an entry only for a provider that actually
+  // held spend out of `cost`.
+  const excludedProviders = (durable.excludedProviders ?? []).filter(e => e.costUSD > 0)
   const totalCalls = durable.data.calls
   const totalSessions = durable.data.sessions
   const totalInput = durable.data.inputTokens
@@ -841,6 +885,18 @@ function buildJsonReport(projects: ProjectSummary[], period: string, periodKey: 
     .sort((a, b) => (b.cost + b.savings) - (a.cost + a.savings))
     .slice(0, 5)
 
+  // Providers whose period splits across logins (Codex Personal / Business),
+  // from the same durable day set as the headline, so each provider's rows sum
+  // to its share of it.
+  const accountRows = providerAccountsForPeriod(durable.days, projects, durable.sessionCountCacheDays)
+  const providerAccounts = accountRows
+    ? Object.fromEntries(Object.entries(accountRows).map(([provider, rows]) => [provider, rows.map(row => ({
+        ...row,
+        cost: convertCost(row.cost),
+        ...(row.estimatedCostUSD ? { estimatedCostUSD: convertCost(row.estimatedCostUSD) } : {}),
+      }))]))
+    : undefined
+
   return {
     generated: new Date().toISOString(),
     currency: code,
@@ -854,22 +910,24 @@ function buildJsonReport(projects: ProjectSummary[], period: string, periodKey: 
       // paths configured, so existing consumers are unaffected.
       proxiedCost: convertCost(totalProxiedUSD),
       netCost: convertCost(netCostUSD),
-      // Vercel AI Gateway spend deliberately NOT in `cost`: its rows are daily
-      // aggregates the local tools routed through the gateway already report,
-      // so adding both double counts. Emitted only when something is actually
-      // excluded, so a report with no gateway credential is unchanged.
-      ...(excludedGateway.costUSD > 0 ? {
-        excludedGatewayCost: convertCost(excludedGateway.costUSD),
-        // The same amount as one labelled provider row, so a consumer can show
-        // it beside the counted providers without adding it to `cost` or
+      // Vercel AI Gateway and OpenAI Platform spend deliberately NOT in
+      // `cost`: their rows are daily aggregates the local tools routed through
+      // the gateway, or calling the API with a key from the same org, already
+      // report, so adding both double counts. Emitted only when something is
+      // actually excluded, so a report with no gateway or admin key is
+      // unchanged. `excludedGatewayCost` keeps its gateway-only meaning.
+      ...(excludedGateway.costUSD > 0 ? { excludedGatewayCost: convertCost(excludedGateway.costUSD) } : {}),
+      ...(excludedProviders.length > 0 ? {
+        // One labelled provider row per held-out provider, so a consumer can
+        // show it beside the counted providers without adding it to `cost` or
         // looking for it in `projects[]` / `models[]` (which no longer hold it).
-        excludedProviders: [{
-          id: AGGREGATE_ONLY_PROVIDER,
-          cost: convertCost(excludedGateway.costUSD),
-          calls: excludedGateway.calls,
-          tokens: excludedGateway.tokens,
+        excludedProviders: excludedProviders.map(e => ({
+          id: e.provider,
+          cost: convertCost(e.costUSD),
+          calls: e.calls,
+          tokens: e.tokens,
           excludedFromTotal: true,
-        }],
+        })),
       } : {}),
       savings: convertCost(totalSavingsUSD),
       // Portion of `cost` priced from estimated tokens (issue #639). Display/
@@ -886,6 +944,9 @@ function buildJsonReport(projects: ProjectSummary[], period: string, periodKey: 
         cacheWrite: totalCacheWrite,
       },
     },
+    // Emitted only when some provider names two accounts; costs are in
+    // `currency` like every other cost here.
+    ...(providerAccounts ? { providerAccounts } : {}),
     daily,
     projects: projectList,
     ...(identities ? { identities: identities.map(row => ({ ...row, cost: convertCost(row.cost) })) } : {}),
@@ -1198,6 +1259,7 @@ program
         carriedCostUSD: durable.carriedCostUSD,
         unattributedCostUSD: durable.unattributedCostUSD,
         excludedGateway: durable.excludedGateway,
+        excludedProviders: durable.excludedProviders,
       },
     }))
   })
@@ -1258,7 +1320,7 @@ program
       const { range } = periodInfoFromQuery({ period: opts.period, from: opts.from, to: opts.to }, 'today')
       const parsed = await parseAllSessions(range, opts.provider)
       await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-      await reportExcludedGatewayCost(range, opts.provider)
+      await reportExcludedAggregateOnlyCost(range, opts.provider)
     }
     await runWebDashboard({
       period: opts.period,
@@ -1291,6 +1353,7 @@ program
   .option('--no-timeline', 'Skip the granular timeline (menubar-json only, faster)')
   .option('--no-pull-requests', 'Skip the pull request list (menubar-json only, faster)')
   .addOption(new Option('--claude-config-source <id>').hideHelp())
+  .option('--account <id>', 'Scope to one login or key of --provider: an account id or label (e.g. personal, business, unattributed). Needs a specific --provider')
   .action(async (opts) => {
     assertFormat(opts.format, ['terminal', 'menubar-json', 'json'], 'status')
     assertScope(opts.scope, ['local', 'combined'], 'status')
@@ -1320,6 +1383,17 @@ program
     // config's Claude data).
     if (opts.claudeConfigSource && opts.provider !== 'all' && opts.provider !== 'claude') {
       process.stderr.write(`error: --claude-config-source cannot be combined with --provider ${opts.provider} (a Claude config scopes Claude usage only)\n`)
+      process.exit(1)
+    }
+    // An account id names a login of one provider (Codex's `business`, an
+    // OpenAI Platform key's `personal`), so it means nothing across all of them.
+    await prepareAccountFilter(opts.account, 'status')
+    if (opts.account !== undefined && opts.provider === 'all') {
+      process.stderr.write('error: --account needs a specific --provider (an account belongs to one provider, e.g. --provider codex --account business)\n')
+      process.exit(1)
+    }
+    if (opts.account !== undefined && opts.claudeConfigSource) {
+      process.stderr.write('error: --account cannot be combined with --claude-config-source\n')
       process.exit(1)
     }
     if (opts.scope === 'combined' && (opts.provider !== 'all' || opts.project.length > 0 || opts.exclude.length > 0)) {
@@ -1357,6 +1431,8 @@ program
         optimize: opts.optimize !== false,
         timeline: opts.timeline !== false,
         claudeConfigSourceId: opts.claudeConfigSource ?? null,
+        // Only when set, so an unscoped query keeps the snapshot key it had.
+        ...(opts.account ? { account: opts.account.trim() } : {}),
         // Only when skipped, so the default query key (and every stored
         // snapshot written under it) stays exactly as before the flag existed.
         ...(opts.pullRequests === false ? { pullRequests: false } : {}),
@@ -1410,6 +1486,11 @@ program
         // snapshot taken under the other setting would keep serving the wrong
         // headline until something unrelated moved the corpus.
         includeGatewayInTotals: gatewayIncludedInTotals(),
+        // Same for OpenAI Platform org usage (`platform-totals`).
+        includeOpenAIPlatformInTotals: openAIPlatformIncludedInTotals(),
+        // Account rows are labelled from each login's auth.json at render
+        // time, so a re-login relabels them with no session file moving.
+        providerAccounts: await providerAccountsFingerprint(),
         // The payload's history window, streak and today/past split all turn
         // over at local midnight, and none of them can be rebuilt without the
         // parse. Named periods already move their range here; custom ones don't.
@@ -1513,8 +1594,8 @@ program
     if (opts.format === 'json') {
       // Durable totals so the compact status matches the menubar / report.
       const [todayDurable, monthDurable] = await withLoadWindow(getDateRange('month').range, async () => [
-        await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude }),
-        await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude }),
+        await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude, account: opts.account }),
+        await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude, account: opts.account }),
       ] as const)
       const todayData = todayDurable.data
       const todayProjects = todayDurable.liveProjects
@@ -1552,8 +1633,8 @@ program
     }
 
     const [todayDurable, monthDurable] = await withLoadWindow(getDateRange('month').range, async () => [
-      await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude }),
-      await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude }),
+      await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude, account: opts.account }),
+      await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude, account: opts.account }),
     ] as const)
     await reportUnmatchedProjectPatterns([...todayDurable.knownProjects, ...monthDurable.knownProjects], opts.project, opts.exclude)
     console.log(renderStatusBar([], {
@@ -1610,6 +1691,7 @@ program
   .option('--provider <provider>', 'Filter by provider (e.g. claude, gemini, grok, copilot)', 'all')
   .option('--route <route>', `Filter by billing route (${ROUTE_FILTER_VALUES.join('|')}; direct includes unknown)`)
   .option('--billing <mode>', `Filter by billing mode (${BILLING_FILTER_VALUES.join('|')})`)
+  .option('--account <account>', ACCOUNT_OPTION_HELP)
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
   .action(async (opts) => {
@@ -1617,6 +1699,7 @@ program
     assertProvider(opts.provider, 'export')
     assertRoute(opts.route, 'export')
     assertBilling(opts.billing, 'export')
+    await prepareAccountFilter(opts.account, 'export')
     await loadPricing()
     const pf = opts.provider
     // Both callers below pass a whole-period parse, so the first one is the
@@ -1627,7 +1710,7 @@ program
       widestParse ??= p
       return filterProjectsByBillingRoute(
         filterProjectsByName(p, opts.project, opts.exclude),
-        { route: opts.route, billing: opts.billing },
+        { route: opts.route, billing: opts.billing, account: opts.account },
       )
     }
     let customRange: DateRange | null = null
@@ -1643,12 +1726,12 @@ program
     if (customRange) {
       periods = [{ label: formatDateRangeLabel(opts.from, opts.to), projects: fp(await parseAllSessions(customRange, pf)) }]
       await reportUnmatchedProjectPatterns(widestParse ?? [], opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(customRange!))
-      await reportExcludedGatewayCost(customRange!, opts.provider)
+      await reportExcludedAggregateOnlyCost(customRange!, opts.provider)
       clearSessionCache()
     } else {
       const thirtyDayProjects = fp(await parseAllSessions(getDateRange('30days').range, pf))
       await reportUnmatchedProjectPatterns(widestParse ?? [], opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(getDateRange('30days').range))
-      await reportExcludedGatewayCost(getDateRange('30days').range, opts.provider)
+      await reportExcludedAggregateOnlyCost(getDateRange('30days').range, opts.provider)
       clearSessionCache()
       periods = [
         { label: 'Today', projects: filterProjectsByDateRange(thirtyDayProjects, getDateRange('today').range) },
@@ -2355,19 +2438,20 @@ program
 
 program
   .command('gateway-totals [mode]')
-  .description('Include or exclude Vercel AI Gateway spend in headline totals. Gateway reports are daily per-model aggregates with no request identity, so the same spend is usually already counted by the local tools you pointed at the gateway (Claude Code, Codex, OpenCode, Cline/Kilo, Cursor). Excluded by default; the gateway is always shown as its own row either way. Modes: include, exclude.')
+  .description(`Include or exclude Vercel AI Gateway spend in headline totals. Gateway reports are daily per-model aggregates with no request identity, so the same spend is usually already counted by the local tools you pointed at the gateway (Claude Code, Codex, OpenCode, Cline/Kilo, Cursor). Excluded by default; the gateway is always shown as its own row either way. ${TOTALS_MODES_HELP}`)
   .option('--format <format>', 'Output format: text, json', 'text')
   .action(async (mode?: string, opts?: { format?: string }) => {
     const format = opts?.format ?? 'text'
     assertFormat(format, ['text', 'json'], 'gateway-totals')
     const config = await readConfig()
     if (mode !== undefined) {
-      if (mode !== 'include' && mode !== 'exclude') {
-        console.error(`\n  Usage: codeburn gateway-totals [include|exclude] (got: ${mode})\n`)
+      const include = parseTotalsMode(mode)
+      if (include === null) {
+        console.error(`\n  Usage: codeburn gateway-totals ${TOTALS_MODES_USAGE} (got: ${mode})\n`)
         process.exitCode = 1
         return
       }
-      config.includeGatewayInTotals = mode === 'include' ? true : undefined
+      config.includeGatewayInTotals = include ? true : undefined
       await saveConfig(config)
     }
     const included = config.includeGatewayInTotals === true
@@ -2380,6 +2464,39 @@ program
       : '\n  Vercel AI Gateway spend is EXCLUDED from headline totals (default).\n  It is still shown as its own provider row.\n  Include it with: codeburn gateway-totals include')
     console.log(`  Config: ${getConfigFilePath()}\n`)
   })
+
+program
+  .command('platform-totals [mode]')
+  .description(`Include or exclude OpenAI Platform org usage (read with an OPENAI_ADMIN_KEY) in headline totals. The Admin API reports daily per-model aggregates with no request identity, so spend from local tools that call the API with a key from the same org (API-key Codex, OpenCode, Cline...) is usually already counted. ChatGPT-login Codex is billed to the ChatGPT plan and never appears there. Excluded by default; OpenAI Platform is always shown as its own row either way. ${TOTALS_MODES_HELP}`)
+  .option('--format <format>', 'Output format: text, json', 'text')
+  .action(async (mode?: string, opts?: { format?: string }) => {
+    const format = opts?.format ?? 'text'
+    assertFormat(format, ['text', 'json'], 'platform-totals')
+    const config = await readConfig()
+    if (mode !== undefined) {
+      const include = parseTotalsMode(mode)
+      if (include === null) {
+        console.error(`\n  Usage: codeburn platform-totals ${TOTALS_MODES_USAGE} (got: ${mode})\n`)
+        process.exitCode = 1
+        return
+      }
+      config.includeOpenAIPlatformInTotals = include ? true : undefined
+      await saveConfig(config)
+    }
+    const included = config.includeOpenAIPlatformInTotals === true
+    if (format === 'json') {
+      console.log(JSON.stringify({ includeOpenAIPlatformInTotals: included }, null, 2))
+      return
+    }
+    console.log(included
+      ? '\n  OpenAI Platform spend is INCLUDED in headline totals.\n  Its daily aggregates may duplicate spend your local tools already report.\n  Exclude it with: codeburn platform-totals off'
+      : '\n  OpenAI Platform spend is EXCLUDED from headline totals (default).\n  It is still shown as its own provider row.\n  Include it with: codeburn platform-totals on')
+    console.log(`  Config: ${getConfigFilePath()}\n`)
+  })
+
+// platform-key set|list|remove and platform-balance set|list|remove.
+registerOpenAIPlatformCommands(program)
+registerGrokBuildKeyCommands(program)
 
 program
   .command('plan [action] [id]')
@@ -2603,7 +2720,7 @@ program
     }
     const parsed = await parseAllSessions(range, opts.provider)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-    await reportExcludedGatewayCost(range, opts.provider)
+    await reportExcludedAggregateOnlyCost(range, opts.provider)
     const projects = filterProjectsByName(parsed, opts.project, opts.exclude)
     if (opts.apply) {
       const { runOptimizeApply } = await import('./act/optimize-apply.js')
@@ -2784,7 +2901,7 @@ program
       const { aggregateModelStats, buildCohortComparison, buildCohortFacets, findModelStat, renderCohortJson, selectCohortProjects } = await import('./compare-cohorts.js')
       const parsed = await parseAllSessions(range, opts.provider)
       await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-      await reportExcludedGatewayCost(range, opts.provider)
+      await reportExcludedAggregateOnlyCost(range, opts.provider)
       const projects = selectCohortProjects(filterProjectsByName(parsed, opts.project, opts.exclude), opts.projectId)
 
       // Without --model-a/--model-b the cohort format answers the FACET query:
@@ -2821,7 +2938,7 @@ program
       const { aggregateModelStats, buildCompareJson, findModelStat, projectSessionIds, renderCompareJson, scanSelfCorrections } = await import('./compare-stats.js')
       const parsed = await parseAllSessions(range, opts.provider)
       await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-      await reportExcludedGatewayCost(range, opts.provider)
+      await reportExcludedAggregateOnlyCost(range, opts.provider)
       const projects = filterProjectsByName(parsed, opts.project, opts.exclude)
       const models = aggregateModelStats(projects)
 
@@ -2947,7 +3064,7 @@ program
       parseAllSessions(keyRangeB, opts.provider),
     ])
     await reportUnmatchedProjectPatterns([...parsedA, ...parsedB], opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(keyRangeB))
-    await reportExcludedGatewayCost(keyRangeB, opts.provider)
+    await reportExcludedAggregateOnlyCost(keyRangeB, opts.provider)
     const projectsA = filterProjectsByName(parsedA, opts.project, opts.exclude)
     const projectsB = filterProjectsByName(parsedB, opts.project, opts.exclude)
 
@@ -3001,6 +3118,7 @@ program
   .option('--provider <provider>', 'Filter by provider (e.g. claude, codex, grok)', 'all')
   .option('--route <route>', `Filter by billing route (${ROUTE_FILTER_VALUES.join('|')}; direct includes unknown)`)
   .option('--billing <mode>', `Filter by billing mode (${BILLING_FILTER_VALUES.join('|')})`)
+  .option('--account <account>', ACCOUNT_OPTION_HELP)
   .option('--format <format>', 'Output format: table, json', 'table')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
@@ -3008,6 +3126,7 @@ program
     assertProvider(opts.provider, 'audit')
     assertRoute(opts.route, 'audit')
     assertBilling(opts.billing, 'audit')
+    await prepareAccountFilter(opts.account, 'audit')
     const { aggregateAudit, renderAuditTable, renderAuditJson } = await import('./audit-report.js')
     await loadPricing()
 
@@ -3025,10 +3144,10 @@ program
 
     const parsed = await parseAllSessions(range, opts.provider)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-    await reportExcludedGatewayCost(range, opts.provider)
+    await reportExcludedAggregateOnlyCost(range, opts.provider)
     const projects = filterProjectsByBillingRoute(
       filterProjectsByName(parsed, opts.project, opts.exclude),
-      { route: opts.route, billing: opts.billing },
+      { route: opts.route, billing: opts.billing, account: opts.account },
     )
     const rows = await aggregateAudit(projects)
 
@@ -3053,6 +3172,7 @@ program
   .option('--provider <provider>', 'Filter by provider (e.g. claude, codex, grok)', 'all')
   .option('--route <route>', `Filter by billing route (${ROUTE_FILTER_VALUES.join('|')}; direct includes unknown)`)
   .option('--billing <mode>', `Filter by billing mode (${BILLING_FILTER_VALUES.join('|')})`)
+  .option('--account <account>', ACCOUNT_OPTION_HELP)
   .option('--task <category>', 'Filter to one task type (e.g. feature, debugging, refactoring)')
   .option('--by-task', 'One row per (provider, model, task) instead of one row per (provider, model)')
   .option('--by-agent', 'One row per (provider, model, agent) instead of one row per (provider, model). Claude subagent transcripts only; other providers and main sessions bucket under "main"')
@@ -3067,6 +3187,7 @@ program
     assertProvider(opts.provider, 'models')
     assertRoute(opts.route, 'models')
     assertBilling(opts.billing, 'models')
+    await prepareAccountFilter(opts.account, 'models')
     if (opts.byTask && opts.byAgent) {
       process.stderr.write('codeburn: --by-task and --by-agent cannot be combined. Pick one breakdown.\n')
       process.exit(1)
@@ -3088,10 +3209,10 @@ program
 
     const parsed = await parseAllSessions(range, opts.provider)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-    await reportExcludedGatewayCost(range, opts.provider)
+    await reportExcludedAggregateOnlyCost(range, opts.provider)
     const projects = filterProjectsByBillingRoute(
       filterProjectsByName(parsed, opts.project, opts.exclude),
-      { route: opts.route, billing: opts.billing },
+      { route: opts.route, billing: opts.billing, account: opts.account },
     )
     const topN = typeof opts.top === 'number' && Number.isFinite(opts.top) ? opts.top : undefined
     const explicitMinCost = typeof opts.minCost === 'number' && Number.isFinite(opts.minCost)
@@ -3204,6 +3325,7 @@ program
   .option('--provider <provider>', 'Filter by provider (e.g. claude, codex, grok)', 'all')
   .option('--route <route>', `Filter by billing route (${ROUTE_FILTER_VALUES.join('|')}; direct includes unknown)`)
   .option('--billing <mode>', `Filter by billing mode (${BILLING_FILTER_VALUES.join('|')})`)
+  .option('--account <account>', ACCOUNT_OPTION_HELP)
   .option('--format <format>', 'Output format: table, json', 'table')
   .option('--by-pr', 'Group spend by the pull requests each session referenced')
   .option('--by-work-unit', 'Group sessions into provider-recorded work units: one row per orchestration root with its delegated children folded beneath')
@@ -3220,6 +3342,7 @@ program
     assertFormat(opts.format, ['table', 'json'], 'sessions')
     assertRoute(opts.route, 'sessions')
     assertBilling(opts.billing, 'sessions')
+    await prepareAccountFilter(opts.account, 'sessions')
     const identity = await resolveIdentityFlag(opts.identity, 'sessions')
     if (opts.why || opts.id) {
       if (!opts.why || !opts.id) {
@@ -3230,6 +3353,10 @@ program
       await loadPricing()
       process.exitCode = await runSessionWhy(opts.id, opts.format)
       return
+    }
+    if (opts.byWorkUnit && opts.account) {
+      process.stderr.write('codeburn sessions: --by-work-unit cannot be combined with --account.\n')
+      process.exit(1)
     }
     if (opts.byWorkUnit && (opts.route || opts.billing)) {
       process.stderr.write('codeburn sessions: --by-work-unit cannot be combined with --route or --billing.\n')
@@ -3263,10 +3390,10 @@ program
 
     const parsed = await parseAllSessions(range, opts.provider)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
-    await reportExcludedGatewayCost(range, opts.provider)
+    await reportExcludedAggregateOnlyCost(range, opts.provider)
     const projects = mergeProjectSplits(filterProjectsByBillingRoute(
       filterProjectsByName(identity ? filterProjectsByIdentity(await applyClaudeIdentities(parsed, true), identity) : parsed, opts.project, opts.exclude),
-      { route: opts.route, billing: opts.billing },
+      { route: opts.route, billing: opts.billing, account: opts.account },
     ))
     if (opts.byPr) {
       const { rows: prRows, totals } = buildPrAttribution(projects)
@@ -3490,7 +3617,7 @@ program
   .command('quota')
   .description('Live provider capacity: quota windows for each signed-in coding tool on this machine')
   .option('--format <format>', 'Output format: table, json', 'table')
-  .option('--provider <provider>', 'Read a single provider (e.g. claude, codex, antigravity)', 'all')
+  .option('--provider <provider>', 'Read a single provider (e.g. claude, codex, antigravity, openai-platform, grok-build)', 'all')
   .option('--claude-profiles', 'Read each Claude config directory\'s own quota (windows-dock separate mode); without it the payload lists profiles without reading them')
   .addHelpText('after', '\nIn a terminal, the table reads the login of every listed Claude folder and shows one block per account.')
   .option('--no-color', 'Disable ANSI colors')
@@ -3502,13 +3629,22 @@ program
       process.exit(1)
     }
     try {
+      const { discoverCodexAccountHomes } = await import('./codex-accounts.js')
+      const { collectOpenAIPlatformAccounts } = await import('./quota/openai-platform.js')
+      const { collectGrokBuildAccounts } = await import('./quota/grok-build.js')
       const json = opts.format === 'json'
-      const report = await collectQuota(quotaCommandOptions({ json, claudeProfiles: opts.claudeProfiles, tty: process.stdout.isTTY === true, provider: opts.provider }))
-      const out = json
-        ? JSON.stringify(report, null, 2) + '\n'
-        // Only Grok Bot has no row at all, when its app is not installed.
-        : report.providers.length === 0 ? 'Grok Bot is not installed on this computer.\n'
-        : renderQuotaTable(report, { color: opts.color }) + '\n'
+      const report = await collectQuota({
+        ...quotaCommandOptions({ json, claudeProfiles: opts.claudeProfiles, tty: process.stdout.isTTY === true, provider: opts.provider }),
+        codexAccountHomes: discoverCodexAccountHomes,
+        openaiPlatformAccounts: collectOpenAIPlatformAccounts,
+        grokBuildAccounts: collectGrokBuildAccounts,
+      })
+      let out: string
+      if (json) out = JSON.stringify(report, null, 2) + '\n'
+      else if (report.providers.length || report.grokBuildAccounts?.length) out = renderQuotaTable(report, { color: opts.color }) + '\n'
+      else if (opts.provider === 'openai-platform') out = 'No OpenAI Platform keys. Add one with: codeburn platform-key set <label>\n'
+      else if (opts.provider === 'grok-build') out = 'No Grok Build keys. Add one with: codeburn grok-key set <label>\n'
+      else out = 'Grok Bot is not installed on this computer.\n'
       await new Promise<void>(resolve => { process.stdout.write(out, () => resolve()) })
     } finally {
       // A provider the per-provider timeout gave up on may still be between an

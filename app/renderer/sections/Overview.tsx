@@ -7,6 +7,7 @@ import { ChartTip } from '../components/ChartTip'
 import { EmptyNote } from '../components/EmptyState'
 import { YieldAgain, YieldAsk } from '../components/YieldAsk'
 import { ListRow } from '../components/ListRow'
+import { ProviderAccountGlyph } from '../components/ProviderAccountGlyph'
 import { SectionSkeleton } from '../components/Skeleton'
 import { StaleBanner } from '../components/StaleBanner'
 import { DUR, motionEnabled, useBarGrowIn } from '../lib/motion'
@@ -37,8 +38,12 @@ import type {
   MenubarPayload,
   OptimizeBlock,
   Period,
+  ProviderAccountRow,
+  ProviderIssueRow,
   Scope,
 } from '../lib/types'
+import { accountHint, accountLabel, providerAccountSplit, providerIssues } from '../lib/providers'
+import { accountBadges } from '../lib/accountBadge'
 import type { OverviewHeadlineSnapshot } from '../lib/overviewSnapshot'
 import { formatCombinedSessionCount, formatSessionCount, sessionCountIsExact, combinedSessionCountHelp, sessionCountHelp } from '../lib/session-count-label'
 import { Icon } from '../components/icons'
@@ -1033,6 +1038,40 @@ function CombinedDevices({ usage }: { usage: CombinedUsage }) {
   )
 }
 
+/** The selected provider's headline split by the login or key it was billed to. */
+function AccountSplit({ provider, accounts }: { provider: string; accounts: ProviderAccountRow[] }) {
+  // Lettered from the label the CLI sent, as the tray letters it.
+  const badges = accountBadges(accounts)
+  return (
+    <div className="ov-accounts">
+      <div className="ov-combined-head">{t('shared.account.byAccount')}</div>
+      {accounts.map(account => (
+        <div className="ov-combined-row" key={account.id}>
+          <span className="ov-account-id">
+            <ProviderAccountGlyph provider={provider} badge={badges[account.id]!} size={14} />
+            <span className="ov-combined-name" title={accountHint(account)}>{accountLabel(account)}</span>
+          </span>
+          <Usd className="ov-combined-val" value={account.cost} tokens={tokensOf(account)} estimated={isEstimatedCost(account.cost, account.estimatedCostUSD)} />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** Keys whose usage could not be read this run, said out loud: without them a
+ *  key OpenAI refused would read as a quiet $0. */
+function ProviderIssueLines({ issues }: { issues: ProviderIssueRow[] }) {
+  return (
+    <div className="ov-issues" role="status">
+      {issues.map(issue => (
+        <p className="ov-issue" key={`${issue.accountId}-${issue.kind}`}>
+          {t('platform.issue.line', { label: issue.label, message: issue.message })}
+        </p>
+      ))}
+    </div>
+  )
+}
+
 export function OverviewContent({
   period,
   provider = 'all',
@@ -1172,6 +1211,14 @@ export function OverviewContent({
   const heroSessionHelp = combined
     ? combinedSessionCountHelp()
     : (sessionCountIsExact(data.current.sessionCountBasis) ? undefined : sessionCountHelp())
+  // Under a provider filter the hero is that provider's row, so its account
+  // rows sum to the number on screen. The all-provider hero has no one row.
+  const heroAccounts = combined || provider === 'all'
+    ? undefined
+    : providerAccountSplit(data.current.providerDetails?.find(row => row.id === provider))
+  const heroIssues = combined || provider === 'all'
+    ? undefined
+    : providerIssues(data.current.providerDetails?.find(row => row.id === provider))
   const animateKey = heroSelectionKey
   const anchorKey = rangeActive ? range.to : localDateKey(now)
   const anchorIsToday = anchorKey === localDateKey(now)
@@ -1265,6 +1312,8 @@ export function OverviewContent({
               <CountUp value={heroCost} tokens={heroTokens} animateKey={animateKey} animate={!suppressHeroReplay} estimated={heroEstimated} />
               <div className="ov-hero-sub" title={heroSessionHelp}>{formatCount(heroCalls, 'call')} · {heroSessionLabel}</div>
               {provider === 'grok' && <CursorSyncLine status={data.cursorSync} />}
+              {heroIssues && <ProviderIssueLines issues={heroIssues} />}
+              {heroAccounts && <AccountSplit provider={provider} accounts={heroAccounts} />}
               {combined
                 ? <CombinedDevices usage={combined} />
                 : (

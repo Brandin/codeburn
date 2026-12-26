@@ -366,6 +366,31 @@ const TIER_FORK_LINES = [
   ...richTask(12, { tokens: 'empty' }),
 ]
 
+// The account a call is billed to is state from a PRIOR line too: the creator
+// from session_meta, or the plan the latest token_count reported.
+function withPlan(lines: string[], rateLimits: { plan_type: string } | null): string[] {
+  return lines.map(line => {
+    const entry = JSON.parse(line) as { type?: string; payload?: Record<string, unknown> }
+    if (entry.type !== 'event_msg' || entry.payload?.['type'] !== 'token_count') return line
+    return J({ ...entry, payload: { ...entry.payload, rate_limits: rateLimits } })
+  })
+}
+
+const CREATOR_LINES = [
+  J({ type: 'session_meta', timestamp: ts(0, 0), payload: { creator_account_id: 'acct-test-resume', cwd: '/Users/test/proj', originator: 'codex-cli', session_id: 'sess-1', model: 'gpt-5.3-codex' } }),
+  ...richTask(1),
+  ...richTask(2, { tokens: 'empty' }),
+  ...richTask(3),
+]
+
+const PLAN_LINES = [
+  J({ type: 'session_meta', timestamp: ts(0, 0), payload: { cwd: '/Users/test/proj', originator: 'codex-cli', session_id: 'sess-1', model: 'gpt-5.3-codex' } }),
+  ...withPlan(richTask(1), { plan_type: 'plus' }),
+  ...withPlan(richTask(2), null),
+  ...withPlan(richTask(3), { plan_type: 'team' }),
+  ...richTask(4),
+]
+
 describe('codex resume differential', () => {
   async function rollout(lines: string[]): Promise<{ codexDir: string; path: string }> {
     const codexDir = await mkdtemp(join(tmpdir(), 'codex-split-'))
@@ -416,6 +441,55 @@ describe('codex resume differential', () => {
     const full = await parse(await mkdtemp(join(tmpdir(), 'codex-c-')), base.codexDir)
     expect(full.map(call => call.speed)).toEqual(['fast', 'fast'])
   }, 60_000)
+
+  it('keeps the creator account at every split', async () => {
+    await assertEverySplitMatches(CREATOR_LINES)
+    const base = await rollout(CREATOR_LINES)
+    const full = await parse(await mkdtemp(join(tmpdir(), 'codex-c-')), base.codexDir)
+    expect(full.length).toBeGreaterThan(1)
+    expect(new Set(full.map(call => call.account))).toEqual(new Set(['acct-test-resume']))
+  }, 60_000)
+
+  it('keeps the plan account at every split, through a token_count without one', async () => {
+    await assertEverySplitMatches(PLAN_LINES)
+    const base = await rollout(PLAN_LINES)
+    const full = await parse(await mkdtemp(join(tmpdir(), 'codex-c-')), base.codexDir)
+    expect(full.map(call => call.account)).toEqual(['plan:plus', 'plan:plus', 'plan:team', 'plan:team'])
+  }, 60_000)
+})
+
+describe('codex incremental resume keeps the account', () => {
+  it('stamps calls appended after the resume boundary with the creator', async () => {
+    const warmCache = join(tmpDir, 'cache-warm')
+    const withCreator = JSON.stringify({
+      type: 'session_meta',
+      timestamp: '2026-04-14T10:00:00Z',
+      payload: { creator_account_id: 'acct-test-append', cwd: '/Users/test/proj', originator: 'codex-cli', session_id: 'sess-1', model: 'gpt-5.3-codex' },
+    })
+    sessionPath = await writeRollout([withCreator, ...tasks(1, 2)])
+    await parse(warmCache)
+    await appendFile(sessionPath, tasks(3, 4).join('\n') + '\n')
+
+    readLineCalls.length = 0
+    const resumed = await parse(warmCache)
+    expect(readLineCalls.filter(c => c.filePath === sessionPath).every(c => (c.startByteOffset ?? 0) > 0)).toBe(true)
+    expect(resumed.map(call => call.account)).toEqual(Array(4).fill('acct-test-append'))
+    expect(JSON.stringify(resumed)).toBe(JSON.stringify(await parse(join(tmpDir, 'cache-cold'))))
+  })
+
+  it('stamps calls appended after the resume boundary with the last plan', async () => {
+    const warmCache = join(tmpDir, 'cache-warm')
+    sessionPath = await writeRollout([meta(), ...withPlan(tasks(1, 2), { plan_type: 'self_serve_business_prolite' })])
+    await parse(warmCache)
+    // The tail reports no plan of its own.
+    await appendFile(sessionPath, withPlan(tasks(3, 4), null).join('\n') + '\n')
+
+    readLineCalls.length = 0
+    const resumed = await parse(warmCache)
+    expect(readLineCalls.filter(c => c.filePath === sessionPath).every(c => (c.startByteOffset ?? 0) > 0)).toBe(true)
+    expect(resumed.map(call => call.account)).toEqual(Array(4).fill('plan:self_serve_business_prolite'))
+    expect(JSON.stringify(resumed)).toBe(JSON.stringify(await parse(join(tmpDir, 'cache-cold'))))
+  })
 })
 
 // #1616: the thread's service tier is state the decode reads from a PRIOR

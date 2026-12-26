@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -675,6 +675,69 @@ describe('Settings', () => {
     const apexRow = screen.getByText('Apex').closest('.set-prov-head')!
     expect(apexRow.querySelector('span.provider-mono')).toHaveTextContent('A')
     expect(container.querySelector('.set-prov-head img[src="grok build"]')).toBeNull()
+  })
+
+  it('splits a provider card by account and labels a provider kept out of the total', async () => {
+    const account = (id: string, label: string, cost: number, calls: number, estimatedCostUSD?: number) => ({
+      id, label, cost, calls, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, sessions: 1,
+      ...(estimatedCostUSD === undefined ? {} : { estimatedCostUSD }),
+    })
+    mocks.getOverview.mockResolvedValue({
+      current: {
+        providers: { codex: 9, 'openai platform': 4 },
+        providerDetails: [
+          { id: 'codex', label: 'Codex', cost: 9, accounts: [account('personal', 'Personal', 6, 40), account('business', 'Business', 2, 1, 2), account('unattributed', 'Unattributed', 1, 3)] },
+          { id: 'openai-platform', label: 'OpenAI Platform', cost: 4, excludedFromTotal: true, accounts: [account('default', 'Default', 4, 2)] },
+        ],
+      },
+    } as unknown as MenubarPayload)
+    const user = userEvent.setup()
+    render(<Settings period="week" />)
+    await user.click(screen.getByRole('button', { name: 'Providers' }))
+
+    const codexCard = (await screen.findByText('Codex')).closest('.card')! as HTMLElement
+    const rows = [...codexCard.querySelectorAll('.about-sec .about-row')].map(row => row.textContent)
+    expect(codexCard.querySelector('.about-sec-h')).toHaveTextContent('By account')
+    expect(rows).toEqual(['Personal40 calls$6.00', 'Business1 call~$2.00', 'Unattributed3 calls$1.00'])
+    // Each row wears the provider glyph lettered for its login; the letter is
+    // CSS-drawn, so the row text above is unchanged.
+    expect([...codexCard.querySelectorAll('.about-row .provider-glyph')].map(glyph => glyph.getAttribute('data-badge'))).toEqual(['P', 'B', 'U'])
+    expect(screen.getByText('Unattributed')).toHaveAttribute('title', expect.stringMatching(/before CodeBurn tracked accounts/))
+    expect(screen.getByText('~$2.00')).toHaveAttribute('title', '~ estimated cost (priced from estimated tokens)')
+
+    // One account is the provider row itself: no sub-rows, and the hint no
+    // longer names a gateway. The card links to its key pane instead.
+    const platformCard = screen.getByText('OpenAI Platform', { selector: '.set-prov-name' }).closest('.card')! as HTMLElement
+    expect(within(platformCard).queryByText('By account')).toBeNull()
+    expect(platformCard.querySelector('.provider-glyph')).toBeNull()
+    expect(platformCard.querySelector('img.provider-logo')).toBeInTheDocument()
+    expect(within(platformCard).getByRole('button', { name: 'Manage keys' })).toBeInTheDocument()
+    expect(screen.getByText(/not in total/)).toHaveAttribute('title', 'Daily totals reported by this service may already be counted by your local tools.')
+  })
+
+  it('says an OpenAI Platform key was not read instead of $0, and links to its keys', async () => {
+    mocks.getOverview.mockResolvedValue({
+      current: {
+        providers: { 'openai platform': 0 },
+        providerDetails: [{
+          id: 'openai-platform', label: 'OpenAI Platform', cost: 0, excludedFromTotal: true,
+          issues: [{ accountId: 'project', label: 'Project', kind: 'accessDenied', message: 'Needs an organization Admin key (sk-admin-…) with Usage API: Read' }],
+        }],
+      },
+    } as unknown as MenubarPayload)
+    const user = userEvent.setup()
+    render(<Settings period="week" />)
+    await user.click(screen.getByRole('button', { name: 'Providers' }))
+
+    const card = (await screen.findByText('OpenAI Platform', { selector: '.set-prov-name' })).closest('.card')! as HTMLElement
+    expect(within(card).getByText('Usage not read')).toBeInTheDocument()
+    expect(card.textContent).not.toMatch(/\$0\.00/)
+    expect(within(card).getByText('Not read this time')).toBeInTheDocument()
+    expect(within(card).getByText('Project')).toBeInTheDocument()
+    expect(within(card).getByText('Needs an organization Admin key (sk-admin-…) with Usage API: Read')).toBeInTheDocument()
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Manage keys' }))
+    expect(await screen.findByRole('heading', { name: 'OpenAI Platform' })).toBeInTheDocument()
   })
 
   it('lists, adds, and removes model aliases through the action bridge', async () => {

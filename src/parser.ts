@@ -78,7 +78,7 @@ import { folderNameOriginKey, isTemporaryProjectPath, linkedOriginKey, projectOr
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
 import { backgroundCalls, holdsOtherSession, isBackgroundKey, readSavedTotal, splitBackgroundTurn } from './claude-background.js'
 import { creditsToUsd, isFiniteNanoAiu, nanoAiuToCredits } from './copilot-aiu.js'
-import { gatewayIncludedInTotals } from './config.js'
+import { gatewayIncludedInTotals, openAIPlatformIncludedInTotals } from './config.js'
 import { cursorImportPath, dropImportCoveredCalls, loadImportCoverage, replacedProviders } from './cursor-import.js'
 import { RetryableSourceError, type ParsedProviderCall, type Provider, type SessionSource } from './providers/types.js'
 import { readersOf } from './tools.js'
@@ -3223,6 +3223,7 @@ function providerCallToCachedCall(call: ParsedProviderCall): CachedCall {
     ...(call.requestCount != null ? { requestCount: call.requestCount } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
+    ...(call.account ? { account: call.account } : {}),
     ...(call.effort ? { effort: call.effort } : {}),
     ...(call.requestMultiplier != null ? { requestMultiplier: call.requestMultiplier } : {}),
     ...(call.compactedAt ? { compactedAt: call.compactedAt } : {}),
@@ -3283,6 +3284,7 @@ function apiCallToCachedCall(call: ParsedApiCall): CachedCall {
     ...(call.nanoAiu != null ? { nanoAiu: call.nanoAiu } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
+    ...(call.account ? { account: call.account } : {}),
     ...(call.effort ? { effort: call.effort } : {}),
     activeDurationMs: call.activeDurationMs,
     activeGeneratedTokens: call.activeGeneratedTokens,
@@ -3450,6 +3452,7 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
     ...(call.requestCount != null ? { requestCount: call.requestCount } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
+    ...(call.account ? { account: call.account } : {}),
     ...(call.effort ? { effort: call.effort } : {}),
     ...(call.supplementaryAccounting || isBackground || isHermesObservationKey(call.deduplicationKey)
       ? { supplementaryAccounting: true }
@@ -7313,52 +7316,83 @@ function deferToBackgroundFill(path: string, fp: { mtimeMs: number }, cached: un
 }
 
 /// Providers whose records are DAILY AGGREGATES instead of per-request rows:
-/// Vercel AI Gateway's `/v1/report` returns one cost/token/request_count per
-/// day per model, with no request id, timestamp or attribution. The local
-/// tools that were pointed at the gateway (Claude Code via
-/// ANTHROPIC_BASE_URL, Codex, OpenCode, Cline/Kilo, Cursor) record those
-/// same requests in their own session files, and nothing in an aggregate row
-/// can be matched against them — so a corpus holding both counts the same
-/// spend twice.
+/// Vercel AI Gateway's `/v1/report` and the OpenAI Platform Admin API usage
+/// both return one cost/token/request count per day per model, with no
+/// request id, timestamp or attribution. The local tools pointed at the
+/// gateway (Claude Code via ANTHROPIC_BASE_URL, Codex, OpenCode, Cline/Kilo,
+/// Cursor), or calling the API with a key from the same Platform org, record
+/// those same requests in their own session files, and nothing in an
+/// aggregate row can be matched against them — so a corpus holding both
+/// counts the same spend twice.
 export const AGGREGATE_ONLY_PROVIDER = 'vercel-gateway'
-export const AGGREGATE_ONLY_PROVIDERS: ReadonlySet<string> = new Set([AGGREGATE_ONLY_PROVIDER])
+export const OPENAI_PLATFORM_PROVIDER = 'openai-platform'
+export const AGGREGATE_ONLY_PROVIDERS: ReadonlySet<string> = new Set([AGGREGATE_ONLY_PROVIDER, OPENAI_PLATFORM_PROVIDER])
 
-/// True when an all-provider read must drop the aggregate-only corpus. A
-/// provider-scoped read never does: `--provider vercel-gateway` exists to
-/// inspect the full amount.
+// Each aggregate-only provider's own opt-in back into the headline.
+const AGGREGATE_ONLY_INCLUDED: Readonly<Record<string, () => boolean>> = {
+  [AGGREGATE_ONLY_PROVIDER]: gatewayIncludedInTotals,
+  [OPENAI_PLATFORM_PROVIDER]: openAIPlatformIncludedInTotals,
+}
+
+/// True when `provider` is aggregate-only and its opt-in is on.
+export function aggregateOnlyIncludedInTotals(provider: string): boolean {
+  return AGGREGATE_ONLY_INCLUDED[provider]?.() === true
+}
+
+/// The aggregate-only providers an all-provider read holds out of its totals,
+/// in a fixed order. A provider-scoped read holds out nothing: `--provider
+/// vercel-gateway` exists to inspect the full amount.
+export function excludedAggregateOnlyProviders(providerFilter?: string): string[] {
+  if ((providerFilter ?? 'all') !== 'all') return []
+  return [...AGGREGATE_ONLY_PROVIDERS].filter(provider => !aggregateOnlyIncludedInTotals(provider))
+}
+
+/// True when an all-provider read must drop some aggregate-only corpus.
 export function excludesAggregateOnlyProviders(providerFilter?: string): boolean {
-  return (providerFilter ?? 'all') === 'all' && !gatewayIncludedInTotals()
+  return excludedAggregateOnlyProviders(providerFilter).length > 0
 }
 
-function hasAggregateOnlyCall(projects: ProjectSummary[]): boolean {
+function hasCallFrom(projects: ProjectSummary[], providers: ReadonlySet<string>): boolean {
   return projects.some(project => project.sessions.some(session =>
-    session.turns.some(turn => turn.assistantCalls.some(call => AGGREGATE_ONLY_PROVIDERS.has(call.provider)))))
+    session.turns.some(turn => turn.assistantCalls.some(call => providers.has(call.provider)))))
 }
 
-/// Drop the aggregate-only providers from a parsed corpus, rebuilding every
-/// nested total from the retained calls. Returns the SAME array when nothing
-/// matches, so a machine with no gateway credential pays nothing and its
-/// output is byte-identical to a build without this rule.
+/// Drop the excluded aggregate-only providers from a parsed corpus, rebuilding
+/// every nested total from the retained calls. Returns the SAME array when
+/// nothing matches, so a machine with no gateway or admin key pays nothing and
+/// its output is byte-identical to a build without this rule.
 export function excludeAggregateOnlyProjects(projects: ProjectSummary[], providerFilter?: string): ProjectSummary[] {
-  if (!excludesAggregateOnlyProviders(providerFilter)) return projects
-  if (!hasAggregateOnlyCall(projects)) return projects
-  return filterProjectsByCall(projects, call => !AGGREGATE_ONLY_PROVIDERS.has(call.provider))
+  const excluded = new Set(excludedAggregateOnlyProviders(providerFilter))
+  if (excluded.size === 0) return projects
+  if (!hasCallFrom(projects, excluded)) return projects
+  return filterProjectsByCall(projects, call => !excluded.has(call.provider))
 }
 
 /// Cost the aggregate-only providers contribute to a corpus, for the "what was
-/// left out" footnote. Read from the UNFILTERED parse.
-export function aggregateOnlyCostUSD(projects: ProjectSummary[]): number {
+/// left out" footnote. Read from the UNFILTERED parse. `providers` narrows the
+/// sum (default: every aggregate-only provider).
+export function aggregateOnlyCostUSD(projects: ProjectSummary[], providers: Iterable<string> = AGGREGATE_ONLY_PROVIDERS): number {
   let total = 0
+  for (const cost of aggregateOnlyCostByProvider(projects, providers).values()) total += cost
+  return total
+}
+
+/// Per-provider form of aggregateOnlyCostUSD: one entry per requested provider
+/// that has a call in the corpus.
+export function aggregateOnlyCostByProvider(projects: ProjectSummary[], providers: Iterable<string> = AGGREGATE_ONLY_PROVIDERS): Map<string, number> {
+  const wanted = new Set([...providers].filter(p => AGGREGATE_ONLY_PROVIDERS.has(p)))
+  const totals = new Map<string, number>()
+  if (wanted.size === 0) return totals
   for (const project of projects) {
     for (const session of project.sessions) {
       for (const turn of session.turns) {
         for (const call of turn.assistantCalls) {
-          if (AGGREGATE_ONLY_PROVIDERS.has(call.provider)) total += call.costUSD
+          if (wanted.has(call.provider)) totals.set(call.provider, (totals.get(call.provider) ?? 0) + call.costUSD)
         }
       }
     }
   }
-  return total
+  return totals
 }
 
 /// `includeAggregateOnly` is the WRITE-side opt-out. The session cache and the

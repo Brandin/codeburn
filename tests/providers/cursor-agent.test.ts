@@ -141,10 +141,10 @@ describe('cursor-agent provider', () => {
     expect(sources).toEqual([])
   })
 
-  it('discovers agent-<uuid> transcripts and uses the bare UUID for accounting', async () => {
+  it.each([`agent-${FIXED_UUID}.jsonl`, 'transcript.jsonl'])('uses the bare UUID for %s in an agent-<uuid> folder', async filename => {
     const baseDir = await makeBaseDir()
     const sessionDir = join(baseDir, 'projects', 'proj-agent-dir', 'agent-transcripts', `agent-${FIXED_UUID}`)
-    const jsonlPath = join(sessionDir, `agent-${FIXED_UUID}.jsonl`)
+    const jsonlPath = join(sessionDir, filename)
     await mkdir(sessionDir, { recursive: true })
     await writeFile(jsonlPath, [
       JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: '<user_query>hello</user_query>' }] } }),

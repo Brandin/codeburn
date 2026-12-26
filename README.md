@@ -216,7 +216,7 @@ Each page lists where that tool keeps its data, the format it uses, and the quir
 [OpenClaude](docs/providers/openclaude.md) &middot; [OpenClaw](docs/providers/openclaw.md) &middot; [OpenCode](docs/providers/opencode.md) &middot; [Pi](docs/providers/pi.md) &middot; [Qwen](docs/providers/qwen.md) &middot; [Quick Desktop](docs/providers/quickdesk.md) &middot;
 [Warp](docs/providers/warp.md) &middot; [ZCode](docs/providers/zcode.md) &middot; [Zed](docs/providers/zed.md) &middot; [Zerostack](docs/providers/zerostack.md)
 
-CodeBurn also reads the [Vercel AI Gateway](docs/providers/vercel-gateway.md) reporting API, which is a gateway rather than a tool, so its spend is shown on its own row and left out of your totals by default.
+CodeBurn also reads the [Vercel AI Gateway](docs/providers/vercel-gateway.md) reporting API and [OpenAI Platform](docs/providers/openai-platform.md) organization usage (with an Admin key), which are billing reports rather than tools, so their spend is shown on its own row and left out of your totals by default.
 
 If several of these have sessions on disk, press <kbd>p</kbd> in the dashboard to move between them. A path that has changed is worth [an issue](https://github.com/getagentseal/codeburn/issues). Adding a tool is a single file: see `src/providers/codex.ts`.
 

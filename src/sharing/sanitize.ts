@@ -20,10 +20,15 @@ export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
   // `owner/repo#123` label, so they travel with them. Claude account rows stay
   // on this machine.
   const { byBranch: _byBranch, pullRequests: _pullRequests, identities: _identities, ...current } = payload.current
+  // Account rows are labelled after the login's home folder, which can name a
+  // client as plainly as a project does (~/.codex_acme is "Acme"). OpenAI
+  // Platform issues carry the same key labels.
+  const providerDetails = current.providerDetails?.map(({ accounts: _accounts, issues: _issues, ...detail }) => detail)
   return {
     ...rest,
     current: {
       ...current,
+      ...(providerDetails ? { providerDetails } : {}),
       topProjects: [],
       topSessions: [],
     },

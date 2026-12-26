@@ -24,7 +24,9 @@ Run `codeburn` for the dashboard, or use a subcommand below. Most commands also 
 |---------|--------------|
 | `codeburn status` | Compact one-liner: today + month totals |
 | `codeburn status --format json` | The same totals as JSON |
+| `codeburn status --format menubar-json --provider codex --account business` | The menu bar payload for one login of one provider |
 | `codeburn export` | CSV covering today, 7 days, and 30 days |
+| `codeburn export --provider codex --account personal` | Export one login's calls (the `account` column names it either way) |
 | `codeburn export -f json` | Export as JSON instead of CSV |
 | `codeburn export -f json -o <dir>/` | Write the export inside a folder, as `codeburn-export-YYYY-MM-DD.json` |
 
@@ -56,8 +58,9 @@ Sync sends token counts, costs, models, and projects, never prompts or code. Thi
 |---------|--------------|
 | `codeburn quota` | Live provider capacity: quota windows for each signed-in coding tool |
 | `codeburn quota --format json` | The same capacity readings as JSON |
-| `codeburn quota --provider <name>` | One provider only, such as `claude`, `codex` or `antigravity` |
-| `codeburn gateway-totals` | Show whether Vercel AI Gateway spend counts toward totals (`include`, `exclude`) |
+| `codeburn quota --provider <id>` | Read only one provider, such as `claude`, `codex`, `antigravity`, `grok-build` or `openai-platform`. The JSON shape stays the same |
+| `codeburn gateway-totals` | Show whether Vercel AI Gateway spend counts toward totals (`include` or `on`, `exclude` or `off`) |
+| `codeburn platform-totals` | Show whether OpenAI Platform org usage counts toward totals (`on` or `include`, `off` or `exclude`) |
 | `codeburn doctor` | Per-provider detection status: paths probed, sessions found, parse health (`--json`, `--provider`) |
 | `codeburn audit` | Per provider-model token source table: where every number comes from |
 | `codeburn context` | What fills a session's context window: interactive browser (Claude Code, Codex and Grok Build) |
@@ -84,6 +87,19 @@ Sync sends token counts, costs, models, and projects, never prompts or code. Thi
 | `codeburn guard allow` | Lift the hard cap for the current session |
 | `codeburn mcp` | MCP server (stdio) exposing usage and savings to AI agents |
 
+**OpenAI Platform keys and balances**
+
+| Command | What it does |
+|---------|--------------|
+| `codeburn platform-key set <label>` | Save an organization Admin key under a label (Personal, Business, ...: 1 to 32 letters, digits, spaces, `_` or `-`). The key is read from stdin, or prompted for without echo in a terminal, and encrypted with the OS secret store; without one it is kept in an unencrypted 0600 file, which the command says |
+| `codeburn platform-key list` | Configured keys by label, kind, stored or env, and a sha256 prefix; never the key (`--format json`, with each stored key's `storage`) |
+| `codeburn platform-key remove <label>` | Delete a stored key; exits 0 when there is none |
+| `codeburn platform-balance set <label> <amountUsd>` | Enter the credit balance the billing page shows (`--as-of YYYY-MM-DD`, default today; `--expires YYYY-MM-DD`) |
+| `codeburn platform-balance list` | The balances entered (`--format json`) |
+| `codeburn platform-balance remove <label>` | Forget a balance |
+
+OpenAI has no API for a prepaid balance, so `codeburn quota` estimates what is left from your entry minus the spend since. See [OpenAI Platform](providers/openai-platform.md).
+
 **Models**
 
 | Command | What it does |
@@ -96,6 +112,7 @@ Sync sends token counts, costs, models, and projects, never prompts or code. Thi
 | `codeburn models --format markdown` | Emit a paste-friendly markdown table |
 | `codeburn models --task feature` | Filter to feature-development work |
 | `codeburn models --provider claude` | Filter to a single provider |
+| `codeburn models --provider codex --account business` | Filter to the calls one login or key was billed to |
 
 DeepSeek and GLM/Z.ai rows carry a Peak / Off-peak column when their calls have usable timestamps. The split is a consumption report, not a repricing: both amounts are shares of the stored list-rate cost, so they always add up to the Cost column. DeepSeek peak hours are Mon–Fri 01:00–04:00 and 06:00–10:00 UTC (excluding Chinese public holidays), and their bill discounts off-peak usage to 0.5x. GLM/Z.ai peak hours are Mon–Fri 14:00–18:00 Singapore time, and the 0.5x off-peak discount applies to plan credits. Only first-party routes are split (`dsh` for DeepSeek, `zcode` for Z.ai): the same model reached through a gateway does not carry the vendor discount, and provider-billed costs are left alone.
 
@@ -177,6 +194,14 @@ codeburn report --to 2026-04-10                      # earliest data through thi
 
 Either flag alone is valid. Inverted or malformed dates exit with a clear error. In the TUI, the custom range sets the initial load only; pressing `1` through `6` switches back to predefined periods.
 
+```bash
+codeburn models --account business                                         # one login or key, any provider
+codeburn sessions --provider codex --account personal
+codeburn status --format menubar-json --provider openai-platform --account business
+```
+
+`--account` filters to the login or key a call was billed to: Codex logins by home ([Codex](providers/codex.md#accounts)) and OpenAI Platform admin keys by label ([OpenAI Platform](providers/openai-platform.md#accounts)). It takes an account id or label, case-insensitively (`personal`, `business`, `other`, `unattributed`), on `models`, `sessions`, `export`, `audit` and `status`. On `status` it scopes the whole payload (headline, history, models, projects and sessions) and needs a specific `--provider`: without one, or with `all`, it exits 1. An id that matches no account gives an empty payload and exits 0.
+
 ## JSON output
 
 `report`, `today`, and `month` support `--format json` to output the full dashboard data as structured JSON to stdout:
@@ -188,7 +213,7 @@ codeburn month --format json              # this month as JSON
 codeburn report -p 30days --format json   # 30-day window
 ```
 
-The JSON includes all dashboard panels: overview (cost, calls, sessions, cache hit %), daily breakdown, projects (with `avgCostPerSession`), models with token counts, activities with one-shot rates, core tools, MCP servers, and shell commands. Pipe to `jq` for filtering:
+The JSON includes all dashboard panels: overview (cost, calls, sessions, cache hit %), daily breakdown, projects (with `avgCostPerSession`), models with token counts, activities with one-shot rates, core tools, MCP servers, and shell commands. A provider whose period splits across logins or keys adds `providerAccounts`, keyed by provider: one row per account (`id`, `label`, `plan` when known, `cost`, `calls`, token counts, `sessions`), summing to that provider's share. Providers held out of `cost` (Vercel AI Gateway, OpenAI Platform) are listed in `overview.excludedProviders`. Pipe to `jq` for filtering:
 
 ```bash
 codeburn report --format json | jq '.projects'
@@ -196,6 +221,8 @@ codeburn today --format json | jq '.overview.cost'
 ```
 
 For lighter output, use `status --format json` (today and month totals only), `optimize --format json` (setup health, findings, and copy-paste fixes), `yield --format json` (spend by outcome: productive, reverted, not merged yet, no commit, ambiguous, untracked), or file exports (`export -f json`).
+
+`quota --format json` has a `providers[]` row per provider, plus `codexAccounts` when two or more Codex homes have a login and `platformAccounts` once an OpenAI Platform key is configured: one report per key with its `connection` (`connected`, `accessDenied`, `unreachable`), spend this month and today, and at most one ring (the org's spend limit, or an estimate from the balance you entered). See [Plans and provider quota](plans-and-quota.md).
 
 Every dollar says where it came from. Each record in `export -f json` and `records.csv` has a `costBasis`: `recorded` is the tool's own figure, `calculated` is measured tokens at published prices, `estimated` is tokens guessed from content length, `included` is $0 a subscription already paid for, and `unpriced` is $0 for a model with no known price. Sessions and days in the JSON export, `sessions --format json` rows and their `subagents`, and the MCP `get_usage` totals carry `costBasis` as the share of cost that is `recorded`, `calculated` or `estimated`, from 0 to 1, with zero shares left out. Keys like this can be added under the same schema string, so read fields by name.
 

@@ -311,6 +311,49 @@ describe('QuotaService', () => {
     expect(fetchers.codex).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps reading the other Codex login while the app login is in backoff', async () => {
+    const writes: string[] = []
+    const fetchers = noopFetchers()
+    fetchers.codex.mockImplementation(async () => ({
+      quota: {
+        ...quota('codex'),
+        planLabel: 'Plus',
+        details: [{ label: 'Weekly', percent: 0.4, resetsAt: null }],
+      },
+      retryAfterSeconds: 60,
+    }))
+    const readCodexAccount = vi.fn(async () => ({
+      quota: {
+        ...quota('codex'),
+        planLabel: 'Business',
+        details: [{ label: 'Monthly usage limit', percent: 0.3, resetsAt: null }],
+      },
+    }))
+    const service = new QuotaService({
+      ...fetchers, grokbotInstalled: () => false, now: () => Date.parse('2026-07-12T00:00:00Z'),
+      readFile: vi.fn(async () => writes.at(-1) ?? null),
+      writeFile: vi.fn(async (_path, value) => { writes.push(value) }),
+      statePath: '/mock/backoff.json',
+      codexAccountHomes: async () => [
+        { id: 'personal', label: 'Personal', path: '/h/.codex', authPath: '/h/.codex/auth.json', primary: true },
+        { id: 'business', label: 'Business', path: '/h/.codex_business', authPath: '/h/.codex_business/auth.json', primary: false },
+      ],
+      readCodexAccount,
+    })
+    const first = await service.getQuota({ force: true })
+    expect(first.find(row => row.provider === 'codex')?.details.map(window => window.label)).toEqual([
+      'Personal · Weekly',
+      'Business · Monthly usage limit',
+    ])
+    const second = await service.getQuota({ force: true })
+    const codex = second.find(row => row.provider === 'codex')
+    expect(fetchers.codex).toHaveBeenCalledTimes(1)
+    expect(readCodexAccount).toHaveBeenCalledTimes(2)
+    expect(codex?.connection).toBe('connected')
+    expect(codex?.details.map(window => window.label)).toEqual(['Business · Monthly usage limit'])
+    expect(codex?.footerLines).toContain('Personal: rate limited, retrying')
+  })
+
   it('a keychain-allowed refresh clears only the Claude block and probes at once', async () => {
     const until = '2026-07-12T00:40:00.000Z'
     const writes: string[] = [JSON.stringify({ claude: until, claudeCredential: 'login-a', gemini: until })]

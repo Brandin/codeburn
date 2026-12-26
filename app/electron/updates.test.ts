@@ -17,6 +17,8 @@ describe('compareSemver', () => {
     ['0.9.16', '0.9.16', 0],
     ['0.9.15', '0.9.16', -1],
     ['0.9.9', '0.9.16', -1], // string sort would rank "9" > "16"; numeric must not
+    ['0.9.27-custom', '0.9.27', 0], // a local suffix stays level with its release
+    ['0.9.28', '0.9.27-custom', 1],
   ])('compareSemver(%s, %s) === %d', (a, b, expected) => {
     expect(Math.sign(compareSemver(a, b))).toBe(expected)
   })

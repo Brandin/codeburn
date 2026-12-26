@@ -176,6 +176,14 @@ export type ParsedProviderCall = {
   // Exact provider-recorded cwd, kept separately because projectPath may later
   // canonicalize a linked worktree to its main repository.
   workingDirectory?: string
+  // Which login or key of this provider the call was billed to, as an opaque
+  // provider-scoped key: Codex writes the rollout's `creator_account_id` (or
+  // `plan:<plan_type>` when the rollout predates it), OpenAI Platform the
+  // admin-key id. Reports resolve it to a label at read time. The raw value is
+  // an account identifier, so it lives in local caches only and never leaves
+  // the machine. Set it through `callAccountKey`, which enforces the length
+  // the session cache accepts.
+  account?: string
   // Reasoning effort the provider recorded for this call, validated against
   // the provider's own level vocabulary at parse time. Display metadata
   // only: never inferred from current config or token counts, and absent
@@ -189,6 +197,15 @@ export type ParsedProviderCall = {
   failure?: CallFailure
   projectFromSteps?: true
   generationMs?: number
+}
+
+// Longest `account` key a call may carry. The session cache rejects a call with
+// a longer one, so a provider drops the key at parse time instead.
+export const MAX_CALL_ACCOUNT_LENGTH = 200
+
+/** `value` as a call's `account` key, or undefined when it is not a usable one. */
+export function callAccountKey(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_CALL_ACCOUNT_LENGTH ? value : undefined
 }
 
 // A directory or database file that a provider's discoverSessions() scans.

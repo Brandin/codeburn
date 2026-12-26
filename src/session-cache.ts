@@ -9,6 +9,8 @@ import { acquireCacheRefreshLock, releaseOwnedRefreshLocksForExit } from './cach
 import { continues, rescueEntries, rescueFiles, type ConversationView, type EvictedEntry } from './history-rescue.js'
 import { parseBillingMode, type BillingMode } from './models.js'
 import { readersOf } from './tools.js'
+import { callAccountKey } from './providers/types.js'
+import { openAIPlatformEnvFingerprint } from './providers/openai-platform-keys.js'
 import { isGrokbotMirrorPath } from './providers/grokbot.js'
 import { grokHelperUpdates } from './providers/grok-session-dir.js'
 import { COMMIT_ID, MAX_CALL_COMMITS, MAX_CALL_PRINTED, PRINTED_ID, SPEEDS, type Speed, TOOL_STEP_CAUSES, CALL_FAILURES, type CallFailure, type ToolCall, type ToolStep } from './types.js'
@@ -114,6 +116,11 @@ export type CachedCall = {
   // would. Absent means the provider stated no fact; a value outside the two
   // modes fails validation rather than being coerced into one.
   billing?: BillingMode
+  // Opaque login/key the call was billed to (see ParsedProviderCall.account).
+  // Stored on every call that has one, not only on change like `cwd`: spend is
+  // split call by call, so no call may depend on an earlier one (which a merge
+  // by dedup key can replace) to know its account. Never exported.
+  account?: string
   // Reasoning effort the provider recorded for this call (see
   // ParsedProviderCall.effort). Persisted so a warm read shows the same
   // label a cold parse would; omitted when unrecorded.
@@ -407,6 +414,22 @@ export const PROVIDER_ENV_VARS: Record<string, string[]> = {
   'vercel-gateway': ['AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN'],
 }
 
+// Credential families a provider scans by prefix (`<prefix>` itself and every
+// `<prefix>_*`), so no fixed name list above can declare them. They move the
+// fingerprint for the same #920 reason as the gateway credential, through the
+// provider's own digest of the set (key ids and short sha256s, never a raw
+// value): adding, removing or swapping any key re-reads the section. The
+// OpenAI Platform digest also covers the keys `codeburn platform-key set`
+// stored, from their metadata file alone (nothing is decrypted for it).
+export const PROVIDER_ENV_FAMILIES: Record<string, { prefix: string; digest: () => string }> = {
+  'openai-platform': { prefix: 'OPENAI_ADMIN_KEY', digest: () => openAIPlatformEnvFingerprint(process.env) },
+}
+
+/** True when `name` belongs to the env family `prefix` declares. */
+export function isEnvFamilyMember(name: string, prefix: string): boolean {
+  return name === prefix || name.startsWith(`${prefix}_`)
+}
+
 // Names of providers whose cache entries are never evicted when source files
 // disappear — they are preserved so month-to-date totals never drop.
 export const DURABLE_PROVIDER_NAMES: ReadonlySet<string> = new Set(['copilot'])
@@ -538,13 +561,15 @@ export const PROVIDER_PARSE_VERSIONS: Record<string, string> = {
   // cumulative-restart-v1: a cumulative-only total below the previous one is a
   // counter restart and an omitted field is unchanged, so cached negative or
   // overcounted token deltas re-parse.
+  // codex-account-v1: every call carries the login it was billed to
+  // (`creator_account_id`, else `plan:<plan_type>`). Cached calls hold none.
   // recorded-effort-v1: the effort recorded on each turn_context rides on the
   // calls that turn produced, bound by turn_id. Cached calls hold no effort,
   // so they must re-parse to gain it.
   // Compose every suffix so cached sessions receive all accounting fixes.
   // recorded-effort-v2: an oversized turn_context reads its payload-level effort,
   // not a missing one or a nested object's; v1 calls can hold the wrong level.
-  codex: 'mcp-attribution-v5-est-cost-active-timing-mcp-wait-rich-capture-v1-cross-provider-pr-v1-session-meta-model-v1-session-meta-fields-v1-codex-pricing-v1-codex-tps-v1-codex-mcp-skills-v1-activity-price-v1-fork-replay-burst-v1-codex-token-usage-record-v1-codex-priority-tier-v1-codex-auto-review-date-v1-codex-flex-reserve-v1-codex-fork-mask-v1-native-tool-events-v1-mcp-cli-command-v1-thread-id-key-v1-rate-limit-ping-v1-cumulative-restart-v1-recorded-effort-v2',
+  codex: 'mcp-attribution-v5-est-cost-active-timing-mcp-wait-rich-capture-v1-cross-provider-pr-v1-session-meta-model-v1-session-meta-fields-v1-codex-pricing-v1-codex-tps-v1-codex-mcp-skills-v1-activity-price-v1-fork-replay-burst-v1-codex-token-usage-record-v1-codex-priority-tier-v1-codex-auto-review-date-v1-codex-flex-reserve-v1-codex-fork-mask-v1-native-tool-events-v1-mcp-cli-command-v1-thread-id-key-v1-rate-limit-ping-v1-cumulative-restart-v1-recorded-effort-v2-codex-account-v1',
   // reported-cost-v1: cached Crush calls stored costUSD: undefined and must
   // re-parse to keep the recorded session cost.
   crush: 'reported-cost-v1',
@@ -573,8 +598,9 @@ export const PROVIDER_PARSE_VERSIONS: Record<string, string> = {
   // ide-composer-skip-v1: transcripts of Cursor IDE chats are not read; the
   // cursor provider counts those chats.
   // tool-details-v1: shared tool names, shell commands, files, helper types and failed tools.
-  // agent-dir-v1: agent-prefixed transcript names use the store's session ID.
-  'cursor-agent': 'workspaceless-transcript-v1-full-turn-accounting-v2-store-db-v1-est-cost-prompt-time-v1-ide-composer-skip-v1-tool-details-v1-agent-dir-v1',
+  // agent-dir-v2: an agent-prefixed transcript uses the store's session ID
+  // even when only the folder has the UUID.
+  'cursor-agent': 'workspaceless-transcript-v1-full-turn-accounting-v2-store-db-v1-est-cost-prompt-time-v1-ide-composer-skip-v1-tool-details-v1-agent-dir-v2',
   // source-provenance-v1 (#944): CLI sessions were misread as VS Code
   // transcripts (both carry producer 'copilot-agent'), skipping the shutdown
   // input/cache rollup; this bump re-parses them so the missing tokens land.
@@ -1303,6 +1329,8 @@ function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
 export function computeEnvFingerprint(provider: string): string {
   const vars = PROVIDER_ENV_VARS[provider] ?? []
   const parts = vars.map(v => `${v}=${process.env[v] ?? ''}`)
+  const family = PROVIDER_ENV_FAMILIES[provider]
+  if (family) parts.push(`${family.prefix}*=${family.digest()}`)
   const parseVersion = PROVIDER_PARSE_VERSIONS[provider]
   if (parseVersion) parts.push(`parser=${parseVersion}`)
   return createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16)
@@ -1508,6 +1536,7 @@ function validateCall(c: unknown): c is CachedCall {
     && isOptionalString(o['route'])
     && isOptionalString(o['costRung'])
     && (o['billing'] === undefined || parseBillingMode(o['billing'] as string) !== undefined)
+    && (o['account'] === undefined || callAccountKey(o['account']) !== undefined)
     && isOptionalString(o['effort'])
     && validateUsage(o['usage'])
 }

@@ -6,7 +6,7 @@ import { CATEGORY_LABELS, type ProjectSummary, type TaskCategory } from './types
 import { formatCost as baseCost, getCurrency } from './currency.js'
 import { findUnpricedModels, modelRowKey, unpricedModelHint } from './models.js'
 import { callBillableOutputTokens, countSessions, sessionBillableOutputTokens, sessionModelBillableOutputTokens } from './session-output.js'
-import { markEstimated, excludedGatewayNote, isEstimatedCost, ESTIMATED_COST_LEGEND } from './format.js'
+import { markEstimated, excludedProviderNotes, isEstimatedCost, ESTIMATED_COST_LEGEND } from './format.js'
 import { AGGREGATE_ONLY_PROVIDER } from './parser.js'
 import { toolOf } from './tools.js'
 import { maxOf } from './math-utils.js'
@@ -14,7 +14,8 @@ import { formatSessionCount, SESSION_COUNT_HELP, type SessionCountBasis } from '
 import { CURSOR_IMPORT_KEY_PREFIX } from './cursor-import.js'
 import { normalizeAbsProjectPathKey } from './parser.js'
 import { dateKey } from './day-aggregator.js'
-import type { DailyEntry } from './daily-cache.js'
+import { emptyAccountDaySlice, NO_ACCOUNT_KEY, type DailyEntry } from './daily-cache.js'
+import { providerAccountRows, sumProviderAccountDays, type ProviderAccountSums } from './provider-accounts.js'
 import type { BudgetStatus, BudgetTier } from './budget.js'
 import { folderNameOriginKey, isTemporaryProjectPath, linkedOriginKey, originRepoName, projectOriginKey, TEMPORARY_PROJECTS } from './git-origin.js'
 
@@ -136,6 +137,14 @@ export type OverviewDurable = {
   /// Gateway spend shown as its own labelled `By tool` row but deliberately
   /// not in `cost`. Optional so callers that never build it can omit it.
   excludedGateway?: { costUSD: number; calls: number; tokens: number }
+  /// Every held-out aggregate-only provider (gateway, OpenAI Platform), one
+  /// labelled row each. Supersedes `excludedGateway` when present.
+  excludedProviders?: Array<{ provider: string; costUSD: number; calls: number; tokens: number }>
+}
+
+function overviewExcludedProviders(durable: OverviewDurable): NonNullable<OverviewDurable['excludedProviders']> {
+  if (durable.excludedProviders) return durable.excludedProviders
+  return durable.excludedGateway ? [{ provider: AGGREGATE_ONLY_PROVIDER, ...durable.excludedGateway }] : []
 }
 
 export function renderOverview(
@@ -159,6 +168,7 @@ export function renderOverview(
   let inTok = 0, outTok = 0, cacheR = 0, cacheW = 0
   let cursorLocalEstimateUSD = 0
   const byProvider = new Map<string, { cost: number; tokens: number }>()
+  const byProviderAccount = new Map<string, ProviderAccountSums>()
   const byModel = new Map<string, { cost: number; calls: number; tokens: number; estimatedCost: number }>()
   const byCat = new Map<string, { cost: number; turns: number }>()
   const byTool = new Map<string, number>()
@@ -219,6 +229,19 @@ export function renderOverview(
           pv.cost += call.costUSD
           pv.tokens += tk
           byProvider.set(tool, pv)
+          const split = byProviderAccount.get(tool) ?? { total: emptyAccountDaySlice(), accounts: {} }
+          const key = call.account ?? NO_ACCOUNT_KEY
+          const keyed = Object.hasOwn(split.accounts, key) ? split.accounts[key]! : emptyAccountDaySlice()
+          for (const acc of [split.total, keyed]) {
+            acc.calls += 1
+            acc.cost += call.costUSD
+            acc.inputTokens += usage?.inputTokens ?? 0
+            acc.outputTokens += billableOut
+            acc.cacheReadTokens += usage?.cacheReadInputTokens ?? 0
+            acc.cacheWriteTokens += usage?.cacheCreationInputTokens ?? 0
+          }
+          Object.defineProperty(split.accounts, key, { value: keyed, enumerable: true, writable: true, configurable: true })
+          byProviderAccount.set(tool, split)
           if (CURSOR_LOCAL_PROVIDERS.has(call.provider)
             && !(call.deduplicationKey ?? '').startsWith(CURSOR_IMPORT_KEY_PREFIX)) {
             cursorLocalEstimateUSD += call.costUSD
@@ -317,24 +340,51 @@ export function renderOverview(
     out.push('')
   }
 
-  // By tool (provider). The aggregate-only gateway is never in `byProvider`
-  // (the corpus filter dropped it) and never in `cost`, so the shares below
-  // still sum over the counted tools only; it gets one labelled row of its own
-  // with no share, because a share of a total it is not in is meaningless.
-  const excludedGateway = durable?.excludedGateway
-  const gatewayRow = excludedGateway && excludedGateway.costUSD > 0
-    ? [[`${AGGREGATE_ONLY_PROVIDER} (not in total)`, formatCost(excludedGateway.costUSD), formatTokens(excludedGateway.tokens), '-']]
-    : []
+  // By tool (provider). An excluded aggregate-only provider is never in
+  // `byProvider` (the corpus filter dropped it) and never in `cost`, so the
+  // shares below still sum over the counted tools only; each gets one labelled
+  // row of its own with no share, because a share of a total it is not in is
+  // meaningless. Its account rows come from the day slices it kept.
+  const excluded = (durable ? overviewExcludedProviders(durable) : []).filter(e => e.costUSD > 0)
+  const excludedAccounts = excluded.length > 0 && durable ? sumProviderAccountDays(durable.days) : undefined
+  const excludedRows = excluded.flatMap(e => {
+    const sums = excludedAccounts?.get(e.provider)
+    const accounts = sums ? providerAccountRows(e.provider, sums) ?? [] : []
+    return [
+      [`${e.provider} (not in total)`, formatCost(e.costUSD), formatTokens(e.tokens), '-'],
+      ...accounts.map(a => [
+        c.dim('  ' + a.label),
+        formatCost(a.cost),
+        formatTokens(a.inputTokens + a.outputTokens + a.cacheReadTokens + a.cacheWriteTokens),
+        '-',
+      ]),
+    ]
+  })
   const providerRows = [...byProvider.entries()]
     .filter(([, v]) => v.cost > 0 || v.tokens > 0)
     .sort((a, b) => b[1].cost - a[1].cost)
-  if (providerRows.length || gatewayRow.length) {
+  if (providerRows.length || excludedRows.length) {
+    const share = (part: number): string => cost > 0 ? `${Math.round((part / cost) * 100)}%` : '0%'
     out.push(heading('By tool'))
     out.push(renderTable(c,
       [{ header: 'Tool' }, { header: 'Cost', right: true }, { header: 'Tokens', right: true }, { header: 'Share', right: true }],
       [
-        ...providerRows.map(([name, v]) => [name, formatCost(v.cost), formatTokens(v.tokens), cost > 0 ? `${Math.round((v.cost / cost) * 100)}%` : '0%']),
-        ...gatewayRow,
+        ...providerRows.flatMap(([name, v]) => {
+          // A tool used from two logins (Codex Personal / Business) lists each
+          // under it; the rows come from the same calls, so they sum to it.
+          const split = byProviderAccount.get(name)
+          const accounts = split ? providerAccountRows(name, split) ?? [] : []
+          return [
+            [name, formatCost(v.cost), formatTokens(v.tokens), share(v.cost)],
+            ...accounts.map(a => [
+              c.dim('  ' + a.label),
+              formatCost(a.cost),
+              formatTokens(a.inputTokens + a.outputTokens + a.cacheReadTokens + a.cacheWriteTokens),
+              share(a.cost),
+            ]),
+          ]
+        }),
+        ...excludedRows,
       ],
     ))
     out.push('')
@@ -434,8 +484,7 @@ export function renderOverview(
     out.push(c.dim(`  excludes ${formatCost(durable.unattributedCostUSD!)} from days with no per-project history`))
   }
 
-  const gatewayNote = excludedGatewayNote(durable?.excludedGateway?.costUSD ?? 0)
-  if (gatewayNote) out.push(c.dim(`  ${gatewayNote}`))
+  for (const note of excludedProviderNotes(excluded)) out.push(c.dim(`  ${note}`))
 
   // #1545: say so when Grok Build's Cursor dollars in this period are local estimates
   // rather than Cursor's bill, instead of letting the figure look exact.

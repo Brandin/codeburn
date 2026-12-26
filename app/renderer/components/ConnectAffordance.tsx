@@ -19,7 +19,12 @@ const LOGIN: Record<QuotaProvider['provider'], { command?: string; hintKey?: str
   kimi: { command: 'kimi', hintKey: 'shell.connect.signInPrompt' },
   zcode: { noteKey: 'shell.connect.zcode.note' },
   grokbot: { noteKey: 'shell.connect.grokbot.note' },
+  // An organization admin key entered in Settings, not a login.
+  'openai-platform': { noteKey: 'platform.connect.note' },
 }
+
+// Refused by OpenAI rather than locked in a keychain: the key lacks the scope.
+const NO_KEYCHAIN = new Set<QuotaProvider['provider']>(['openai-platform'])
 
 /** Inline affordance for a disconnected or access-denied provider: a short
  * status line plus a text-button that expands the copy-paste login command, the
@@ -35,8 +40,9 @@ export function ConnectAffordance({ provider, connection, onRefresh, message: me
 }) {
   const [open, setOpen] = useState(false)
   const name = PROVIDER_NAMES[provider]
+  const keychain = !NO_KEYCHAIN.has(provider)
   const message = messageOverride ?? (connection === 'accessDenied'
-    ? t('shell.connect.accessDenied')
+    ? (keychain ? t('shell.connect.accessDenied') : t('platform.accessDenied'))
     : t('shell.connect.notConnected', { name }))
   const login = LOGIN[provider]
 
@@ -54,7 +60,7 @@ export function ConnectAffordance({ provider, connection, onRefresh, message: me
           ) : (
             <p className="quota-connection-note">{login.noteKey ? t(login.noteKey) : null}</p>
           )}
-          {connection === 'accessDenied' && <p className="quota-connection-note">{t('shell.connect.allowKeychain')}</p>}
+          {connection === 'accessDenied' && keychain && <p className="quota-connection-note">{t('shell.connect.allowKeychain')}</p>}
           <button type="button" className="set-text-button" onClick={onRefresh}>{t('shell.action.refresh')}</button>
         </div>
       )}

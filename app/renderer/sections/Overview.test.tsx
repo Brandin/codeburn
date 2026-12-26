@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Polled } from '../hooks/usePolled'
+import { setCurrentLocale } from '../i18n'
 import { setActiveCurrency } from '../lib/format'
 import type { OverviewHeadlineSnapshot } from '../lib/overviewSnapshot'
 import type { ActReportJson, DailyHistoryEntry, MenubarPayload, OptimizeBlock, OptimizeSnapshot, YieldJsonReport } from '../lib/types'
@@ -745,6 +746,80 @@ describe('Overview', () => {
 
     rerender(<OverviewContent period="30days" provider="claude" overview={polled(payload)} />)
     expect(container.querySelector('.cursor-sync-line')).toBeNull()
+  })
+
+  it('splits a provider-filtered hero by account, and never the all-provider hero', async () => {
+    const payload = makePayload(new Date())
+    const account = (id: string, label: string, cost: number, estimatedCostUSD?: number) => ({
+      id, label, cost, calls: 10, inputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 0, sessions: 2,
+      ...(estimatedCostUSD === undefined ? {} : { estimatedCostUSD }),
+    })
+    payload.current.providerDetails = [
+      { id: 'codex', label: 'Codex', cost: 312.4, accounts: [account('personal', 'Personal', 200), account('business', 'Business', 100, 100), account('other', 'Other', 12.4)] },
+    ]
+    const { container, rerender } = render(<OverviewContent period="30days" provider="codex" overview={polled(payload)} />)
+
+    const split = await waitFor(() => {
+      const element = container.querySelector('.ov-accounts')
+      expect(element).not.toBeNull()
+      return element as HTMLElement
+    })
+    expect(split.closest('.ov-hero-figures')).not.toBeNull()
+    expect(within(split).getByText('By account')).toBeInTheDocument()
+    expect([...split.querySelectorAll('.ov-combined-row')].map(row => row.textContent)).toEqual(['Personal$200.00', 'Business~$100.00', 'Other$12.40'])
+    expect([...split.querySelectorAll('.provider-glyph')].map(glyph => glyph.getAttribute('data-badge'))).toEqual(['P', 'B', 'O'])
+    expect(within(split).getByText('Other')).toHaveAttribute('title', expect.stringMatching(/could not match/))
+    // The amount reveals the tokens behind it, like every other hero figure.
+    fireEvent.mouseEnter(within(split).getByText('$200.00'))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Calls10')
+
+    rerender(<OverviewContent period="30days" provider="all" overview={polled(payload)} />)
+    expect(container.querySelector('.ov-accounts')).toBeNull()
+
+    payload.current.providerDetails = [{ id: 'codex', label: 'Codex', cost: 312.4, accounts: [account('personal', 'Personal', 312.4)] }]
+    rerender(<OverviewContent period="30days" provider="codex" overview={polled({ ...payload })} />)
+    expect(container.querySelector('.ov-accounts')).toBeNull()
+  })
+
+  it('letters a split account from the label the CLI sent, whatever the display language', async () => {
+    const payload = makePayload(new Date())
+    const account = (id: string, label: string, cost: number) => ({
+      id, label, cost, calls: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, sessions: 1,
+    })
+    payload.current.providerDetails = [
+      { id: 'codex', label: 'Codex', cost: 3, accounts: [account('nord', 'Nord', 2), account('unattributed', 'Unattributed', 1)] },
+    ]
+    setCurrentLocale('fr')
+    try {
+      const { container } = render(<OverviewContent period="30days" provider="codex" overview={polled(payload)} />)
+      const split = await waitFor(() => {
+        const element = container.querySelector('.ov-accounts')
+        expect(element).not.toBeNull()
+        return element as HTMLElement
+      })
+      expect(within(split).getByText('Non attribué')).toBeInTheDocument()
+      // "Nord" and "Non attribué" would both letter NO; the tray reads N and U.
+      expect([...split.querySelectorAll('.provider-glyph')].map(glyph => glyph.getAttribute('data-badge'))).toEqual(['N', 'U'])
+    } finally {
+      setCurrentLocale('en')
+    }
+  })
+
+  it('says which OpenAI Platform key could not be read instead of a quiet $0', async () => {
+    const payload = makePayload(new Date())
+    const issue = { accountId: 'project', label: 'Project', kind: 'accessDenied' as const, message: 'Needs an organization Admin key (sk-admin-…) with Usage API: Read' }
+    payload.current.providerDetails = [{ id: 'openai-platform', label: 'OpenAI Platform', cost: 0, excludedFromTotal: true, issues: [issue] }]
+    const { container, rerender } = render(<OverviewContent period="30days" provider="openai-platform" overview={polled(payload)} />)
+    const lines = await waitFor(() => {
+      const element = container.querySelector('.ov-issues')
+      expect(element).not.toBeNull()
+      return element as HTMLElement
+    })
+    expect(lines).toHaveAttribute('role', 'status')
+    expect(lines).toHaveTextContent('Project: Needs an organization Admin key (sk-admin-…) with Usage API: Read')
+
+    rerender(<OverviewContent period="30days" provider="all" overview={polled({ ...payload })} />)
+    expect(container.querySelector('.ov-issues')).toBeNull()
   })
 
   it('sources Models this period from current.topModels when a provider filter is active', async () => {

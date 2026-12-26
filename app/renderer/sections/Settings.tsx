@@ -2,37 +2,41 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 
 import { Hint } from '../components/Hint'
 import { CliErrorText, cliErrorDisplay } from '../components/CliErrorPanel'
+import { ConfirmButton } from '../components/ConfirmButton'
 import { ConnectAffordance } from '../components/ConnectAffordance'
 import { cursorSyncLine } from '../components/CursorSyncLine'
 import { Dropdown } from '../components/Dropdown'
 import { Panel } from '../components/Panel'
+import { ProviderAccountGlyph } from '../components/ProviderAccountGlyph'
 import { ProviderLogo } from '../components/ProviderLogo'
 import { BarNav } from '../components/TopBar'
 import type { Section } from '../components/Sidebar'
 import { clearPolledMemo, usePolled } from '../hooks/usePolled'
 import { updateDownloadUrl, useUpdateStatus } from '../hooks/useUpdateStatus'
 import { version as appVersion } from '../../package.json'
+import { accountBadges } from '../lib/accountBadge'
 import { readDailyBudget } from '../lib/budget'
-import { formatConverted, formatCount, formatUsd, shortenProjectPath } from '../lib/format'
+import { formatConverted, formatCount, formatUsd, isEstimatedCost, shortenProjectPath } from '../lib/format'
 import { codeburn, normalizeCliError } from '../lib/ipc'
 import { t, useLocale, type LocaleChoice } from '../i18n'
 import { projectHidePattern, projectNamedBy, projectPattern, projectVisible } from '../lib/projectMatch'
 import { displayVersion, isIdeHost, shortcutLabel } from '../lib/platform'
 import { motionClass } from '../lib/motion'
 import { clearOverviewHeadlines } from '../lib/overviewSnapshot'
-import { detectedProviders, PROVIDER_NAMES, QUOTA_PROVIDERS, readDisabledProviders, writeDisabledProviders } from '../lib/providers'
+import { accountHint, accountLabel, detectedProviders, PROVIDER_NAMES, QUOTA_PROVIDERS, readDisabledProviders, writeDisabledProviders } from '../lib/providers'
 import { REFRESH_OPTIONS, useRefreshCadence } from '../lib/refreshCadence'
 import { reportMemoKey } from '../lib/reportMemoKey'
 import { showToast } from '../lib/toast'
 import { trackEvent } from '../lib/track'
 import { ToastHost } from '../components/ToastHost'
 import { rateLimitedNote } from './Plans'
+import { OpenAIPlatformPane } from './SettingsOpenAIPlatform'
 import { SharingPane } from './SettingsSharing'
 import { CapacityDockPane, MenuBarPane } from './SettingsTray'
-import type { ActionResult, AliasRow, ClaudeConfigSelector, CompanionStatus, CliError, CombinedUsage, CursorSyncStatus, DeviceScanResult, Identity, JsonPlanSummary, MenubarPayload, Period, PlanId, PlanProvider, PriceOverrideList, PriceOverrideRow, PriceRates, ProjectFilter, ProjectRow, ProjectsReport, ProviderName, QuotaProvider, Scope, ShareStatus, StatusJson, TelemetryStatus } from '../lib/types'
+import type { ActionResult, AliasRow, ClaudeConfigSelector, CompanionStatus, CliError, CombinedUsage, CursorSyncStatus, DeviceScanResult, Identity, JsonPlanSummary, MenubarPayload, Period, PlanId, PlanProvider, PriceOverrideList, PriceOverrideRow, PriceRates, ProjectFilter, ProjectRow, ProjectsReport, ProviderAccountRow, ProviderIssueRow, ProviderName, QuotaProvider, Scope, ShareStatus, StatusJson, TelemetryStatus } from '../lib/types'
 import { Icon } from '../components/icons'
 
-export type SettingsPane = 'general' | 'providers' | 'projects' | 'aliases' | 'pricing' | 'plans' | 'devices' | 'export' | 'privacy' | 'sharing' | 'menubar'
+export type SettingsPane = 'general' | 'providers' | 'projects' | 'aliases' | 'pricing' | 'plans' | 'openai-platform' | 'devices' | 'export' | 'privacy' | 'sharing' | 'menubar'
 type Pane = SettingsPane
 type Theme = 'system' | 'light' | 'dark'
 
@@ -88,6 +92,7 @@ const RAIL_ITEMS: Array<{ id: Pane; labelKey: string; icon: React.ReactNode }> =
   { id: 'aliases', labelKey: 'settings.rail.aliases', icon: <Icon name="tag" /> },
   { id: 'pricing', labelKey: 'settings.rail.pricing', icon: <Icon name="circle-dollar-sign" /> },
   { id: 'plans', labelKey: 'settings.rail.plans', icon: <Icon name="credit-card" /> },
+  { id: 'openai-platform', labelKey: 'platform.settings.rail', icon: <Icon name="key-round" /> },
   { id: 'devices', labelKey: 'settings.rail.devices', icon: <Icon name="monitor-smartphone" /> },
   { id: 'export', labelKey: 'settings.rail.export', icon: <Icon name="download" /> },
   { id: 'sharing', labelKey: 'settings.rail.sharing', icon: <Icon name="refresh-cw" /> },
@@ -129,26 +134,6 @@ function shortFingerprint(fingerprint: string): string {
   return `${parts[0]}:${parts[1]}:…:${parts[parts.length - 1]}`
 }
 
-/** Inline destructive confirm: the button swaps to a prompt + Confirm/Cancel in
- * place (no OS dialog). Auto-cancels on Escape or when focus leaves the group. */
-function ConfirmButton({ label, prompt, onConfirm }: { label: string; prompt: string; onConfirm: () => void }) {
-  const [confirming, setConfirming] = useState(false)
-  if (!confirming) {
-    return <button className="btnp" onClick={() => setConfirming(true)}>{label}</button>
-  }
-  return (
-    <span
-      className="set-confirm"
-      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setConfirming(false) }}
-      onKeyDown={event => { if (event.key === 'Escape') setConfirming(false) }}
-    >
-      <span className="set-confirm-q">{prompt}</span>
-      <button className="set-text-button" autoFocus onClick={() => { setConfirming(false); onConfirm() }}>{t('settings.confirm.confirm')}</button>
-      <button className="set-text-button" onClick={() => setConfirming(false)}>{t('settings.confirm.cancel')}</button>
-    </span>
-  )
-}
-
 export function Settings({ period, refreshToken = 0, userRefreshToken = 0, onNavigate, initialPane, claudeConfigs, claudeConfigSource = null, onConfigMutated, scope = 'local', onScopeChange, projectFiltered = false }: { period: Period; refreshToken?: number; userRefreshToken?: number; onNavigate?: (section: Section) => void; initialPane?: SettingsPane; claudeConfigs?: ClaudeConfigSelector; claudeConfigSource?: string | null; onConfigMutated?: () => void; scope?: Scope; onScopeChange?: (scope: string) => void; projectFiltered?: boolean }) {
   const [pane, setPane] = useState<Pane>(initialPane ?? 'general')
   // The tray app's own two panes, Windows only, each shown only while its switch in the
@@ -181,11 +166,12 @@ export function Settings({ period, refreshToken = 0, userRefreshToken = 0, onNav
         </nav>
         <main className="set-pane">
           {pane === 'general' && <GeneralPane period={period} refreshToken={refreshToken} claudeConfigs={claudeConfigs} claudeConfigSource={claudeConfigSource} onConfigMutated={onConfigMutated} scope={scope} onScopeChange={onScopeChange} projectFiltered={projectFiltered} />}
-          {pane === 'providers' && <ProvidersPane refreshToken={refreshToken} />}
+          {pane === 'providers' && <ProvidersPane refreshToken={refreshToken} onPane={setPane} />}
           {pane === 'projects' && <ProjectsPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'aliases' && <AliasesPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'pricing' && <PricingPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'plans' && <PlansPane period={period} refreshToken={refreshToken} userRefreshToken={userRefreshToken} onNavigate={onNavigate} onConfigMutated={onConfigMutated} />}
+          {pane === 'openai-platform' && <OpenAIPlatformPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'devices' && <DevicesPane period={period} refreshToken={refreshToken} />}
           {pane === 'export' && <ExportPane period={period} refreshToken={refreshToken} />}
           {pane === 'sharing' && <SharingPane />}
@@ -307,7 +293,7 @@ function GeneralPane({ period, refreshToken, claudeConfigs, claudeConfigSource, 
   )
 }
 
-function ProvidersPane({ refreshToken }: { refreshToken: number }) {
+function ProvidersPane({ refreshToken, onPane }: { refreshToken: number; onPane: (pane: Pane) => void }) {
   // Detection only needs to know which providers are live and a small headline, so it
   // always uses a cheap 1-day window instead of the global period — a 6-month period
   // would otherwise recompute every provider over 6 months just to render this list.
@@ -315,8 +301,34 @@ function ProvidersPane({ refreshToken }: { refreshToken: number }) {
   const providers = detectedProviders(overview.data?.current)
   return <section className="set-p on">
     <div><h3 className="set-h">{t('settings.providers.heading')}</h3><p className="set-sub">{t('settings.providers.subtitle')}</p></div>
-    {overview.error ? <SettingsErrorText error={overview.error} /> : !overview.data ? <p className="set-cap">{t('settings.providers.loading')}</p> : providers.length === 0 ? <p className="set-cap">{t('settings.providers.empty')}</p> : providers.map(entry => <div className="card" key={entry.id}><div className="set-prov-head"><ProviderLogo provider={entry.id} /><span className="set-prov-name">{entry.label}</span><span className="set-status" title={entry.estimated && !entry.idle ? t('shared.usd.estimated') : undefined}><span className={entry.idle ? 'set-dot' : 'set-dot ok'} />{entry.idle ? t('settings.providers.idle') : t('settings.providers.detected', { cost: `${entry.estimated ? '~' : ''}${formatUsd(entry.cost)}` })}{entry.excludedFromTotal ? <span className="set-cap" title={t('settings.providers.notInTotalHint')}> · {t('settings.providers.notInTotal')}</span> : null}</span></div>{entry.id === 'grok' && <CursorSyncRow status={overview.data?.cursorSync} />}</div>)}
+    {overview.error ? <SettingsErrorText error={overview.error} /> : !overview.data ? <p className="set-cap">{t('settings.providers.loading')}</p> : providers.length === 0 ? <p className="set-cap">{t('settings.providers.empty')}</p> : providers.map(entry => {
+      // A key whose read failed spent nothing this app can see, so a $0 here
+      // would be a wrong answer rather than an idle one.
+      const unread = Boolean(entry.issues) && entry.cost === 0
+      return <div className="card" key={entry.id}><div className="set-prov-head"><ProviderLogo provider={entry.id} /><span className="set-prov-name">{entry.label}</span><span className="set-status" title={entry.estimated && !entry.idle ? t('shared.usd.estimated') : undefined}><span className={unread ? 'set-dot warn' : entry.idle ? 'set-dot' : 'set-dot ok'} />{unread ? t('platform.issue.unread') : entry.idle ? t('settings.providers.idle') : t('settings.providers.detected', { cost: `${entry.estimated ? '~' : ''}${formatUsd(entry.cost)}` })}{entry.excludedFromTotal ? <span className="set-cap" title={t('settings.providers.notInTotalHint')}> · {t('settings.providers.notInTotal')}</span> : null}</span></div>{entry.issues && <ProviderIssuesSec issues={entry.issues} />}{entry.accounts && <ProviderAccountsSec provider={entry.id} accounts={entry.accounts} />}{entry.id === 'grok' && <CursorSyncRow status={overview.data?.cursorSync} />}{entry.id === 'openai-platform' && <div className="about-sec"><div className="about-row"><span className="tx">{t('platform.keys.heading')}</span><span className="r"><button type="button" className="set-text-button" onClick={() => onPane('openai-platform')}>{t('platform.action.manageKeys')}</button></span></div></div>}</div>
+    })}
   </section>
+}
+
+/** A provider's spend split by the login or key it was billed to. */
+function ProviderAccountsSec({ provider, accounts }: { provider: string; accounts: ProviderAccountRow[] }) {
+  // Lettered from the label the CLI sent, as the tray letters it.
+  const badges = accountBadges(accounts)
+  return <div className="about-sec">
+    <div className="about-sec-h">{t('shared.account.byAccount')}</div>
+    {accounts.map(account => {
+      const estimated = isEstimatedCost(account.cost, account.estimatedCostUSD)
+      return <div className="about-row" key={account.id}><ProviderAccountGlyph provider={provider} badge={badges[account.id]!} /><span className="tx" title={accountHint(account)}>{accountLabel(account)}<small>{formatCount(account.calls, 'call')}</small></span><span className="r"><span className="set-cap" title={estimated ? t('shared.usd.estimated') : undefined}>{estimated ? '~' : ''}{formatUsd(account.cost)}</span></span></div>
+    })}
+  </div>
+}
+
+/** Keys the CLI could not read this run, each with OpenAI's reason. */
+function ProviderIssuesSec({ issues }: { issues: ProviderIssueRow[] }) {
+  return <div className="about-sec" role="status">
+    <div className="about-sec-h">{t('platform.issue.heading')}</div>
+    {issues.map(issue => <div className="about-row" key={`${issue.accountId}-${issue.kind}`}><span className="tx">{issue.label}<small className="platform-warn">{issue.message}</small></span></div>)}
+  </div>
 }
 
 const NO_PROJECT_FILTER: ProjectFilter = { project: [], exclude: [] }

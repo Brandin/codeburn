@@ -132,6 +132,21 @@ async function loadVercelGateway(): Promise<Provider | null> {
   }
 }
 
+let openaiPlatformProvider: Provider | null = null
+let openaiPlatformLoadAttempted = false
+
+async function loadOpenAIPlatform(): Promise<Provider | null> {
+  if (openaiPlatformLoadAttempted) return openaiPlatformProvider
+  openaiPlatformLoadAttempted = true
+  try {
+    const { openaiPlatform } = await import('./openai-platform.js')
+    openaiPlatformProvider = openaiPlatform
+    return openaiPlatform
+  } catch {
+    return null
+  }
+}
+
 async function loadOpenCode(): Promise<Provider | null> {
   if (opencodeLoadAttempted) return opencodeProvider
   opencodeLoadAttempted = true
@@ -202,7 +217,7 @@ const coreProviders: Provider[] = [claude, cline, clineCli, codewhale, codebuff,
 
 // Lazily loaded providers, listed by name so --provider validation works even
 // when an optional module fails to load. Must stay in sync with getAllProviders.
-const lazyProviderNames = ['antigravity', 'forge', 'goose', 'cursor', 'opencode', 'cursor-agent', 'crush', 'warp', 'vercel-gateway', 'zcode', 'zed']
+const lazyProviderNames = ['antigravity', 'forge', 'goose', 'cursor', 'opencode', 'cursor-agent', 'crush', 'warp', 'vercel-gateway', 'openai-platform', 'zcode', 'zed']
 
 // Display names for lazy providers. Must match the `displayName` on the
 // loaded Provider object; `providerDisplayName` + getAllProviders() test
@@ -217,6 +232,7 @@ const lazyProviderDisplayNames: Record<string, string> = {
   crush: 'Crush',
   warp: 'Warp',
   'vercel-gateway': 'Vercel AI Gateway',
+  'openai-platform': 'OpenAI Platform',
   zcode: 'ZCode',
   zed: 'Zed',
 }
@@ -240,8 +256,8 @@ export function allProviderNames(): readonly string[] {
 }
 
 export async function getAllProviders(): Promise<Provider[]> {
-  const [ag, forge, gs, cursor, opencode, cursorAgent, crush, warp, vercelGw, zc, zd] = await Promise.all([
-    loadAntigravity(), loadForge(), loadGoose(), loadCursor(), loadOpenCode(), loadCursorAgent(), loadCrush(), loadWarp(), loadVercelGateway(), loadZcode(), loadZed(),
+  const [ag, forge, gs, cursor, opencode, cursorAgent, crush, warp, vercelGw, openaiPf, zc, zd] = await Promise.all([
+    loadAntigravity(), loadForge(), loadGoose(), loadCursor(), loadOpenCode(), loadCursorAgent(), loadCrush(), loadWarp(), loadVercelGateway(), loadOpenAIPlatform(), loadZcode(), loadZed(),
   ])
   const all = [...coreProviders]
   if (ag) all.push(ag)
@@ -253,6 +269,7 @@ export async function getAllProviders(): Promise<Provider[]> {
   if (crush) all.push(crush)
   if (warp) all.push(warp)
   if (vercelGw) all.push(vercelGw)
+  if (openaiPf) all.push(openaiPf)
   if (zc) all.push(zc)
   if (zd) all.push(zd)
   return all
@@ -359,6 +376,10 @@ export async function getProvider(name: string): Promise<Provider | undefined> {
   if (name === 'vercel-gateway') {
     const vg = await loadVercelGateway()
     return vg ?? undefined
+  }
+  if (name === 'openai-platform') {
+    const op = await loadOpenAIPlatform()
+    return op ?? undefined
   }
   if (name === 'zcode') {
     const z = await loadZcode()

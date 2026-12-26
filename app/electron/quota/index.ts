@@ -3,24 +3,31 @@ import path from 'node:path'
 
 import { fetchAntigravityQuota } from './antigravity'
 import { claudeConfigDir, currentClaudeCredentialKey, fetchClaudeQuota } from './claude'
+import { discoverCodexAccountHomes, mergeCodexAccounts, readCodexAccount, type CodexAccountHome } from './codex-accounts'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
 import { fetchGeminiQuota } from './gemini'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot'
 import { fetchKimiQuota } from './kimi'
+import { fetchOpenAIPlatformQuota } from './openai-platform'
 import { atomicWriteSecureFile, forgetKeychainRefusals, readSecureFile, sanitizeError } from './security'
 import type { ProviderName, QuotaProvider } from './types'
 import { fetchZcodeQuota } from './zcode'
+import { spawnCli } from '../cli'
 
-export type { QuotaProvider, QuotaWindow } from './types'
+export type { PlatformAccountReport, QuotaProvider, QuotaWindow } from './types'
 export { sanitizeError } from './security'
 
 type Blocked = Partial<Record<ProviderName, string>> & { claudeCredential?: string }
 type FetchResult = { quota: QuotaProvider; retryAfterSeconds?: number; credentialKey?: string }
 type FetcherOptions = { signal: AbortSignal; allowKeychain: boolean }
+type LocalProvider = Exclude<ProviderName, 'openai-platform'>
 type QuotaDeps = {
   claude: (options: FetcherOptions) => Promise<FetchResult>
   codex: (options: FetcherOptions) => Promise<FetchResult>
+  /** Empty unless the production service passes the real scan. Tests stay off the machine's logins. */
+  codexAccountHomes: () => Promise<CodexAccountHome[]>
+  readCodexAccount: (authPath: string, signal: AbortSignal) => Promise<FetchResult>
   gemini: (options: FetcherOptions) => Promise<FetchResult>
   copilot: (options: FetcherOptions) => Promise<FetchResult>
   antigravity: (options: FetcherOptions) => Promise<FetchResult>
@@ -28,6 +35,13 @@ type QuotaDeps = {
   zcode: (options: FetcherOptions) => Promise<FetchResult>
   grokbot: (options: FetcherOptions) => Promise<FetchResult>
   grokbotInstalled: () => boolean
+  /** Null means no row (no key configured). The default answers null, like the
+   *  Codex homes scan's, so a test never spawns the CLI; the production service
+   *  passes the CLI read. */
+  openaiPlatform: (options: FetcherOptions) => Promise<FetchResult | null>
+  /** How long the answer waits on the platform read once every local card is
+   *  in. A slower read lands in the cache when it finishes. */
+  platformGraceMs: number
   claudeCredentialKey: () => Promise<string | null>
   statePath: string
   readFile: typeof readSecureFile
@@ -37,11 +51,18 @@ type QuotaDeps = {
   antigravityWaitMs: number
 }
 
-const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot']
+const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot', 'openai-platform']
+const LOCAL_PROVIDERS = PROVIDERS.filter((provider): provider is LocalProvider => provider !== 'openai-platform')
+const LATE = Symbol('late')
+/** One finished platform read: its row (null: no key) and the generation it
+ *  was read under. */
+type PlatformRead = { row: QuotaProvider | null; generation: number }
 
 const defaultDeps: QuotaDeps = {
   claude: options => fetchClaudeQuota({ ...options, configDir: claudeConfigDir() }),
   codex: fetchCodexQuota,
+  codexAccountHomes: async () => [],
+  readCodexAccount,
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
   // Antigravity is read from localhost or through `codeburn quota`, neither of which
@@ -51,6 +72,8 @@ const defaultDeps: QuotaDeps = {
   zcode: fetchZcodeQuota,
   grokbot: fetchGrokbotQuota,
   grokbotInstalled,
+  openaiPlatform: async () => null,
+  platformGraceMs: 3_000,
   claudeCredentialKey: () => currentClaudeCredentialKey(claudeConfigDir()),
   statePath: path.join(os.homedir(), '.codeburn', 'quota-backoff.json'),
   readFile: readSecureFile,
@@ -65,6 +88,16 @@ const defaultDeps: QuotaDeps = {
 
 function unavailable(provider: ProviderName, connection: QuotaProvider['connection']): QuotaProvider {
   return { provider, connection, primary: null, details: [], planLabel: null, footerLines: [] }
+}
+
+/** The promise's value if it settles within `ms`, else LATE. */
+async function settleWithin<T>(promise: Promise<T>, ms: number): Promise<T | typeof LATE> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([promise, new Promise<typeof LATE>(resolve => { timer = setTimeout(() => resolve(LATE), ms) })])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -166,45 +199,96 @@ export class QuotaService {
         await this.writeBlocked(blocked)
       }
     }
-    const run = async (provider: ProviderName): Promise<QuotaProvider> => {
-      const retainOnFailure = (next: QuotaProvider): QuotaProvider => {
-        const previous = prior.find(item => item.provider === provider)
-        // A keychain-less poll reporting `keychainUnchecked` is saying "I did not
-        // look", which is never news: it must not overwrite what a forced check
-        // established — neither a live connection nor the keychain-denied
-        // guidance, which would otherwise be replaced by "Check now" one poll
-        // after the user denied it, nor an expired login's reconnect prompt.
-        if (!allowKeychain && next.connection === 'keychainUnchecked'
-          && (previous?.connection === 'connected' || previous?.connection === 'accessDenied'
-            || previous?.connection === 'terminalFailure')) return previous
-        if (previous?.connection !== 'connected') return next
-        // Keychain-only credentials are invisible to a background (keychain-less)
-        // poll; keep showing the live connection rather than flapping to
-        // disconnected. A forced refresh re-reads the keychain and reveals truth.
-        // `connectable` is the tool itself saying it is signed out, which is an answer.
-        if (!allowKeychain && !next.connectable && (next.connection === 'disconnected' || next.connection === 'accessDenied')) return previous
-        if (next.connection === 'transientFailure') return { ...previous, connection: 'transientFailure', rateLimited: next.rateLimited }
-        return next
-      }
+    const retainOnFailure = (provider: ProviderName, next: QuotaProvider): QuotaProvider => {
+      const previous = prior.find(item => item.provider === provider)
+      // A keychain-less poll reporting `keychainUnchecked` is saying "I did not
+      // look", which is never news: it must not overwrite what a forced check
+      // established — neither a live connection nor the keychain-denied
+      // guidance, which would otherwise be replaced by "Check now" one poll
+      // after the user denied it, nor an expired login's reconnect prompt.
+      if (!allowKeychain && next.connection === 'keychainUnchecked'
+        && (previous?.connection === 'connected' || previous?.connection === 'accessDenied'
+          || previous?.connection === 'terminalFailure')) return previous
+      if (previous?.connection !== 'connected') return next
+      // Keychain-only credentials are invisible to a background (keychain-less)
+      // poll; keep showing the live connection rather than flapping to
+      // disconnected. A forced refresh re-reads the keychain and reveals truth.
+      // An explicit sign-out from agy supersedes a cached connection.
+      if (!allowKeychain && !next.connectable && (next.connection === 'disconnected' || next.connection === 'accessDenied')) return previous
+      if (next.connection === 'transientFailure') return { ...previous, connection: 'transientFailure', rateLimited: next.rateLimited }
+      return next
+    }
+    const run = async (provider: LocalProvider): Promise<QuotaProvider> => {
       const until = blocked[provider] ? Date.parse(blocked[provider]!) : NaN
-      if (Number.isFinite(until) && until > this.deps.now()) return retainOnFailure({ ...unavailable(provider, 'transientFailure'), rateLimited: true })
+      if (Number.isFinite(until) && until > this.deps.now()) {
+        const held = { ...unavailable(provider, 'transientFailure'), rateLimited: true }
+        // One Codex login's 429 must not hide the other login's limit. The
+        // blocked token is not fetched again; the other homes still are.
+        if (provider !== 'codex' || !codexQuotaSupported()) return retainOnFailure(provider, held)
+        const controller = new AbortController()
+        this.controllers[provider] = controller
+        try {
+          const quota = await this.withCodexAccounts(held, controller.signal)
+          if (controller.signal.aborted) return unavailable(provider, 'disconnected')
+          return retainOnFailure(provider, quota)
+        } finally {
+          if (this.controllers[provider] === controller) this.controllers[provider] = undefined
+        }
+      }
       const generation = this.generations[provider]
       const controller = new AbortController()
       this.controllers[provider] = controller
       const result = await this.deps[provider]({ signal: controller.signal, allowKeychain })
       if (generation !== this.generations[provider] || controller.signal.aborted) return unavailable(provider, 'disconnected')
+      let quota = result.quota
       if (result.retryAfterSeconds !== undefined) {
         blocked[provider] = new Date(this.deps.now() + result.retryAfterSeconds * 1000).toISOString()
         if (provider === 'claude') blocked.claudeCredential = result.credentialKey
         await this.writeBlocked(blocked)
-        if (this.controllers[provider] === controller) this.controllers[provider] = undefined
-        return retainOnFailure({ ...result.quota, rateLimited: true })
+        quota = { ...quota, rateLimited: true }
       } else if (blocked[provider]) {
         delete blocked[provider]
         await this.writeBlocked(blocked)
       }
+      if (provider === 'codex' && codexQuotaSupported()) {
+        quota = await this.withCodexAccounts(quota, controller.signal)
+        if (generation !== this.generations[provider] || controller.signal.aborted) return unavailable(provider, 'disconnected')
+      }
       if (this.controllers[provider] === controller) this.controllers[provider] = undefined
-      return retainOnFailure(result.quota)
+      return retainOnFailure(provider, quota)
+    }
+    // Not retainOnFailure: a key OpenAI refuses is news on any poll, never a
+    // keychain the poll skipped. Fresh per-key rows always win; only a read
+    // that brought none back (the CLI failed) keeps what the last good read showed.
+    const previousPlatform = prior.find(item => item.provider === 'openai-platform')
+    const retainPlatform = (next: QuotaProvider): QuotaProvider => {
+      if (next.platformAccounts || !previousPlatform?.platformAccounts) return next
+      return next.connection === 'transientFailure' ? { ...previousPlatform, connection: 'transientFailure' } : next
+    }
+    let published = false
+    // No backoff entry: this process never calls OpenAI, the CLI does. Null
+    // when the run was replaced, or invalidated after it had already answered.
+    const runPlatform = async (): Promise<PlatformRead | null> => {
+      const provider = 'openai-platform'
+      for (;;) {
+        const generation = this.generations[provider]
+        const controller = new AbortController()
+        this.controllers[provider] = controller
+        let row: QuotaProvider | null
+        try {
+          const result = await this.deps.openaiPlatform({ signal: controller.signal, allowKeychain })
+          row = result ? retainPlatform(result.quota) : null
+        } catch {
+          row = retainPlatform(unavailable(provider, 'transientFailure'))
+        } finally {
+          if (this.controllers[provider] === controller) this.controllers[provider] = undefined
+        }
+        if (generation === this.generations[provider] && !controller.signal.aborted) return { row, generation }
+        // Invalidated mid-read: a key or balance changed. Read again while this
+        // run has not answered, so a caller that joined it gets the new key set
+        // instead of the aborted read. A full invalidate replaced the whole run.
+        if (published || LOCAL_PROVIDERS.some(p => startingGenerations[p] !== this.generations[p])) return null
+      }
     }
     // The other cards do not wait for a slow agy. Its row is the last one, or unknown, until the answer
     // is put in the cache for the next poll.
@@ -223,25 +307,68 @@ export class QuotaService {
     // the app absent there is no row to show, only someone else's Cursor
     // allowance under a Grok Bot label.
     const pollable = PROVIDERS.filter(provider => provider !== 'grokbot' || this.deps.grokbotInstalled())
-    const value = await Promise.all(pollable.filter(provider => !disabled.has(provider)).map(provider =>
-      provider === 'codex' && !codexQuotaSupported()
-        ? Promise.resolve(unavailable('codex', 'disconnected'))
-        : provider === 'antigravity' ? runAntigravity()
-        : run(provider),
-    ))
-    if (PROVIDERS.every(p => startingGenerations[p] === this.generations[p])) {
-      this.cache = { at: this.deps.now(), value, disabledKey: [...disabled].sort().join(',') }
-    }
-    for (const answer of late) {
-      void answer.then(row => {
-        if (this.cache?.value === value) this.cache = { ...this.cache, value: value.map(item => item.provider === row.provider ? row : item) }
-      }, () => {})
+      .filter(provider => !disabled.has(provider))
+    // The platform read is the CLI's, scoped to OpenAI Platform, so it shares
+    // nothing with the local reads and starts with them.
+    const platform = pollable.includes('openai-platform') ? runPlatform() : null
+    const local = await Promise.all(pollable.filter(provider => provider !== 'openai-platform').map(provider => {
+      if (provider === 'codex' && !codexQuotaSupported()) return unavailable('codex', 'disconnected')
+      return provider === 'antigravity' ? runAntigravity() : run(provider)
+    }))
+    // Every local card is in. A slow OpenAI must not hold them back: past the
+    // grace the answer goes out with the last platform row, and the read
+    // lands in the cache when it finishes, for the next poll to pick up.
+    const platformRead = platform ? await settleWithin(platform, this.deps.platformGraceMs) : null
+    published = true
+    const platformRow = platformRead === LATE ? previousPlatform ?? null : platformRead?.row ?? null
+    const value = platformRow ? [...local, platformRow] : local
+    const localCurrent = LOCAL_PROVIDERS.every(p => startingGenerations[p] === this.generations[p])
+    const platformCurrent = platformRead === null || platformRead === LATE
+      || platformRead.generation === this.generations['openai-platform']
+    if (localCurrent && platformCurrent) {
+      const disabledKey = [...disabled].sort().join(',')
+      const entry = { at: this.deps.now(), value, disabledKey }
+      this.cache = entry
+      // Both reads can finish after publication. Replace only the rows of this
+      // run, preserving any other late answer and the caller's original array.
+      for (const answer of late) {
+        void answer.then(row => {
+          if (this.cache === entry) entry.value = entry.value.map(item => item.provider === row.provider ? row : item)
+        }, () => {})
+      }
+      if (platformRead === LATE) {
+        void platform!.then(read => {
+          if (!read || this.cache !== entry || read.generation !== this.generations['openai-platform']) return
+          const current = entry.value.filter(item => item.provider !== 'openai-platform')
+          entry.value = read.row ? [...current, read.row] : current
+        })
+      }
     }
     return value
   }
+
+  /** Labels each extra Codex login's windows onto the one Codex card. */
+  private async withCodexAccounts(primary: QuotaProvider, signal: AbortSignal): Promise<QuotaProvider> {
+    const homes = await this.deps.codexAccountHomes().catch(() => [])
+    if (homes.length < 2) return primary
+    const extras = new Map<string, QuotaProvider>()
+    await Promise.all(homes.filter(home => !home.primary).map(async home => {
+      try {
+        const result = await this.deps.readCodexAccount(home.authPath, signal)
+        extras.set(home.authPath, result.quota)
+      } catch {
+        extras.set(home.authPath, unavailable('codex', 'transientFailure'))
+      }
+    }))
+    if (signal.aborted) return primary
+    return mergeCodexAccounts(primary, homes, extras)
+  }
 }
 
-export const quotaService = new QuotaService()
+export const quotaService = new QuotaService({
+  codexAccountHomes: () => discoverCodexAccountHomes(),
+  openaiPlatform: options => fetchOpenAIPlatformQuota({ ...options, run: spawnCli }),
+})
 // Keychain reads can raise a one-time macOS permission dialog, so only attempt
 // them on a user-initiated forced refresh (the Connect / Refresh affordance).
 // Background polls skip the keychain and lean on retainOnFailure to hold a

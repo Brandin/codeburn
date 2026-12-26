@@ -25,6 +25,7 @@ import { onboarding } from './catalogs/onboarding'
 import { shell } from './catalogs/shell'
 import { shared } from './catalogs/shared'
 import { ide } from './catalogs/ide'
+import { openaiPlatform } from './catalogs/openaiPlatform'
 
 const SECTIONS: SectionCatalog[] = [
   common,
@@ -42,6 +43,7 @@ const SECTIONS: SectionCatalog[] = [
   shell,
   shared,
   ide,
+  openaiPlatform,
 ]
 
 function merge(pick: (s: SectionCatalog) => Record<string, string>): Record<string, string> {

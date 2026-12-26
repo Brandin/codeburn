@@ -39,8 +39,31 @@ export type QuotaWindow = {
   resetsAt: string | null
 }
 
+/** One `quota --format json` window as the CLI writes it: `usedPct` is 0-100. */
+export type QuotaCommandWindow = { label: string; usedPct: number; resetsAt?: string }
+
+/** One OpenAI Platform admin key's billing state (CLI `quota --format json`
+ *  platformAccounts, src/quota/openai-platform.ts). OpenAI has no prepaid
+ *  balance API: the one ring is the org's monthly spend limit, else an estimate
+ *  from a balance the user entered, else none. Amounts are USD, days UTC. */
+export type PlatformAccountReport = {
+  id: string
+  label: string
+  available: boolean
+  connection: 'connected' | 'accessDenied' | 'unreachable'
+  /** 0 or 1 ring: 'Monthly hard limit' | 'Monthly spend limit' | 'Credits (est.)'. */
+  windows: QuotaCommandWindow[]
+  ringKind?: 'spend-limit' | 'credits-estimate'
+  spend: { monthToDateUsd: number; todayUsd: number } | null
+  limit?: { thresholdUsd: number; enforcing: boolean }
+  credits?: { anchorUsd: number; asOf: string; spentSinceUsd: number; remainingUsd: number; expiresAt?: string }
+  error?: string
+  notes?: string[]
+  billingUrl: string
+}
+
 export type QuotaProvider = {
-  provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'zcode' | 'grokbot'
+  provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'zcode' | 'grokbot' | 'openai-platform'
   /** `keychainUnchecked` is darwin-only and distinct from `disconnected`: no
    *  credential file was found and the keychain has NOT been looked at yet
    *  (a keychain read raises a one-time macOS dialog, so only a user-initiated
@@ -56,7 +79,20 @@ export type QuotaProvider = {
    *  expired token), or when a stuck "waiting" is capped to an actionable state,
    *  so the card shows the Connect affordance. */
   connectable?: boolean
+  /** OpenAI Platform only: every configured key, first one first. The row's own
+   *  windows and connection summarise that first key. */
+  platformAccounts?: PlatformAccountReport[]
 }
+
+/** `platform-key list --format json`. Never the key itself: `keyHash` is the
+ *  first 12 hex of its sha256. `source: 'env'` is an OPENAI_ADMIN_KEY[_<LABEL>]
+ *  variable, which wins over a stored key with the same id. */
+export type PlatformKeyRow = { id: string; label: string; keyHash: string; kind: 'admin' | 'project' | 'other'; source: 'store' | 'env'; storage?: 'keychain' | 'secret-tool' | 'dpapi' | 'file' }
+export type PlatformKeyList = { keys: PlatformKeyRow[] }
+
+/** `platform-balance list --format json`: the balances the user entered, USD. */
+export type PlatformBalanceRow = { id: string; label: string; amountUsd: number; asOf: string; expiresAt?: string }
+export type PlatformBalanceList = { balances: PlatformBalanceRow[] }
 
 export type ProviderName = QuotaProvider['provider']
 
@@ -171,6 +207,28 @@ export type OptimizeSnapshot = {
   optimize: OptimizeBlock
 }
 
+/** A key whose usage read failed this run (the OpenAI Platform row's `issues`).
+ *  `message` is the CLI's own human text, never key material. */
+export type ProviderIssueRow = { accountId: string; label: string; kind: 'accessDenied' | 'unreachable'; message: string }
+
+/** One login or key a provider row splits into (src/provider-accounts.ts
+ *  ProviderAccountRow). `id` is a resolved id (`personal`, `business`, `other`,
+ *  `unattributed`), never a raw account key; `cost` and `estimatedCostUSD` are
+ *  USD. The rows of one provider sum to that provider's row. */
+export type ProviderAccountRow = {
+  id: string
+  label: string
+  plan?: string
+  cost: number
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  sessions: number
+  estimatedCostUSD?: number
+}
+
 export type CursorSyncStatus = {
   enabled: boolean
   state: 'ok' | 'syncing-never' | 'error' | 'off' | 'no-login'
@@ -247,8 +305,10 @@ export type MenubarPayload = {
     providers: Record<string, number>
     // Optional: older CLIs omit it. `id` is the internal provider name (round-trips
     // as --provider), `label` the display name. `hasUsage` distinguishes active $0
-    // providers from detected-but-idle providers when present.
-    providerDetails?: Array<{ id: string; label: string; cost: number; calls?: number; hasUsage?: boolean; excludedFromTotal?: boolean; sessions?: number; sessionCountBasis?: 'identity' | 'partial'; estimatedCostUSD?: number }>
+    // providers from detected-but-idle providers when present. `accounts` is
+    // present only when the CLI named at least two logins or keys for the row;
+    // `issues` only when a key's usage read failed, so a $0 is not the answer.
+    providerDetails?: Array<{ id: string; label: string; cost: number; calls?: number; hasUsage?: boolean; excludedFromTotal?: boolean; sessions?: number; sessionCountBasis?: 'identity' | 'partial'; estimatedCostUSD?: number; accounts?: ProviderAccountRow[]; issues?: ProviderIssueRow[] }>
     topProjects: Array<{
       id?: string
       name: string
@@ -1456,6 +1516,15 @@ export interface CodeburnBridge {
   removeDevice(name: string): Promise<ActionResult>
   setPlan(id: string, provider: string): Promise<ActionResult>
   resetPlan(provider: string): Promise<ActionResult>
+  /** OpenAI Platform admin keys and balance entries. Optional: the IDE host does
+   *  not forward them, so its pane points at the CLI instead. The key travels to
+   *  the CLI on its stdin only, never in argv. */
+  platformKeyList?(): Promise<PlatformKeyList>
+  platformKeySet?(label: string, key: string): Promise<ActionResult>
+  platformKeyRemove?(label: string): Promise<ActionResult>
+  platformBalanceList?(): Promise<PlatformBalanceList>
+  platformBalanceSet?(label: string, amount: string, asOf?: string, expires?: string): Promise<ActionResult>
+  platformBalanceRemove?(label: string): Promise<ActionResult>
   exportData(format: string, provider: string, outPath: string): Promise<ExportResult>
   chooseDirectory(): Promise<string | null>
   cliStatus(): Promise<{ found: boolean; path: string | null; error?: string }>

@@ -39,6 +39,11 @@ export type CodeburnConfig = {
   // GUI app that doesn't inherit the user's shell env) configure multi-account
   // aggregation without injecting env into every spawned subprocess.
   claudeConfigDirs?: string[]
+  // Extra Codex homes, each with its own auth.json. Added to the homes CodeBurn
+  // already finds (~/.codex, CODEX_HOME, and sibling ~/.codex_* folders). Used
+  // for a second workspace's live usage limit and, when the home keeps its own
+  // sessions/ tree, for its rollouts (codexSessionHomes in codex-accounts.ts).
+  codexHomes?: string[]
   // Folder (resolved path) -> the name `codeburn quota` shows for that account.
   claudeConfigLabels?: Record<string, string>
   // Map raw local-model names (e.g. "llama3.1:8b") to the paid model we would
@@ -86,6 +91,20 @@ export type CodeburnConfig = {
   // seals the gateway slice, so flipping this re-includes sealed days without
   // re-fetching anything.
   includeGatewayInTotals?: boolean
+  // OpenAI Platform rows are the org's daily usage per model, read through the
+  // Admin API (src/providers/openai-platform.ts). A local tool that calls the
+  // API with a key from the same org (API-key Codex, OpenCode, Cline...)
+  // records the same requests in its own sessions, and nothing in a daily row
+  // can be matched against them. Same contract as includeGatewayInTotals:
+  // shown as its own row, kept out of headline totals unless this is true.
+  // `codeburn platform-totals on|off` sets it.
+  includeOpenAIPlatformInTotals?: boolean
+  // OpenAI has no prepaid-credit balance API, so the user states one per
+  // OpenAI Platform key id (`codeburn platform-balance set`): the balance in
+  // USD on `asOf` (YYYY-MM-DD, local date), optionally expiring on
+  // `expiresAt`. `codeburn quota` estimates what is left from it by
+  // subtracting the Costs API spend since that day (src/quota/openai-platform.ts).
+  openaiPlatformBalances?: Record<string, { amountUsd: number; asOf: string; expiresAt?: string }>
   // false stops the automatic download of the Cursor account's own usage
   // export (src/cursor-sync.ts). `codeburn import cursor --sync` still works.
   cursorSync?: boolean
@@ -102,6 +121,16 @@ export function setIncludeGatewayInTotals(value: boolean): void {
 
 export function gatewayIncludedInTotals(): boolean {
   return includeGatewayInTotals
+}
+
+let includeOpenAIPlatformInTotals = false
+
+export function setIncludeOpenAIPlatformInTotals(value: boolean): void {
+  includeOpenAIPlatformInTotals = value
+}
+
+export function openAIPlatformIncludedInTotals(): boolean {
+  return includeOpenAIPlatformInTotals
 }
 
 export function getConfigDir(): string {

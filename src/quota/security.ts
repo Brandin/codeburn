@@ -113,7 +113,7 @@ export async function readKeychainPassword(
   return denied ? { status: 'accessDenied' } : { status: 'notFound' }
 }
 
-export function sanitizeError(error: unknown): string {
+export function sanitizeError(error: unknown, maxLength = 240): string {
   const raw = error instanceof Error ? error.message : String(error)
   return raw
     .replace(/\0/g, '')
@@ -125,7 +125,7 @@ export function sanitizeError(error: unknown): string {
     .replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]')
     .replace(/gh[opusr]_[A-Za-z0-9_]+/g, '[REDACTED]')
     .replace(/eyJ[A-Za-z0-9._-]+/g, '[REDACTED]')
-    .slice(0, 240)
+    .slice(0, maxLength)
 }
 
 function assertSafeMode(stats: Stats, filePath: string): void {

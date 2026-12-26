@@ -141,8 +141,15 @@ export type ProviderCost = {
   cacheReadIncomplete?: boolean
   /** Portion of `cost` priced from estimates (live parse only). Absent when zero. */
   estimatedCostUSD?: number
+  /** The row split by login or key (providerAccountRows): resolved ids and
+   *  labels only, summing to this row. Absent unless two accounts are named. */
+  accounts?: ProviderAccountRow[]
+  /** OpenAI Platform keys whose fetch failed this run (openAIPlatformIssues). */
+  issues?: OpenAIPlatformIssue[]
 }
 import { findingUSD, type OptimizeResult } from './optimize.js'
+import type { ProviderAccountRow } from './provider-accounts.js'
+import type { OpenAIPlatformIssue } from './providers/openai-platform-keys.js'
 import { getCurrency } from './currency.js'
 import type { GranularHistory } from './granular-history.js'
 import { getShortModelName, modelRowKey } from './models.js'
@@ -401,6 +408,22 @@ export type MenubarPayload = {
       /// Add-only: portion of `cost` priced from estimates, from surviving
       /// sessions only. Absent when nothing was estimated.
       estimatedCostUSD?: number
+      /// Add-only: the row split by the login or key each call was billed to
+      /// (Codex Personal / Business). Present only when it names at least two
+      /// accounts besides `unattributed`; the rows sum to this row's cost,
+      /// calls and tokens, with `unattributed` holding what no account explains
+      /// (days recorded before the split). Ordered default login first, then by
+      /// cost, `other` and `unattributed` last. Ids are resolved ones
+      /// (`personal`, `business`, ...), never the raw account keys the caches
+      /// hold. Stripped before a payload is shared.
+      accounts?: ProviderAccountRow[]
+      /// Add-only, OpenAI Platform only: a key whose usage fetch failed in this
+      /// run, so its $0 is a failure rather than an idle org. `accessDenied`
+      /// is a key OpenAI refused (message: "Needs an organization Admin key
+      /// (sk-admin-…) with Usage API: Read"); `unreachable` is anything else.
+      /// Messages are human text, never key material or a raw response body.
+      /// Stripped before a payload is shared.
+      issues?: OpenAIPlatformIssue[]
     }>
     topProjects: Array<{
       /// Stable identity (abs cwd when known). Optional so older PeriodData
@@ -707,6 +730,8 @@ function buildProviderDetails(providers: ProviderCost[]): MenubarPayload['curren
       ...(p.sessionCountBasis ? { sessionCountBasis: p.sessionCountBasis } : {}),
       ...(p.cacheReadTokens === undefined || p.cacheReadIncomplete ? {} : { cacheReadTokens: p.cacheReadTokens }),
       ...(p.estimatedCostUSD ? { estimatedCostUSD: p.estimatedCostUSD } : {}),
+      ...(p.accounts && p.accounts.length > 0 ? { accounts: p.accounts.map(a => ({ ...a })) } : {}),
+      ...(p.issues && p.issues.length > 0 ? { issues: p.issues.map(i => ({ ...i })) } : {}),
     }))
 }
 

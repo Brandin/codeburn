@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest'
 import { getAllProviders } from '../../src/providers/index.js'
 
 // #899: every filesystem provider must report its roots to `doctor`;
-// Vercel Gateway is the one intentional network-only exception.
+// Vercel Gateway and OpenAI Platform are the intentional network-only
+// exceptions.
 const FILESYSTEM_GAP_NAMES = [
   'forge',
   'mux',
@@ -14,7 +15,7 @@ const FILESYSTEM_GAP_NAMES = [
 ] as const
 
 describe('#899 probeRoots census', () => {
-  it('closes the seven filesystem gaps; Vercel remains network exception', async () => {
+  it('closes the seven filesystem gaps; Vercel and OpenAI Platform remain network exceptions', async () => {
     const providers = await getAllProviders()
     const byName = new Map(providers.map(p => [p.name, p]))
 
@@ -30,6 +31,13 @@ describe('#899 probeRoots census', () => {
     expect(vercel).toBeTruthy()
     expect(vercel!.network).toBe(true)
     expect(vercel!.probeRoots, 'Vercel is intentional network exception — no probeRoots').toBeUndefined()
+
+    const platform = byName.get('openai-platform')
+    expect(platform).toBeTruthy()
+    expect(platform!.network).toBe(true)
+    expect(platform!.probeRoots, 'OpenAI Platform is intentional network exception — no probeRoots').toBeUndefined()
+
+    expect(providers.filter(p => p.network).map(p => p.name).sort()).toEqual(['openai-platform', 'vercel-gateway'])
 
     const missingFilesystem = providers.filter(p => !p.network && !p.probeRoots).map(p => p.name)
     expect(missingFilesystem).toEqual([])

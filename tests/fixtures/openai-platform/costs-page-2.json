@@ -1,0 +1,21 @@
+{
+  "object": "page",
+  "data": [
+    {
+      "object": "bucket",
+      "start_time": 1793232000,
+      "end_time": 1793318400,
+      "results": [
+        { "object": "organization.costs.result", "amount": { "value": 0.02, "currency": "usd" }, "line_item": "vector store storage", "project_id": null, "quantity": 1.5, "quantity_unit": "gibibyte_hours" }
+      ]
+    },
+    {
+      "object": "bucket",
+      "start_time": 1793318400,
+      "end_time": 1793372400,
+      "results": []
+    }
+  ],
+  "has_more": false,
+  "next_page": null
+}

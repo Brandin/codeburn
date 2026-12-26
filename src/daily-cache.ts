@@ -8,6 +8,7 @@ import { sweepSupersededCacheFiles } from './cache-sweep.js'
 import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.js'
 import { projectOriginKey } from './git-origin.js'
 import type { ProjectFilterTarget } from './parser.js'
+import { callAccountKey } from './providers/types.js'
 import type { DateRange, ProjectSummary } from './types.js'
 
 // Bumped to 27: claude-haiku-4.5 copilot store rows now price correctly (alias added) — #1093.
@@ -544,7 +545,12 @@ import type { DateRange, ProjectSummary } from './types.js'
 // so a day re-derived regardless could fall to the few still on disk.
 // v114: include agent-prefixed Cursor transcripts missed on sealed days.
 // Existing store and IDE copies still count once.
-export const DAILY_CACHE_VERSION = 114
+// v115: a provider's day slice splits by the login each call was billed to
+// (`ProviderDaySlice.accounts`), so Codex reports its Personal and Business
+// usage apart. Totals and calls are unchanged, so no
+// PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed: surviving days re-derive
+// to pick the split up, carried days keep none and report it as unattributed.
+export const DAILY_CACHE_VERSION = 115
 const MIN_SUPPORTED_VERSION = 28
 
 /// Providers whose per-day CALL COUNT means something different at
@@ -683,6 +689,38 @@ export type ProviderDaySlice = {
   models?: Record<string, ModelDayStats>
   categories?: Record<string, CategoryDayStats>
   projects?: Record<string, ProjectDayStats>
+  /// The slice split by the login each call was billed to (v115), keyed by the
+  /// call's raw `account` key, with calls that carry none under
+  /// NO_ACCOUNT_KEY. Present only when some call in the slice names an
+  /// account, so providers without logins never grow one. The keys are
+  /// account identifiers: they stay in this file and are resolved to labels
+  /// at report time. A slice whose accounts sum to less than its own totals
+  /// (carried from a cache without account data) reports the rest as unattributed.
+  accounts?: Record<string, AccountDaySlice>
+}
+
+/// One account's share of a provider's day. `sessions` counts like the
+/// slice's own: a session ticks on its first day, under the account its first
+/// keyed call names.
+export type AccountDaySlice = {
+  calls: number
+  cost: number
+  savingsUSD: number
+  sessions: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+}
+
+/// `ProviderDaySlice.accounts` key for calls that name no account. A call's
+/// own key is never empty (`callAccountKey`), so the two cannot collide.
+export const NO_ACCOUNT_KEY = ''
+
+const ACCOUNT_NUMERICS = ['calls', 'cost', 'savingsUSD', 'sessions', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
+
+export function emptyAccountDaySlice(): AccountDaySlice {
+  return { calls: 0, cost: 0, savingsUSD: 0, sessions: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
 }
 
 export type DailyEntry = {
@@ -837,9 +875,46 @@ function sanitizeProviders(raw: unknown): DailyEntry['providers'] {
     if (isRecord(slice.categories)) clean.categories = sanitizeCategories(slice.categories)
     const projects = sanitizeProjects(slice.projects).projects
     if (projects) clean.projects = projects
+    const accounts = sanitizeAccounts(slice.accounts)
+    if (accounts) clean.accounts = accounts
     setOwn(out, name, clean)
   }
   return out
+}
+
+/// A key the parse could not have written (too long, not a string key at all)
+/// is dropped, and its share reads as unattributed against the slice total.
+function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undefined {
+  if (!isRecord(raw)) return undefined
+  const out: Record<string, AccountDaySlice> = {}
+  for (const [key, a] of Object.entries(raw)) {
+    if (!isRecord(a) || (key !== NO_ACCOUNT_KEY && callAccountKey(key) === undefined)) continue
+    const clean = emptyAccountDaySlice()
+    for (const field of ACCOUNT_NUMERICS) clean[field] = num(a[field])
+    setOwn(out, key, clean)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function addAccountsInto(target: Record<string, AccountDaySlice>, add: Record<string, AccountDaySlice>): Record<string, AccountDaySlice> {
+  for (const [key, a] of Object.entries(add)) {
+    const acc = Object.hasOwn(target, key) ? target[key]! : emptyAccountDaySlice()
+    for (const field of ACCOUNT_NUMERICS) acc[field] += num(a[field])
+    setOwn(target, key, acc)
+  }
+  return target
+}
+
+function subtractAccounts(base: Record<string, AccountDaySlice> | undefined, sub: Record<string, AccountDaySlice> | undefined): Record<string, AccountDaySlice> | undefined {
+  if (!base) return undefined
+  const out: Record<string, AccountDaySlice> = {}
+  for (const [key, a] of Object.entries(base)) {
+    const s = sub && Object.hasOwn(sub, key) ? sub[key] : undefined
+    const reduced = emptyAccountDaySlice()
+    for (const field of ACCOUNT_NUMERICS) reduced[field] = Math.max(0, a[field] - num(s?.[field]))
+    if (ACCOUNT_NUMERICS.some(field => reduced[field] > 0)) setOwn(out, key, reduced)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /// Foreign or hand-edited caches can hold anything under `projects`; keep only
@@ -1371,6 +1446,9 @@ export function addSliceInto(target: ProviderDaySlice, add: ProviderDaySlice): P
     if (!acc.originKey && p.originKey) acc.originKey = p.originKey
     setOwn(projects, name, acc)
   }
+  // A side without a split (carried from a cache without account data) adds totals and no
+  // accounts, so its share stays unattributed.
+  if (add.accounts) target.accounts = addAccountsInto(target.accounts ?? {}, add.accounts)
   return target
 }
 
@@ -1413,6 +1491,7 @@ function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice): ProviderD
   const models = capToTotals(subtractModels(base.models, sub.models), totals, REMAINDER_KEYS)
   const categories = capToTotals(subtractCategories(base.categories, sub.categories), totals, ['cost', 'savingsUSD', 'editTurns', 'oneShotTurns'])
   const projects = capToTotals(subtractProjects(base.projects, sub.projects), totals, ['cost', 'calls', 'savingsUSD'])
+  const accounts = capToTotals(subtractAccounts(base.accounts, sub.accounts), totals, ['calls', 'cost', 'savingsUSD', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'])
   const out: ProviderDaySlice = {
     calls, cost, savingsUSD,
     ...(sessions > 0 ? { sessions } : {}),
@@ -1425,6 +1504,7 @@ function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice): ProviderD
     ...(models ? { models } : {}),
     ...(categories ? { categories } : {}),
     ...(projects ? { projects } : {}),
+    ...(accounts ? { accounts } : {}),
   }
   // Tokens alone do not keep a remainder: it can be drift between two scans or
   // usage whose source is gone, and nothing here tells which.
@@ -1869,6 +1949,16 @@ export async function invalidateProviderDays(providers: readonly string[], start
     const lastComputedDate = c.lastComputedDate !== null && c.lastComputedDate > before ? before : c.lastComputedDate
     await saveDailyCache({ ...c, days: c.days.filter(hasPositiveDayContent), lastComputedDate })
   })
+}
+
+/// `day` with `provider`'s slice swapped for `slice` (added where it had none):
+/// every day-level rollup moves by the difference, every other slice and
+/// field stays as it was. The input is not modified.
+export function withProviderSlice(day: DailyEntry, provider: string, slice: ProviderDaySlice): DailyEntry {
+  const copy = structuredClone(day)
+  if (Object.hasOwn(copy.providers, provider)) subtractSliceFromDay(copy, provider, copy.providers[provider]!)
+  addSliceIntoDay(copy, provider, slice)
+  return copy
 }
 
 export function getDaysInRange(cache: DailyCache, start: string, end: string): DailyEntry[] {

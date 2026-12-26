@@ -178,7 +178,7 @@ function transcriptId(name: string): string | null {
 }
 
 function toConversationId(transcriptPath: string): string {
-  const id = transcriptId(transcriptStem(transcriptPath))
+  const id = transcriptId(transcriptStem(transcriptPath)) ?? transcriptId(basename(dirname(transcriptPath)))
   if (id) return id
   return createHash('sha1').update(transcriptPath).digest('hex').slice(0, 16)
 }
