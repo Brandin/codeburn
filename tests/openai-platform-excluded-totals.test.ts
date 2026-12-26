@@ -334,6 +334,40 @@ describe('openai-platform: org usage is shown but not totalled', () => {
     ])
   })
 
+  it('keeps older account splits when more requests on one key mask a loss on another', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-30T15:00:00Z'))
+    const bill = (account: string, cost: number, requestCount: number) => makeProject(
+      'openai-platform', account, cost, account, { account, requestCount, timestamp: '2026-10-20T12:00:00Z' },
+    )
+    cachedDays = aggregateProjectsIntoDays([bill('personal', 2, 1), bill('business', 8, 4)])
+    // Older caches have the per-key totals, but no per-key breakdowns.
+    for (const share of Object.values(cachedDays[0]!.providers['openai-platform']!.accounts!)) {
+      delete share.models
+      delete share.projects
+      delete share.categories
+    }
+    corpus = [bill('personal', 4, 6), bill('business', 1, 1)]
+    setIncludeOpenAIPlatformInTotals(true)
+    for (const provider of ['all', 'openai-platform']) {
+      const payload = await buildMenubarPayloadForRange(getDateRange('month'), { ...opts, provider })
+      expect(payload.current).toMatchObject({ cost: 12, calls: 10 })
+      const history = payload.history.daily.find(d => d.date === '2026-10-20')!
+      expect(history).toMatchObject({ cost: 12, calls: 10 })
+      expect(history.topModels.reduce((total, model) => total + model.cost, 0)).toBe(12)
+    }
+  })
+
+  it('does not add the cached bill again when the same org is now reported under another key', async () => {
+    const previous = makeProject('openai-platform', 'OpenAI Platform (Personal)', 5, 'previous', { account: 'personal', timestamp: `${yesterdayKey()}T12:00:00Z` })
+    const current = makeProject('openai-platform', 'OpenAI Platform (Business)', 5, 'current', { account: 'business', timestamp: `${yesterdayKey()}T12:00:00Z` })
+    cachedDays = aggregateProjectsIntoDays([previous])
+    corpus = [current]
+    const payload = await buildMenubarPayloadForRange(getDateRange('week'), { ...opts, provider: 'openai-platform' })
+    expect(payload.current).toMatchObject({ cost: 5, calls: 1 })
+    expect(payload.history.daily.find(d => d.date === yesterdayKey())).toMatchObject({ cost: 5, calls: 1 })
+  })
+
   it('labels its overview row and footnote, and keeps By tool shares at 100%', async () => {
     corpus = [platformProject(), localProject()]
     const text = await overviewText(await buildDurablePeriod(getDateRange('today'), opts))

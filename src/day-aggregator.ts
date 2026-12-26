@@ -1,4 +1,4 @@
-import { emptyAccountDaySlice, NO_ACCOUNT_KEY, projectDayKey, type AccountDaySlice, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { addSliceInto, emptyAccountDaySlice, NO_ACCOUNT_KEY, projectDayKey, type AccountDaySlice, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import type { PeriodData } from './menubar-json.js'
 import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCategory } from './types.js'
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
@@ -61,10 +61,19 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
     if (!d) { d = emptyEntry(date); byDate.set(date, d) }
     return d
   }
-  const ensureSlice = (day: DailyEntry, provider: string): ProviderDaySlice => {
+  // Each Platform session is one key's daily model row. Keep its breakdown
+  // separate until the fold so a later refresh can replace just that key.
+  const platformSlices = new Map<ProviderDaySlice, Map<string, ProviderDaySlice>>()
+  const billedPlatformSlices = new Set<ProviderDaySlice>()
+  const ensureSlice = (day: DailyEntry, provider: string, account?: string): ProviderDaySlice => {
     let s = day.providers[provider]
     if (!s) { s = emptySlice(); day.providers[provider] = s }
-    return s
+    if (provider !== 'openai-platform' || !account) return s
+    let parts = platformSlices.get(s)
+    if (!parts) { parts = new Map(); platformSlices.set(s, parts) }
+    let part = parts.get(account)
+    if (!part) { part = emptySlice(); parts.set(account, part) }
+    return part
   }
   const ensureProject = (holder: { projects?: Record<string, ProjectDayStats> }, project: string, path?: string): ProjectDayStats => {
     const projects = (holder.projects ??= {})
@@ -119,12 +128,13 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
       const sessionCalls = session.turns.flatMap(t => t.assistantCalls)
       const sessionProvider = sessionCalls[0]?.provider
       if (sessionProvider) {
-        const slice = ensureSlice(sessionDay, sessionProvider)
+        const account = sessionCalls.find(c => c.account)?.account
+        const slice = ensureSlice(sessionDay, sessionProvider, account)
         if (countsOnce) {
           slice.sessions! += 1
           // Under its first call that names an account, as the live session
           // counts attribute it (providerAccountsForPeriod).
-          ensureAccount(slice, sessionCalls.find(c => c.account)?.account ?? NO_ACCOUNT_KEY).sessions += 1
+          ensureAccount(slice, account ?? NO_ACCOUNT_KEY).sessions += 1
         }
         ensureProject(slice, session.project, project.projectPath).sessions += 1
       }
@@ -181,9 +191,9 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
         // provider's slice. Highest call count wins; when the first call's
         // provider is tied for highest, replacing only on a strict increase
         // leaves that provider selected.
-        const providersInTurn = new Map<string, { calls: number; cost: number; savingsUSD: number }>()
+        const providersInTurn = new Map<string, { calls: number; cost: number; savingsUSD: number; account?: string }>()
         for (const call of turn.assistantCalls) {
-          const acc = providersInTurn.get(call.provider) ?? { calls: 0, cost: 0, savingsUSD: 0 }
+          const acc = providersInTurn.get(call.provider) ?? { calls: 0, cost: 0, savingsUSD: 0, account: call.account }
           acc.calls += 1
           acc.cost += call.costUSD
           acc.savingsUSD += call.savingsUSD ?? 0
@@ -198,7 +208,7 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           }
         }
         for (const [prov, totals] of providersInTurn) {
-          const turnSlice = ensureSlice(turnDay, prov)
+          const turnSlice = ensureSlice(turnDay, prov, totals.account)
           const ownsTurn = prov === primaryProvider
           turnSlice.editTurns! += ownsTurn ? editTurns : 0
           turnSlice.oneShotTurns! += ownsTurn ? oneShotTurns : 0
@@ -260,7 +270,8 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           model.cacheWriteTokens += call.usage.cacheCreationInputTokens
           callDay.models[dayModelKey] = model
 
-          const slice = ensureSlice(callDay, call.provider)
+          const slice = ensureSlice(callDay, call.provider, call.account)
+          if (call.provider === 'openai-platform' && !call.isEstimated) billedPlatformSlices.add(slice)
           slice.calls += callWeight
           slice.cost += call.costUSD
           slice.savingsUSD += callSavings
@@ -303,6 +314,19 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
 
   for (const [slice, { keyed, accounts }] of sliceAccounts) {
     if (keyed) slice.accounts = accounts
+  }
+  for (const [slice, parts] of platformSlices) {
+    for (const [key, part] of parts) {
+      addSliceInto(slice, part)
+      const share = slice.accounts && Object.hasOwn(slice.accounts, key) ? slice.accounts[key] : undefined
+      if (!share) continue
+      if (!billedPlatformSlices.has(part)) share.estimateOnly = true
+      // Single-key days already carry these maps on the provider itself.
+      if (parts.size > 1) {
+        const { models, categories, projects } = part
+        Object.assign(share, { models, categories, projects })
+      }
+    }
   }
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date))
 }

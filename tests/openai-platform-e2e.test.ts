@@ -104,6 +104,78 @@ afterEach(() => {
 })
 
 describe('openai-platform end to end', () => {
+  it('keeps a failed key’s zero-request storage bill through refresh, then accepts its correction', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-28T15:00:00Z'))
+    process.env['CODEBURN_CACHE_DIR'] = join(home, 'storage-cache')
+    const day = utcMidnightDaysAgo(2)
+    const date = new Date(day * 1000).toISOString().slice(0, 10)
+    let storage: number | null = 90
+    let usage: number | null = 2
+    globalThis.fetch = async (input, init) => {
+      const business = new Headers(init?.headers).get('authorization') === `Bearer ${BUSINESS_KEY}`
+      const costs = new URL(String(input)).pathname.endsWith('/costs')
+      if (business ? storage === null : costs && usage === null) return new Response(null, { status: 403 })
+      return Response.json(page(day, costs
+        ? [{ line_item: business ? 'File storage' : 'gpt-4.1, input', amount: { value: business ? storage : usage, currency: 'usd' } }]
+        : business ? [] : [{ model: 'gpt-4.1', input_tokens: 1000, num_model_requests: 1 }]))
+    }
+    const report = (provider: string, account?: string) =>
+      buildMenubarPayloadForRange(getDateRange('week'), { provider, account, optimize: false, timeline: false })
+    const refresh = () => {
+      clearSessionCache()
+      clearLoadCacheMemo()
+      clearOpenAIPlatformState()
+    }
+    setIncludeOpenAIPlatformInTotals(true)
+    expect((await report('all')).current).toMatchObject({ cost: 92, calls: 1 })
+
+    storage = null
+    refresh()
+    for (const provider of ['all', 'openai-platform']) {
+      const payload = await report(provider)
+      const row = payload.current.providerDetails!.find(p => p.id === 'openai-platform')!
+      expect(payload.current.cost, provider).toBe(92)
+      expect(row.accounts?.map(a => [a.id, a.cost, a.calls])).toEqual([['personal', 2, 1], ['business', 90, 0]])
+      const history = payload.history.daily.find(d => d.date === date)!
+      expect(history).toMatchObject({ cost: 92, calls: 1, inputTokens: 1000 })
+      for (const rows of [history.topModels, payload.current.topModels, payload.current.topActivities, payload.current.topProjects]) {
+        expect(rows.reduce((sum, item) => sum + item.cost, 0)).toBe(92)
+      }
+    }
+    const scoped = await report('openai-platform', 'business')
+    expect(scoped.current).toMatchObject({ cost: 90, calls: 0 })
+    expect(scoped.current.topModels).toMatchObject([{ cost: 90, calls: 0 }])
+    expect(scoped.history.daily.find(d => d.date === date)).toMatchObject({ cost: 90, calls: 0, topModels: [{ cost: 90 }] })
+    expect((await report('openai-platform', 'personal')).current.cost).toBe(2)
+    const filtered = await buildMenubarPayloadForRange(getDateRange('week'), {
+      provider: 'openai-platform', account: 'business', exclude: ['Personal'], optimize: false, timeline: false,
+    })
+    expect(filtered.current.cost).toBe(90)
+    expect(filtered.history.daily.find(d => d.date === date)?.cost).toBe(90)
+
+    // Sealing another day re-derives the recent cache. Keep the failed key,
+    // but accept a downward correction from the key that still answers.
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    usage = 1
+    refresh()
+    setIncludeOpenAIPlatformInTotals(false)
+    const excluded = await report('all')
+    expect(excluded.current.cost).toBe(0)
+    expect(excluded.history.daily.find(d => d.date === date)?.cost).toBe(0)
+    expect(excluded.current.providerDetails!.find(p => p.id === 'openai-platform')).toMatchObject({ cost: 91, excludedFromTotal: true })
+    expect((await report('openai-platform', 'business')).current.cost).toBe(90)
+
+    // Business recovers with a corrected bill. Personal still returns its
+    // usage, but its costs endpoint now fails and only an estimate is live.
+    storage = 60
+    usage = null
+    refresh()
+    const corrected = await report('openai-platform')
+    expect(corrected.current).toMatchObject({ cost: 61, calls: 1 })
+    expect(corrected.history.daily.find(d => d.date === date)).toMatchObject({ cost: 61, calls: 1 })
+  })
+
   it('keeps today’s UTC bucket when the fetch finishes after the morning report cutoff', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-10-30T09:00:00Z'))

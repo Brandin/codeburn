@@ -23,7 +23,7 @@ import { callBillableOutputTokens, costBasisShares, sessionBillableOutput, sessi
 import { readersOf, toolOf } from './tools.js'
 import { getDateRange } from './cli-date.js'
 import { activityStreak } from './streak.js'
-import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, withProviderSlice, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, withProviderSlice, reconcilePlatformSlice, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import { buildGranularHistory, extendGranularHistory } from './granular-history.js'
 import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
@@ -742,12 +742,16 @@ function sliceDayToProject(day: DailyEntry, matches: ProjectFilter): DailyEntry 
     if (!slice.projects) continue
     const sliced = sumMatchingProjects(slice.projects, matches)
     if (sliced.matched === 0) continue
-    // The account split has no per-project breakdown either, so it survives
-    // only where the filter kept the whole slice; elsewhere the row's
-    // accounts read as unattributed rather than claiming excluded projects.
-    const whole = slice.accounts && sliced.matched === Object.keys(slice.projects).length
+    // Keep an account only if all of its projects survived. Without per-key
+    // project data that can only be known when the whole slice survived.
+    let accounts = sliced.matched === Object.keys(slice.projects).length ? slice.accounts : undefined
+    if (!accounts && name === 'openai-platform' && slice.accounts) {
+      const kept = Object.entries(slice.accounts).filter(([, a]) =>
+        a.projects && Object.keys(a.projects).every(key => Object.hasOwn(sliced.projects, key)))
+      if (kept.length) accounts = Object.fromEntries(kept)
+    }
     Object.defineProperty(providers, name, {
-      value: { cost: sliced.cost, calls: sliced.calls, savingsUSD: sliced.savingsUSD, sessions: sliced.sessions, projects: sliced.projects, ...(whole ? { accounts: slice.accounts } : {}) },
+      value: { cost: sliced.cost, calls: sliced.calls, savingsUSD: sliced.savingsUSD, sessions: sliced.sessions, projects: sliced.projects, ...(accounts ? { accounts } : {}) },
       enumerable: true, writable: true, configurable: true,
     })
   }
@@ -788,11 +792,10 @@ const ACCOUNT_SHARE_FIELDS = ['calls', 'cost', 'savingsUSD', 'sessions', 'inputT
 /// (a day carried from before the split, or a slice no call named an account
 /// on) is Unattributed, as providerAccountRows reports it.
 ///
-/// Models, categories and projects have no per-account split. They survive
-/// only where the whole slice is this account's; elsewhere the day drops them
-/// and the caller refills them from the account-filtered live parse, the way
-/// sliceDayToProject leaves tokens to it. The result keeps its matching shares
-/// as its own split, so slicing it again changes nothing.
+/// Models, categories and projects survive where the whole slice is this
+/// account's or a Platform day carries its per-key breakdown. Elsewhere the
+/// caller refills them from the account-filtered live parse. The result keeps
+/// its matching shares as its own split, so slicing it again changes nothing.
 ///
 /// `live` is the same date's slice of `provider` in the run's live parse
 /// (project-filtered like `day`, NOT account-filtered). Where it explains the
@@ -806,7 +809,9 @@ export function sliceDayToAccount(day: DailyEntry, provider: string, matches: Ac
   const cached = sumSlices(slicesOf(sliced, provider))
   if (!cached) return sliced
   const liveExplains = live !== undefined && live.calls >= cached.calls
-  const s = liveExplains ? live : cached
+  const s = provider === 'openai-platform' && cached.accounts && live?.accounts
+    ? reconcilePlatformSlice(cached, live)
+    : liveExplains ? live : cached
   const share = emptyAccountDaySlice()
   const explained = emptyAccountDaySlice()
   const accounts: Record<string, AccountDaySlice> = {}
@@ -816,7 +821,8 @@ export function sliceDayToAccount(day: DailyEntry, provider: string, matches: Ac
     for (const field of ACCOUNT_SHARE_FIELDS) explained[field] += a[field]
     if (!matches(key === NO_ACCOUNT_KEY ? undefined : key)) { unmatched += 1; continue }
     matched += 1
-    for (const field of ACCOUNT_SHARE_FIELDS) share[field] += a[field]
+    if (provider === 'openai-platform') addSliceInto(share, a)
+    else for (const field of ACCOUNT_SHARE_FIELDS) share[field] += a[field]
     Object.defineProperty(accounts, key, { value: { ...a }, enumerable: true, writable: true, configurable: true })
   }
   const rest = emptyAccountDaySlice()
@@ -861,23 +867,14 @@ export function sliceDayToAccount(day: DailyEntry, provider: string, matches: Ac
   if (matched === 0) return sliceDayToProvider({ ...day, providers: {} }, provider)
   // The whole slice is this account's: nothing to take away, so the day keeps
   // its models, categories and projects.
-  if (unmatched === 0 && !trimmed) return sliced
+  if (unmatched === 0 && !trimmed) {
+    return provider === 'openai-platform' && s !== cached
+      ? sliceDayToProvider({ ...day, providers: { [provider]: s } }, provider)
+      : sliced
+  }
 
   const slice: ProviderDaySlice = { ...share, accounts }
-  return {
-    date: day.date,
-    cost: share.cost,
-    savingsUSD: share.savingsUSD,
-    calls: share.calls,
-    sessions: share.sessions,
-    inputTokens: share.inputTokens,
-    outputTokens: share.outputTokens,
-    cacheReadTokens: share.cacheReadTokens,
-    cacheWriteTokens: share.cacheWriteTokens,
-    editTurns: 0, oneShotTurns: 0, models: {}, categories: {},
-    providers: { [provider]: slice },
-    ...(day.carried ? { carried: true as const } : {}),
-  }
+  return sliceDayToProvider({ ...day, providers: { [provider]: slice } }, provider)
 }
 
 /// The calls of `projects` billed to the matching account, every nested total
@@ -902,13 +899,8 @@ function filterProjectsByAccount(projects: ProjectSummary[], provider: string, m
 /// live parse re-fetched those dates.
 const REFETCHED_PROVIDERS: readonly string[] = ['openai-platform']
 
-/// Lay each re-fetched provider's live slice over the cached day for the same
-/// date, wherever it explains at least as many requests (an equal count is a
-/// bill that landed after the day sealed its estimate), and add the dates the
-/// cache never held (a key added after history was sealed, a first run that
-/// was offline). A cached slice with more requests stays: a key since removed,
-/// or a fetch that failed this run, never shrinks history. Every other slice
-/// on the day is left as the cache wrote it.
+/// Refresh each key's bill and fill dates the cache never held. Every other
+/// provider on the day is left as the cache wrote it.
 function withRefetchedProviderSlices(
   days: DailyEntry[],
   liveHistoricalDays: DailyEntry[],
@@ -926,8 +918,9 @@ function withRefetchedProviderSlices(
       byDate ??= new Map(days.map(d => [d.date, d]))
       const cached = byDate.get(live.date)
       const cachedSlice = cached && Object.hasOwn(cached.providers, provider) ? cached.providers[provider]! : undefined
-      if (cachedSlice === slice || (cachedSlice && slice.calls < cachedSlice.calls)) continue
-      byDate.set(live.date, cached ? withProviderSlice(cached, provider, slice) : sliceDayToProvider(live, provider))
+      const refreshed = cachedSlice ? reconcilePlatformSlice(cachedSlice, slice) : slice
+      if (refreshed === cachedSlice) continue
+      byDate.set(live.date, cached ? withProviderSlice(cached, provider, refreshed) : sliceDayToProvider(live, provider))
     }
   }
   return byDate ? [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)) : days
@@ -1339,9 +1332,9 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
     data.cacheReadTokens = scanData.cacheReadTokens
     data.cacheWriteTokens = scanData.cacheWriteTokens
   }
-  // The account split carries tokens but no models or categories, so an
-  // account scope takes those two from its account-filtered parse too.
-  if (hasProjectFilter || accountMatches) {
+  // Platform can also keep a missing account's models and categories.
+  // Other providers' account splits only carry totals.
+  if (hasProjectFilter || (accountMatches && pf !== 'openai-platform')) {
     data.models = scanData.models
     data.categories = scanData.categories
   }

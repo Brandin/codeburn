@@ -713,6 +713,13 @@ export type AccountDaySlice = {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  /// Platform usage answered for this key, but no billed row did.
+  estimateOnly?: true
+  /// On multi-key Platform days only. A partial refresh needs to carry the
+  /// missing key's breakdowns along with its totals. Older splits lack them.
+  models?: Record<string, ModelDayStats>
+  categories?: Record<string, CategoryDayStats>
+  projects?: Record<string, ProjectDayStats>
 }
 
 /// `ProviderDaySlice.accounts` key for calls that name no account. A call's
@@ -893,6 +900,10 @@ function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undef
     if (!isRecord(a) || (key !== NO_ACCOUNT_KEY && callAccountKey(key) === undefined)) continue
     const clean = emptyAccountDaySlice()
     for (const field of ACCOUNT_NUMERICS) clean[field] = num(a[field])
+    if (a.estimateOnly === true) clean.estimateOnly = true
+    if (isRecord(a.models)) clean.models = sanitizeModels(a.models)
+    if (isRecord(a.categories)) clean.categories = sanitizeCategories(a.categories)
+    if (isRecord(a.projects)) clean.projects = sanitizeProjects(a.projects).projects
     setOwn(out, key, clean)
   }
   return Object.keys(out).length > 0 ? out : undefined
@@ -1792,6 +1803,50 @@ function baselineExplainsMore(baseline: ProviderDaySlice, fresh: ProviderDaySlic
   return fresh.calls <= baseline.calls
 }
 
+function platformShares(slice: ProviderDaySlice): Map<string, AccountDaySlice> {
+  const entries = Object.entries(slice.accounts ?? {})
+  if (entries.length === 1) {
+    const [key, share] = entries[0]!
+    const { models, categories, projects } = slice
+    return new Map([[key, { ...share, models, categories, projects }]])
+  }
+  return new Map(entries)
+}
+
+/// Platform bills can include storage or tool charges with no requests. A
+/// request count can establish coverage only within one key, never across
+/// keys. A complete key can be repriced in either direction while another
+/// key is unavailable. Rebuild from one contribution per key.
+export function reconcilePlatformSlice(cached: ProviderDaySlice, fresh: ProviderDaySlice): ProviderDaySlice {
+  const whole = fresh.calls >= cached.calls ? fresh : cached
+  if (!cached.accounts || !fresh.accounts || fresh === cached) return whole
+  const previous = platformShares(cached)
+  const selected = platformShares(fresh)
+  // When one key takes another's place (including a different key serving
+  // the same org), the cache has no org identity to prove they are distinct.
+  // Never stack two sets of bills with conflicting attribution.
+  const missing = [...previous.keys()].some(key => !selected.has(key))
+  if (missing && [...selected.keys()].some(key => !previous.has(key))) return whole
+  let retained = 0
+  for (const [key, prior] of previous) {
+    const current = selected.get(key)
+    // A failed Costs request can leave a complete Usage response. Pricing
+    // those same requests locally cannot correct a bill already received.
+    const lostBill = current?.estimateOnly && !prior.estimateOnly && prior.cost > 0
+    if (current && (current.calls > prior.calls || (current.calls === prior.calls && !lostBill))) continue
+    selected.set(key, prior)
+    retained++
+  }
+  if (!retained) return fresh
+  if (retained === selected.size) return cached
+
+  const merged: ProviderDaySlice = { ...emptyAccountDaySlice(), accounts: Object.fromEntries(selected) }
+  for (const share of selected.values()) addSliceInto(merged, share)
+  // An older split may name the missing key but have no model attribution.
+  creditCarriedRemainder(merged, merged.models ??= {})
+  return merged
+}
+
 /// Index `freshUnderOldTz` (the same parse re-aggregated under the cache's OLD
 /// tzKey) by date then provider, so the merge can subtract exactly what the
 /// fresh parse still explains under the old bucketing.
@@ -1911,10 +1966,16 @@ export function mergeDayEntries(
         }
       }
       if (existingSlice && hasSliceData(existingSlice) && !residual) {
-        const keepBaseline = guardPartialSurvival === 'prefer-richer'
-          ? baselineExplainsMore(slice, existingSlice)
-          : isPartialSurvival(day.date, slice, existingSlice, settleCutoff)
-        if (!guardPartialSurvival || pendingRederive?.has(provider) || !keepBaseline) continue
+        if (!guardPartialSurvival || pendingRederive?.has(provider)) continue
+        if (provider === 'openai-platform') {
+          toAdd = reconcilePlatformSlice(slice, existingSlice)
+          if (toAdd === existingSlice) continue
+        } else {
+          const keepBaseline = guardPartialSurvival === 'prefer-richer'
+            ? baselineExplainsMore(slice, existingSlice)
+            : isPartialSurvival(day.date, slice, existingSlice, settleCutoff)
+          if (!keepBaseline) continue
+        }
         // The baseline holds more evidence than the sources can still produce:
         // swap the fresh slice back out for it (inverse of addSliceIntoDay, so
         // the day's totals and nested maps stay reconciled with its slices).
