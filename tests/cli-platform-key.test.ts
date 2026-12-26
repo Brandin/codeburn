@@ -186,6 +186,22 @@ describe('codeburn platform-balance', () => {
     expect(entries()).toEqual({ [first]: original })
   })
 
+  it('sets and removes the remaining Default alias by label without touching the orphaned default balance', () => {
+    const env = { OPENAI_ADMIN_KEY_DEFAULT: ENV_KEY }
+    const both = { ...env, OPENAI_ADMIN_KEY: PERSONAL_KEY }
+    const balances = () => JSON.parse(run(['platform-balance', 'list', '--format', 'json'], { env }).stdout).balances
+    expect(run(['platform-balance', 'set', 'Default', '100'], { env: both }).status).toBe(0)
+    expect(run(['platform-balance', 'set', 'Default', '70'], { env }).status).toBe(0)
+    expect(balances()).toMatchObject([
+      { id: expect.stringMatching(/^default-env-[a-f0-9]{32}$/), amountUsd: 70 },
+      { id: 'default', amountUsd: 100 },
+    ])
+    expect(run(['platform-balance', 'remove', 'Default'], { env }).status).toBe(0)
+    expect(balances()).toMatchObject([{ id: 'default', amountUsd: 100 }])
+    expect(run(['platform-balance', 'remove', 'default'], { env }).status).toBe(0)
+    expect(balances()).toEqual([])
+  })
+
   it('accepts a unique alias label and refuses to choose between noncanonical spellings', () => {
     const env = { OPENAI_ADMIN_KEY_TEAM_: PERSONAL_KEY }
     const [key] = JSON.parse(run(['platform-key', 'list', '--format', 'json'], { env }).stdout).keys
@@ -194,13 +210,13 @@ describe('codeburn platform-balance', () => {
     // sends its literal id. It must not update or remove the remaining alias.
     expect(run(['platform-balance', 'remove', 'team'], { env }).stdout).toContain('No OpenAI Platform balance')
     expect(run(['platform-balance', 'set', 'team', '30'], { env }).stderr).toContain('no OpenAI Platform key')
-    expect(run(['platform-balance', 'remove', 'team'], { env }).stdout).toContain('Removed OpenAI Platform balance')
     const both = { ...env, OPENAI_ADMIN_KEY_TEAM__: ENV_KEY }
     for (const action of [['set', 'Team', '20'], ['remove', 'Team']]) {
       const result = run(['platform-balance', ...action], { env: both })
       expect(result.status).toBe(1)
       expect(result.stderr).toContain('platform-key list --format json')
     }
+    expect(run(['platform-balance', 'remove', 'team'], { env }).stdout).toContain('Removed OpenAI Platform balance')
     const list = JSON.parse(run(['platform-balance', 'list', '--format', 'json'], { env: both }).stdout)
     expect(list.balances).toMatchObject([{ id: key.id, amountUsd: 10 }])
     expect(run(['platform-balance', 'remove', 'Team'], { env }).stdout).toContain('Removed OpenAI Platform balance "Team"')

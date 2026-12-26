@@ -284,10 +284,9 @@ export function registerOpenAIPlatformCommands(program: Command): void {
     .action(async (label: string) => {
       const config = await readConfig()
       const entries = { ...(config.openaiPlatformBalances ?? {}) }
-      // A balance can outlive its key. Prefer its exact id even in that case.
       const configured = getOpenAIPlatformKeys()
-      const saved = Object.hasOwn(entries, label) ? label : openAIPlatformKeyId(label)
-      const id = Object.hasOwn(entries, saved) ? saved : balanceTarget(label, configured)
+      // Only a literal id can bypass label resolution, even if its key is gone.
+      const id = Object.hasOwn(entries, label) ? label : balanceTarget(label, configured)
       if (id === undefined) return
       const display = configured.find(k => k.id === id)?.label ?? (openAIPlatformKeyLabel(label) || label)
       if (!id || !Object.hasOwn(entries, id)) {
