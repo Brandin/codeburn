@@ -75,6 +75,8 @@ const COMPANION_DIR = 'codeburn-menubar'
 const CLI_LAUNCHER_NAME = 'codeburn-cli.cmd'
 /** How long a launch that follows a `--quit` waits for the old process to be gone. */
 const QUIT_SETTLE_MS = 4_000
+// Access violation, stack overflow, heap corruption, fail-fast.
+const TRAY_CRASH_CODES = new Set([0xc0000005, 0xc00000fd, 0xc0000374, 0xc0000409])
 
 /** Mirrors BundledInstallResult in src/menubar-installer.ts. */
 export type MenubarInstallResult = {
@@ -139,7 +141,7 @@ export type MenubarDeps = {
   execPath?: string
   /** Injected so tests never spawn: the CLI action, a detached launch, and a `reg.exe` run. */
   runCli?: (args: string[], opts: { timeoutMs?: number; extraEnv?: NodeJS.ProcessEnv }) => Promise<ActionResult>
-  launch?: (exePath: string, args: string[], extraEnv?: NodeJS.ProcessEnv) => void
+  launch?: typeof detachedLaunch
   runReg?: (args: string[]) => Promise<void>
   /** The tray app's existing Run value, or null when there is none. */
   readRunKey?: () => Promise<string | null>
@@ -366,7 +368,12 @@ export function system32Path(exe: string, env: NodeJS.ProcessEnv): string {
   return `${base}\\System32\\${exe}`
 }
 
-function detachedLaunch(exePath: string, args: string[], extraEnv?: NodeJS.ProcessEnv): void {
+function detachedLaunch(
+  exePath: string,
+  args: string[],
+  extraEnv?: NodeJS.ProcessEnv,
+  onExit?: (code: number | null) => void,
+): void {
   try {
     const child = spawn(exePath, args, {
       detached: true,
@@ -375,6 +382,7 @@ function detachedLaunch(exePath: string, args: string[], extraEnv?: NodeJS.Proce
       ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
     })
     child.on('error', err => console.error(`could not launch ${exePath}: ${err.message}`))
+    if (onExit) child.once('exit', onExit)
     child.unref()
   } catch (err) {
     console.error(`could not launch ${exePath}:`, err)
@@ -528,6 +536,9 @@ export class MenubarCompanion {
   private settings: CompanionSettings
   /** When `--quit` was last sent, so a launch right after it can wait for the exit. */
   private quitAskedAt = 0
+  private stopEpoch = 0
+  private runKeyWrite = Promise.resolve()
+  private recovered = false
   /** Set by an install msiexec could only half apply; see {@link MenubarCompanion.launchTray}.
    *  Read from the saved timestamp rather than a field, so quitting the desktop app and
    *  opening it again is not mistaken for the Windows restart that actually finishes the
@@ -560,7 +571,7 @@ export class MenubarCompanion {
   }
 
   private get home(): string { return this.deps.home ?? homedir() }
-  private get launch(): (exe: string, args: string[], extraEnv?: NodeJS.ProcessEnv) => void {
+  private get launch(): typeof detachedLaunch {
     return this.deps.launch ?? detachedLaunch
   }
 
@@ -583,9 +594,23 @@ export class MenubarCompanion {
    * confusion the install path takes trouble to avoid elsewhere. Stopping one is still fine,
    * so `--quit` does not come through here.
    */
-  private launchTray(exePath: string): void {
+  private launchTray(exePath: string, args = ['--reload-settings']): void {
     if (this.restartRequired) return
-    this.launch(exePath, ['--reload-settings'], this.launchEnv())
+    const epoch = this.stopEpoch
+    this.launch(exePath, args, this.launchEnv(), code => {
+      // Windows can report signed or unsigned exception codes. Normal exits,
+      // secondary launches and forced stops must not bring the tray back.
+      if (code === null || !TRAY_CRASH_CODES.has(code >>> 0)) return
+      if (this.recovered || epoch !== this.stopEpoch || !this.settings.menuBar || this.restartRequired) return
+      if (this.settings.trayExePath !== exePath || !this.exists(exePath)) return
+      this.recovered = true
+      this.launch(exePath, ['--reload-settings', '--recovered'], this.launchEnv())
+    })
+  }
+
+  // Disarm the callbacks even if the old process exits after a new launch.
+  cancelRecovery(): void {
+    this.stopEpoch++
   }
 
   /**
@@ -691,10 +716,14 @@ export class MenubarCompanion {
 
     if (!this.settings.menuBar) return
 
-    const exePath = this.deps.store
+    const pending = this.deps.store
       ? findPackagedTrayExe(menubarResourcesDir(this.deps))
-      : await this.installIfNeeded()
-    if (!exePath) return
+      : this.installIfNeeded()
+    // Starting an install invalidates earlier launches. A later Quit or disable
+    // must also win while that install or the sign-in check is still pending.
+    const epoch = this.stopEpoch
+    const exePath = await pending
+    if (!exePath || epoch !== this.stopEpoch) return
     if (!this.exists(exePath)) {
       // Storing a path to nothing is what made the switches send arguments into the void.
       console.error(`the tray app was reported at ${exePath}, which is not there`)
@@ -705,7 +734,8 @@ export class MenubarCompanion {
     if (firstRun && existingDock === undefined && this.settings.sidebar) this.applyDockSetting(true)
     // A tray app this launch just put on the machine has no Run value yet: the previous
     // one's uninstall took it, and that was the installer's doing, not the person's choice.
-    await this.reconcileRunKey(firstRun || this.placedTray)
+    await this.reconcileRunKey(firstRun || this.placedTray, epoch)
+    if (epoch !== this.stopEpoch) return
     this.placedTray = false
     this.launchTray(exePath)
   }
@@ -720,8 +750,9 @@ export class MenubarCompanion {
    * value pointing at a file that is not there, which is not a preference but the old wrong
    * path, and would fail silently at every login.
    */
-  private async reconcileRunKey(seed: boolean): Promise<void> {
+  private async reconcileRunKey(seed: boolean, epoch: number): Promise<void> {
     const existing = await this.existingRunKey()
+    if (epoch !== this.stopEpoch) return
     if (existing === null) {
       if (seed) await this.setRunKey(true)
       return
@@ -786,6 +817,7 @@ export class MenubarCompanion {
    *  records what came back. `force` reinstalls over a matching version (the Reinstall path),
    *  which the CLI would otherwise report as up to date. */
   private async installStaged(staged: { path: string; version: string }, force = false): Promise<string | null> {
+    this.cancelRecovery()
     const result = await this.runCli(['menubar', STAGED_MSI_FLAG, staged.path, ...(force ? ['--force'] : [])], {
       timeoutMs: INSTALL_TIMEOUT_MS,
     })
@@ -835,6 +867,7 @@ export class MenubarCompanion {
    * rather than a rail that comes back on its own.
    */
   async setMenuBarEnabled(enabled: boolean): Promise<CompanionStatus> {
+    if (!enabled) this.cancelRecovery()
     this.save({ menuBar: enabled })
     if (!this.supported()) return this.status()
 
@@ -939,7 +972,7 @@ export class MenubarCompanion {
   async open(): Promise<CompanionStatus> {
     if (this.supported() && !this.restartRequired) {
       const exePath = this.settings.trayExePath
-      if (exePath && this.exists(exePath)) this.launch(exePath, [], this.launchEnv())
+      if (exePath && this.exists(exePath)) this.launchTray(exePath, [])
     }
     return this.status()
   }
@@ -951,6 +984,7 @@ export class MenubarCompanion {
    * and the dock.
    */
   async quit(): Promise<CompanionActionResult> {
+    this.cancelRecovery()
     if (!this.supported()) return { ok: false, error: null, status: await this.status() }
     const exePath = this.settings.trayExePath
     if (!exePath || !this.exists(exePath) || !(await this.isRunning())) {
@@ -970,6 +1004,7 @@ export class MenubarCompanion {
    * uninstalled state. Store builds cannot uninstall from here (the package owns it).
    */
   async uninstall(): Promise<CompanionActionResult> {
+    this.cancelRecovery()
     if (!this.supported() || this.deps.store) return { ok: false, error: null, status: await this.status() }
     const exePath = this.settings.trayExePath
     if (exePath && this.exists(exePath) && await this.isRunning()) {
@@ -1091,6 +1126,9 @@ export class MenubarCompanion {
     if (this.deps.store) return
     const exePath = this.settings.trayExePath
     if (enabled && !exePath) return
-    await this.runReg(runKeyArgs(enabled, exePath ?? ''))
+    // An older ADD still in flight must finish before a later DELETE.
+    const write = () => this.runReg(runKeyArgs(enabled, exePath ?? ''))
+    this.runKeyWrite = this.runKeyWrite.then(write, write)
+    await this.runKeyWrite
   }
 }

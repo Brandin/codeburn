@@ -64,9 +64,8 @@ pub fn note_attended() {
 
 fn publish(woke: bool) {
     let current = state();
-    #[cfg(debug_assertions)]
     crate::log_line!(
-        "codeburn: system state locked={} display_off={} woke={woke}",
+        "tray session locked={} display_off={} woke={woke}",
         current.locked, current.display_off
     );
     let Some(app) = APP.get() else { return };

@@ -161,6 +161,11 @@ pub fn run() {
                 return Ok(());
             }
 
+            if std::env::args().any(|arg| arg == "--recovered") {
+                crate::log_line!("tray restarted after crash");
+            } else {
+                crate::log_line!("tray started");
+            }
             app.manage(AppState {
                 cli: Mutex::new(CodeburnCli::resolve()),
                 config: Mutex::new(CurrencyConfig::load_or_default()),
@@ -342,6 +347,7 @@ pub fn run() {
                 // The exit is going ahead, so this is the last chance to record how long the
                 // session lasted and to offer the queue. Bounded, and it keeps whatever it
                 // could not send for the next launch either way.
+                crate::log_line!("tray exit requested");
                 telemetry::flush_on_quit();
             }
         });
@@ -1305,7 +1311,15 @@ mod commands {
             return Ok(fresh);
         }
         let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+        let started = std::time::Instant::now();
+        crate::log_line!("quota poll started");
         let mut answer = cli.fetch_quota(separate).await;
+        let result = match &answer {
+            crate::cli::DockQuota::Ready { .. } => "response",
+            crate::cli::DockQuota::CliOutdated => "outdated",
+            crate::cli::DockQuota::Unavailable { .. } => "unavailable",
+        };
+        crate::log_line!("quota poll {result} after {} ms", started.elapsed().as_millis());
         if let crate::cli::DockQuota::Ready { providers, .. } = &mut answer {
             crate::quota_crossing::observe(&app, providers);
         }
