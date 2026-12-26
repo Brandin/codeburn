@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi, onTestFinished } from 'vitest'
@@ -10,7 +10,8 @@ afterEach(() => vi.unstubAllEnvs())
 const windowsTest = it.runIf(process.platform === 'win32')
 
 function setup() {
-  const root = mkdtempSync(join(tmpdir(), 'codeburn-local-coverage-'))
+  // Windows runners can abbreviate TEMP with an 8.3 alias. The exporter requires a canonical app data path.
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'codeburn-local-coverage-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const path = join(root, 'Envesko', 'Mission Control', 'exports')
   mkdirSync(path, { recursive: true })
