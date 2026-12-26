@@ -401,6 +401,29 @@ describe('OpenAI Platform quota against a stubbed Admin API', () => {
     expect(business!.notes).toContain(sameOrgNote('Personal'))
   })
 
+  it.each(['costs', 'usage'])('identifies one organization in quota when %s fails without hiding a key failure', async failed => {
+    process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+    process.env['OPENAI_ADMIN_KEY_BUSINESS'] = PROJECT_KEY
+    const read = org(() => json({}, 404))
+    const route = (business: boolean): Route => url => {
+      if (failed === 'usage' && url.pathname.endsWith('/completions')) return json(MISSING_SCOPES, 403)
+      if (failed === 'costs' && business && url.pathname.endsWith('/costs')) return json(MISSING_SCOPES, 403)
+      const res = read(url)
+      res.headers.set('OpenAI-Organization', 'org-fixtureone')
+      return res
+    }
+    stub({ [PERSONAL_KEY]: route(false), [PROJECT_KEY]: route(true) })
+    const [personal, business] = await collectOpenAIPlatformAccounts()
+    expect(personal!.spend).toEqual({ monthToDateUsd: 5, todayUsd: 1 })
+    expect(business!.notes).toContain(sameOrgNote('Personal'))
+    if (failed === 'costs') {
+      expect(business).toMatchObject({ connection: 'accessDenied', available: false, spend: null, error: OPENAI_PLATFORM_ACCESS_DENIED })
+    } else {
+      expect(business!.spend).toEqual(personal!.spend)
+    }
+    expect(JSON.stringify([personal, business])).not.toContain('org-fixtureone')
+  })
+
   it.each([
     ['404', () => json({ error: { message: 'Not found' } }, 404)],
     ['403', () => json(MISSING_SCOPES, 403)],

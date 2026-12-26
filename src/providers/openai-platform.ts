@@ -168,7 +168,7 @@ type Failure =
   | { kind: 'invalid' }
 
 type Walk<R> =
-  | { pages: OpenAIPlatformPage<R>[]; truncated: boolean; orgHash?: string; failure?: undefined }
+  | { pages: OpenAIPlatformPage<R>[]; truncated: boolean; failure?: undefined }
   | { pages?: undefined; failure: Failure }
 
 async function getWithRetry(url: string, key: string): Promise<Response> {
@@ -210,9 +210,8 @@ export function errorBodyText(body: string): string {
   return body
 }
 
-async function walkPages<R>(url: string, query: Array<[string, string]>, key: string): Promise<Walk<R>> {
+async function walkPages<R>(url: string, query: Array<[string, string]>, key: string, orgHashes: Set<string>): Promise<Walk<R>> {
   const pages: OpenAIPlatformPage<R>[] = []
-  let orgHash: string | undefined
   let cursor: string | null = null
   try {
     for (let n = 0; n < MAX_PAGES; n++) {
@@ -230,16 +229,16 @@ async function walkPages<R>(url: string, query: Array<[string, string]>, key: st
         return { failure: { kind: 'invalid' } }
       }
       if (!page || typeof page !== 'object') return { failure: { kind: 'invalid' } }
-      // When supplied, distinct organization headers rule out a matching
-      // bill. Keep the identifier itself out of the memo and reports.
+      // Only a successful page can identify a key. Keep its evidence even
+      // if a later page fails, without retaining the organization name.
       const org = res.headers.get('openai-organization')
-      if (org && !orgHash) orgHash = createHash('sha256').update(org).digest('hex')
+      if (org) orgHashes.add(createHash('sha256').update(org).digest('hex'))
       pages.push(page)
       // The docs page on next_page alone; has_more is not consulted.
       cursor = typeof page.next_page === 'string' && page.next_page ? page.next_page : null
-      if (!cursor) return { pages, truncated: false, orgHash }
+      if (!cursor) return { pages, truncated: false }
     }
-    return { pages, truncated: true, orgHash }
+    return { pages, truncated: true }
   } catch (err) {
     return { failure: { kind: 'network', detail: errorDetail(err) } }
   }
@@ -292,7 +291,7 @@ function describeFailure(what: string, failure: Failure): OpenAIPlatformFetchFai
 }
 
 type FetchedPages = OpenAIPlatformOrgPrints & {
-  orgHash?: string
+  orgHashes?: ReadonlySet<string>
   // null: the endpoint failed and contributes no rows.
   costPages: OpenAIPlatformPage<OpenAIPlatformCostResult>[] | null
   usagePages: OpenAIPlatformPage<OpenAIPlatformUsageResult>[] | null
@@ -303,19 +302,26 @@ type FetchedPages = OpenAIPlatformOrgPrints & {
 
 // Compare all dated results, including duplicates and nested fields. Page
 // boundaries, bucket end times, result order and JSON key order can all move.
-function resultPrint(pages: OpenAIPlatformPage<unknown>[], orgHash: string): string | undefined {
+function resultPrint(pages: OpenAIPlatformPage<unknown>[]): string | undefined {
   const rows = Array.from(bucketResults(pages), row => JSON.stringify(row, (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
       : value))
   if (!rows.length) return undefined
-  return createHash('sha256').update(orgHash).update(rows.sort().join('\n')).digest('hex')
+  return createHash('sha256').update(rows.sort().join('\n')).digest('hex')
 }
 
-function orgPrints(costPages: FetchedPages['costPages'], usagePages: FetchedPages['usagePages'], orgHash = ''): OpenAIPlatformOrgPrints {
+function orgPrints(costPages: FetchedPages['costPages'], usagePages: FetchedPages['usagePages'], orgHashes?: ReadonlySet<string>): OpenAIPlatformOrgPrints {
+  // An explicit identity survives either endpoint failing. Conflicting
+  // headers rule out matching this key, even by identical page contents.
+  if (orgHashes?.size) {
+    if (orgHashes.size > 1 || (!costPages && !usagePages)) return {}
+    const [hash] = orgHashes
+    return { orgPrint: `org:${hash}` }
+  }
   if (!costPages) return {}
-  const costs = resultPrint(costPages, orgHash)
-  const usage = usagePages && resultPrint(usagePages, orgHash)
+  const costs = resultPrint(costPages)
+  const usage = usagePages && resultPrint(usagePages)
   const prints: OpenAIPlatformOrgPrints = {}
   if (usagePages && (costs || usage)) {
     prints.orgPrint = createHash('sha256').update(JSON.stringify([costs, usage])).digest('hex')
@@ -337,9 +343,10 @@ async function fetchPages(key: KeyEntry, window: Window): Promise<FetchedPages> 
     ['end_time', String(window.endTime)],
     ['bucket_width', '1d'],
   ]
+  const orgHashes = new Set<string>()
   const [costs, usage] = await Promise.all([
-    walkPages<OpenAIPlatformCostResult>(COSTS_URL, [...base, ['group_by', 'line_item'], ['limit', String(COSTS_PAGE_LIMIT)]], key.value),
-    walkPages<OpenAIPlatformUsageResult>(USAGE_URL, [...base, ['group_by', 'model'], ['limit', String(USAGE_PAGE_LIMIT)]], key.value),
+    walkPages<OpenAIPlatformCostResult>(COSTS_URL, [...base, ['group_by', 'line_item'], ['limit', String(COSTS_PAGE_LIMIT)]], key.value, orgHashes),
+    walkPages<OpenAIPlatformUsageResult>(USAGE_URL, [...base, ['group_by', 'model'], ['limit', String(USAGE_PAGE_LIMIT)]], key.value, orgHashes),
   ])
 
   // A bad key or a dead network fails both endpoints the same way: say so once.
@@ -365,14 +372,13 @@ async function fetchPages(key: KeyEntry, window: Window): Promise<FetchedPages> 
           : null
   recordOpenAIPlatformIssue(key, issue ? { kind: issue.kind, message: issue.message } : null)
 
-  const orgHash = (costs.pages && costs.orgHash) ?? (usage.pages && usage.orgHash)
   return {
-    orgHash,
+    orgHashes,
     costPages: costs.pages ?? null,
     usagePages: usage.pages ?? null,
     ...(costs.failure ? { costFailure: describeFailure('costs', costs.failure) } : {}),
     ...(costs.failure?.kind === 'network' && usage.failure?.kind === 'network' ? { unreachable: true as const } : {}),
-    ...orgPrints(costs.pages ?? null, usage.pages ?? null, orgHash),
+    ...orgPrints(costs.pages ?? null, usage.pages ?? null, orgHashes),
   }
 }
 
@@ -395,12 +401,12 @@ function narrowPages(fetched: FetchedPages, startTime: number, rangeEnd: number)
   const costPages = narrow(fetched.costPages)
   const usagePages = narrow(fetched.usagePages)
   return {
-    orgHash: fetched.orgHash,
+    orgHashes: fetched.orgHashes,
     costPages,
     usagePages,
     ...(fetched.costFailure ? { costFailure: fetched.costFailure } : {}),
     ...(fetched.unreachable ? { unreachable: true as const } : {}),
-    ...orgPrints(costPages, usagePages, fetched.orgHash),
+    ...orgPrints(costPages, usagePages, fetched.orgHashes),
   }
 }
 
@@ -433,8 +439,7 @@ function loadPages(key: OpenAIPlatformKey, dateRange: DateRange): Promise<Fetche
   return pages
 }
 
-// Start every key together. Keep the first key's attribution, but use the
-// complete response when only a later key could read the matching usage.
+// Start every key together and keep the first key's attribution.
 async function pagesForSource(source: SessionSource, dateRange: DateRange) {
   const keys = getOpenAIPlatformKeys()
   const index = keys.findIndex(k => openAIPlatformSourcePath(k) === source.path)
@@ -451,7 +456,16 @@ async function pagesForSource(source: SessionSource, dateRange: DateRange) {
     warnOnce(key, `same-org|${first.keyHash}`, `answers with the same organization's usage as ${first.label}: counted once, under ${first.label}.`)
     return null
   }
-  return { key, pages: reads.find(read => read?.orgPrint === print) ?? pages }
+  // Prefer one populated read. When only complementary endpoints have
+  // results, join them before pricing so a bill replaces its estimate.
+  const matches = reads.filter((read, i): read is FetchedPages => read !== null && prints[i] === print)
+  if (matches.length === 1) return { key, pages }
+  const hasResults = (pages: OpenAIPlatformPage<unknown>[] | null) => pages && !bucketResults(pages).next().done
+  const complete = matches.find(read => hasResults(read.costPages) && hasResults(read.usagePages))
+  if (complete) return { key, pages: complete }
+  const costPages = matches.find(read => hasResults(read.costPages))?.costPages ?? pages.costPages
+  const usagePages = matches.find(read => hasResults(read.usagePages))?.usagePages ?? pages.usagePages
+  return { key, pages: { costPages, usagePages } }
 }
 
 /** Drop memoized fetches, decrypted keys, issues and warn-once state (tests). */
@@ -468,7 +482,7 @@ export function clearOpenAIPlatformState(): void {
  *  `estimatedByDay` holds again on its own. */
 export type OpenAIPlatformDailySpend =
   | ({ ok: true; byDay: Map<string, number>; estimatedByDay?: Map<string, number> } & OpenAIPlatformOrgPrints)
-  | { ok: false; failure: OpenAIPlatformFetchFailure }
+  | { ok: false; failure: OpenAIPlatformFetchFailure; orgPrint?: string }
 
 /** One key's spend per UTC day, through the same memoized fetch and the same
  *  rows the provider's parse yields (`codeburn quota`): billed USD lines, and
@@ -477,7 +491,7 @@ export async function loadOpenAIPlatformDailySpend(key: OpenAIPlatformKey, start
   const pending = loadPages(key, { start: new Date(`${startDay}T00:00:00.000Z`), end: new Date() })
   if (!pending) return { ok: true, byDay: new Map() }
   const { costPages, usagePages, costFailure, orgPrint, costPrint } = await pending
-  if (!costPages) return { ok: false, failure: costFailure ?? { kind: 'unreachable', message: 'OpenAI Platform costs request failed.' } }
+  if (!costPages) return { ok: false, orgPrint, failure: costFailure ?? { kind: 'unreachable', message: 'OpenAI Platform costs request failed.' } }
   const byDay = new Map<string, number>()
   const estimatedByDay = new Map<string, number>()
   for (const row of buildOpenAIPlatformRows(costPages, usagePages)) {

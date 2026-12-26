@@ -284,7 +284,7 @@ async function readAccount(key: OpenAIPlatformKey, anchor: OpenAIPlatformBalance
   const unread = read && 'unread' in read ? read.unread : undefined
   const limit = read && !('unread' in read) ? read : null
   const report = buildPlatformAccountReport({ key, spend, limit, ...(unread ? { limitNote: unread } : {}), ...(anchor ? { anchor } : {}), now })
-  return spend.ok ? { report, orgPrint: spend.orgPrint, costPrint: spend.costPrint } : { report }
+  return { report, orgPrint: spend.orgPrint, costPrint: spend.ok ? spend.costPrint : undefined }
 }
 
 /** Every configured key's report, personal/default first then by label (the
@@ -332,5 +332,5 @@ export async function collectOpenAIPlatformAccounts(opts: { timeoutMs?: number; 
 /** The note on an account whose key reads the same organization as an
  *  earlier one. */
 export function sameOrgNote(label: string): string {
-  return `Same organization as ${label}: both keys read the same org's usage, which CodeBurn counts once.`
+  return `Same organization as ${label}. CodeBurn counts this organization's usage once.`
 }

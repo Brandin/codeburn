@@ -663,6 +663,98 @@ describe('openai-platform provider', () => {
       expect(openAIPlatformIssues().map(i => i.accountId)).toEqual([failed])
     })
 
+    it.each([
+      { personal: 'costs', business: 'none', issues: ['personal'] },
+      { personal: 'none', business: 'costs', issues: ['business'] },
+      { personal: 'usage', business: 'none', issues: ['personal'] },
+      { personal: 'usage', business: 'costs', issues: ['personal', 'business'] },
+      { personal: 'usage', business: 'usage', issues: ['personal', 'business'] },
+      { personal: 'costs', business: 'costs', issues: ['personal', 'business'] },
+    ])('counts one organization once with failed endpoints Personal=$personal Business=$business', async ({ personal, business, issues }) => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      const fetchMock = serve((url, init) => {
+        const failed = bearerOf(init) === `Bearer ${PERSONAL_KEY}` ? personal : business
+        const endpoint = url.pathname.endsWith('/costs') ? 'costs' : 'usage'
+        if (endpoint === failed) return json({ error: 'Missing scopes' }, 403)
+        const result = endpoint === 'costs'
+          ? { line_item: 'gpt-4.1, input', amount: { value: 2 } }
+          : { model: 'gpt-4.1', num_model_requests: 12, input_tokens: 100_000 }
+        return json({ data: [{ start_time: OCT_27, results: [result] }] }, 200, { 'OpenAI-Organization': 'org-fixtureone' })
+      })
+      const [first, second] = await openaiPlatform.discoverSessions()
+      const calls = [...await collect(first!), ...await collect(second!)]
+      const requests = personal === 'usage' && business === 'usage' ? 0 : 12
+      const estimated = personal === 'costs' && business === 'costs'
+      const cost = estimated ? calculateCost('gpt-4.1', 100_000, 0, 0, 0, 0, 'standard', 0, 'openai-platform') : 2
+      expect(calls.map(c => [c.account, behavioralCallWeight(c), c.costUSD])).toEqual([['personal', requests, cost]])
+      expect(calls[0]).toMatchObject(estimated ? { costIsEstimated: true } : { costFromBilling: true })
+      expect(openAIPlatformIssues().map(i => i.accountId)).toEqual(issues)
+      expect(stderrLines().join('')).not.toContain('org-fixtureone')
+      const day = { start: RANGE.start, end: RANGE.start }
+      expect(await collect(first!, new Set(), day)).toEqual(calls)
+      expect(await collect(second!, new Set(), day)).toEqual([])
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+    })
+
+    it('keeps the complete read when a matching key fails after its first identified page', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve((url, init) => {
+        const personal = bearerOf(init) === `Bearer ${PERSONAL_KEY}`
+        if (personal && url.searchParams.get('page') === 'page_costs_2') return json({}, 503)
+        if (personal && url.pathname.endsWith('/completions')) return json({ data: USAGE[0]!.data })
+        const res = fixtureHandler(url)
+        res.headers.set('OpenAI-Organization', 'org-fixtureone')
+        return res
+      })
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toHaveLength(8)
+      expect(await collect(business!)).toEqual([])
+      expect(openAIPlatformIssues()).toMatchObject([{ accountId: 'personal', kind: 'unreachable' }])
+    })
+
+    it('keeps the bill when the first key returns empty cost buckets for the same organization', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve((url, init) => {
+        const empty = bearerOf(init) === `Bearer ${PERSONAL_KEY}` && url.pathname.endsWith('/costs')
+        const res = empty ? json({ data: [{ start_time: OCT_27, results: [] }] }) : fixtureHandler(url)
+        res.headers.set('OpenAI-Organization', 'org-fixtureone')
+        return res
+      })
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      const calls = await collect(personal!)
+      expect(calls).toHaveLength(8)
+      expect(calls.find(c => c.requestCount === 12)).toMatchObject({ account: 'personal', costUSD: 3.3, costFromBilling: true })
+      expect(await collect(business!)).toEqual([])
+    })
+
+    it('does not identify two partial bills by identical lines or organization headers on errors', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve(url => url.pathname.endsWith('/completions')
+        ? json({}, 503, { 'OpenAI-Organization': 'org-error' })
+        : fixtureHandler(url))
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toHaveLength(5)
+      expect(await collect(business!)).toHaveLength(5)
+    })
+
+    it('keeps a key with conflicting organization headers separate from a matching bill', async () => {
+      process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      serve((url, init) => {
+        const different = bearerOf(init) === `Bearer ${BUSINESS_KEY}` && url.pathname.endsWith('/completions')
+        const res = fixtureHandler(url)
+        res.headers.set('OpenAI-Organization', different ? 'org-fixturetwo' : 'org-fixtureone')
+        return res
+      })
+      const [personal, business] = await openaiPlatform.discoverSessions()
+      expect(await collect(personal!)).toHaveLength(8)
+      expect(await collect(business!)).toHaveLength(8)
+    })
+
     it('keeps matching bills separate when usage differs and cannot identify a third key', async () => {
       process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
       process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
