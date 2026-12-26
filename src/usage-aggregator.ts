@@ -19,11 +19,11 @@ import { aggregateModelTaskTurns, sessionDurationMinutes } from './telemetry-sna
 import { scanUserCorrections, medianTimeToFirstEditMs, aggregateFileChurn, computePricingCoverage } from './workflow-insights.js'
 import { buildPrAttribution, aggregateByBranch, foldedSessionRows } from './sessions-report.js'
 import { scanAndDetect } from './optimize.js'
-import { callBillableOutputTokens, costBasisShares, sessionBillableOutput, sessionBillableOutputTokens, inferSessionProvider, sessionTool } from './session-output.js'
+import { callBillableOutputTokens, costBasisShares, countsAsSession, sessionBillableOutput, sessionBillableOutputTokens, inferSessionProvider, sessionTool } from './session-output.js'
 import { readersOf, toolOf } from './tools.js'
 import { getDateRange } from './cli-date.js'
 import { activityStreak } from './streak.js'
-import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, withProviderSlice, reconcilePlatformSlice, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, hasSliceData, subtractDayCost, withProviderSlice, reconcilePlatformSlice, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import { buildGranularHistory, extendGranularHistory } from './granular-history.js'
 import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
@@ -60,7 +60,7 @@ export function addProviderSlice(totals: Record<string, ProviderSliceTotal>, nam
   const total = totals[name] ?? { cost: 0, calls: 0, hasUsage: false }
   total.cost += slice.cost
   total.calls += slice.calls
-  total.hasUsage ||= providerSliceHasUsage(slice)
+  total.hasUsage ||= providerSliceHasUsage(slice, name)
   if (slice.inputTokens !== undefined) total.inputTokens = (total.inputTokens ?? 0) + slice.inputTokens
   if (slice.outputTokens !== undefined) total.outputTokens = (total.outputTokens ?? 0) + slice.outputTokens
   // Per-day session ticks are not distinct identities. Keep the max day as a
@@ -70,7 +70,7 @@ export function addProviderSlice(totals: Record<string, ProviderSliceTotal>, nam
   // the session occupancy above is a non-additive identity signal.
   if (slice.cacheReadTokens !== undefined) {
     total.cacheReadTokens = (total.cacheReadTokens ?? 0) + slice.cacheReadTokens
-  } else if (providerSliceHasUsage(slice)) {
+  } else if (providerSliceHasUsage(slice, name)) {
     // An active day recorded before per-provider cache accounting has no
     // cache read to contribute; an idle day (no usage) is a genuine zero and
     // leaves the total alone. Marking incomplete here lets the consumer drop
@@ -80,15 +80,8 @@ export function addProviderSlice(totals: Record<string, ProviderSliceTotal>, nam
   totals[name] = total
 }
 
-export function providerSliceHasUsage(slice: ProviderDaySlice): boolean {
-  return slice.cost > 0
-    || slice.savingsUSD > 0
-    || slice.calls > 0
-    || (slice.sessions ?? 0) > 0
-    || (slice.inputTokens ?? 0) > 0
-    || (slice.outputTokens ?? 0) > 0
-    || (slice.cacheReadTokens ?? 0) > 0
-    || (slice.cacheWriteTokens ?? 0) > 0
+export function providerSliceHasUsage(slice: ProviderDaySlice, provider?: string): boolean {
+  return hasSliceData(slice, provider) || (slice.sessions ?? 0) > 0
 }
 
 /// Preserve the optional cache-read contract when a provider-scoped durable
@@ -113,7 +106,7 @@ function cacheReadForProviderDays(days: DailyEntry[], provider: string): Pick<Pr
       hasCacheReadValue = true
       continue
     }
-    if (!providerSliceHasUsage(slice)) continue
+    if (!providerSliceHasUsage(slice, provider)) continue
     cacheReadIncomplete = true
   }
   return {
@@ -528,17 +521,17 @@ export const excludesGatewayFromTotals = excludesAggregateOnlyProviders
 export function excludeProviderFromDay(day: DailyEntry, provider: string): DailyEntry {
   const s = Object.hasOwn(day.providers, provider) ? day.providers[provider] : undefined
   if (!s) return day
-  // Clamped: a slice adopted from a cache generation that recorded more than
-  // the day-level field can account for must leave a zero, never a negative
-  // headline.
+  // Clamp legacy overcounts, but allow a remaining Platform credit to
+  // take the day (or one of its breakdowns) below zero.
   const sub = (total: number, part: number | undefined): number => Math.max(0, total - (part ?? 0))
+  const platform = provider === 'openai-platform' ? undefined : day.providers['openai-platform']
 
   const models: DailyEntry['models'] = {}
   for (const [key, m] of Object.entries(day.models)) {
     const mine = s.models?.[key]
     const left = {
       calls: sub(m.calls, mine?.calls),
-      cost: sub(m.cost, mine?.cost),
+      cost: subtractDayCost(m.cost, mine?.cost, platform?.models?.[key]?.cost),
       savingsUSD: sub(m.savingsUSD ?? 0, mine?.savingsUSD),
       inputTokens: sub(m.inputTokens, mine?.inputTokens),
       outputTokens: sub(m.outputTokens, mine?.outputTokens),
@@ -547,7 +540,7 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
     }
     // A model id the gateway shares with a locally-parsed provider keeps its
     // remainder; one only the gateway saw drops out of the row list entirely.
-    if (Object.values(left).some(v => v > 0)) models[key] = left
+    if (Object.values(left).some(v => v !== 0)) models[key] = left
   }
 
   // The provider's own synthetic project ("Vercel AI Gateway") must leave the
@@ -558,12 +551,12 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
     for (const [key, p] of Object.entries(day.projects)) {
       const mine = s.projects?.[key]
       const left = {
-        cost: sub(p.cost, mine?.cost),
+        cost: subtractDayCost(p.cost, mine?.cost, platform?.projects?.[key]?.cost),
         calls: sub(p.calls, mine?.calls),
         savingsUSD: sub(p.savingsUSD ?? 0, mine?.savingsUSD),
         sessions: sub(p.sessions ?? 0, mine?.sessions),
       }
-      if (Object.values(left).some(v => v > 0)) {
+      if (Object.values(left).some(v => v !== 0)) {
         Object.defineProperty(projects, key, {
           value: { ...left, ...(p.path ? { path: p.path } : {}), ...(p.originKey ? { originKey: p.originKey } : {}) },
           enumerable: true, writable: true, configurable: true,
@@ -577,17 +570,17 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
     const mine = s.categories?.[key]
     const left = {
       turns: sub(c.turns, mine?.turns),
-      cost: sub(c.cost, mine?.cost),
+      cost: subtractDayCost(c.cost, mine?.cost, platform?.categories?.[key]?.cost),
       savingsUSD: sub(c.savingsUSD ?? 0, mine?.savingsUSD),
       editTurns: sub(c.editTurns, mine?.editTurns),
       oneShotTurns: sub(c.oneShotTurns, mine?.oneShotTurns),
     }
-    if (Object.values(left).some(v => v > 0)) categories[key] = left
+    if (Object.values(left).some(v => v !== 0)) categories[key] = left
   }
 
   return {
     ...day,
-    cost: sub(day.cost, s.cost),
+    cost: subtractDayCost(day.cost, s.cost, platform?.cost),
     savingsUSD: sub(day.savingsUSD, s.savingsUSD),
     calls: sub(day.calls, s.calls),
     sessions: sub(day.sessions, s.sessions),
@@ -920,7 +913,7 @@ function withRefetchedProviderSlices(
     if (daysSelection && !daysSelection.has(live.date)) continue
     for (const provider of REFETCHED_PROVIDERS) {
       const slice = Object.hasOwn(live.providers, provider) ? live.providers[provider]! : undefined
-      if (!slice || (slice.calls <= 0 && slice.cost <= 0)) continue
+      if (!slice || !hasSliceData(slice, provider)) continue
       byDate ??= new Map(days.map(d => [d.date, d]))
       const cached = byDate.get(live.date)
       const cachedSlice = cached && Object.hasOwn(cached.providers, provider) ? cached.providers[provider]! : undefined
@@ -1409,6 +1402,7 @@ export function uniqueCanonicalSessionCount(
   const ids = new Set<string>()
   let anonymous = 0
   for (const session of sessions) {
+    if (!countsAsSession(session)) continue
     if (session.sessionId) ids.add(canonicalSessionCountKey(session, projectPath))
     else anonymous += 1
   }
@@ -1420,6 +1414,7 @@ export function uniqueCanonicalSessionCountFromProjects(projects: Iterable<Proje
   let anonymous = 0
   for (const project of projects) {
     for (const session of project.sessions) {
+      if (!countsAsSession(session)) continue
       if (session.sessionId) ids.add(canonicalSessionCountKey(session, project.projectPath))
       else anonymous += 1
     }
@@ -1435,7 +1430,7 @@ export function uniqueCanonicalSessionCountForProvider(
   let anonymous = 0
   for (const project of projects) {
     for (const session of project.sessions) {
-      if (sessionTool(session) !== provider) continue
+      if (sessionTool(session) !== provider || !countsAsSession(session)) continue
       if (session.sessionId) ids.add(canonicalSessionCountKey(session, project.projectPath))
       else anonymous += 1
     }
@@ -1475,7 +1470,7 @@ function hasUnknownCacheAccounting(entry: {
   cacheReadTokens?: number
   cacheWriteTokens?: number
 }): boolean {
-  return (entry.cost ?? 0) > 0
+  return (entry.cost ?? 0) !== 0
     || (entry.calls ?? 0) > 0
     || (entry.savingsUSD ?? 0) > 0
     || (entry.sessions ?? 0) > 0
@@ -1560,13 +1555,15 @@ export function providerAccountsForPeriod(
       for (const session of project.sessions) {
         if (sessionTool(session) !== provider) continue
         const calls = session.turns.flatMap(turn => turn.assistantCalls).filter(call => toolOf(call.provider) === provider)
-        const account = resolveProviderAccount(provider, calls.find(call => call.account)?.account).id
-        if (session.sessionId) {
-          const seen = ids.get(account) ?? new Set<string>()
-          seen.add(canonicalSessionCountKey(session, project.projectPath))
-          ids.set(account, seen)
-        } else {
-          anonymous.set(account, (anonymous.get(account) ?? 0) + 1)
+        if (countsAsSession(session)) {
+          const account = resolveProviderAccount(provider, calls.find(call => call.account)?.account).id
+          if (session.sessionId) {
+            const seen = ids.get(account) ?? new Set<string>()
+            seen.add(canonicalSessionCountKey(session, project.projectPath))
+            ids.set(account, seen)
+          } else {
+            anonymous.set(account, (anonymous.get(account) ?? 0) + 1)
+          }
         }
         for (const call of calls) {
           if (!call.isEstimated) continue
@@ -1724,7 +1721,7 @@ export function buildPayloadProjects(
     return c
   }
   const addSessionOnce = (acc: Acc, s: SessionSummary): void => {
-    if (acc.seen.has(s)) return
+    if (acc.seen.has(s) || !countsAsSession(s)) return
     acc.seen.add(s)
     acc.sessions.push(s)
   }
@@ -2180,7 +2177,8 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
       sessions: currentData.sessions,
       sessionCountBasis: currentData.sessionCountBasis,
       ...providerCacheRead,
-      hasUsage: currentData.cost > 0
+      hasUsage: currentData.cost !== 0
+        || (pf === 'openai-platform' && currentData.models.length > 0)
         || currentData.savingsUSD > 0
         || currentData.calls > 0
         || currentData.sessions > 0

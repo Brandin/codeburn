@@ -2,6 +2,7 @@ import { addSliceInto, emptyAccountDaySlice, NO_ACCOUNT_KEY, projectDayKey, type
 import type { PeriodData } from './menubar-json.js'
 import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCategory } from './types.js'
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
+import { countsAsSession } from './session-output.js'
 import { projectOriginKey } from './git-origin.js'
 import { billableOutputTokens, modelRowKey, ownValue } from './models.js'
 
@@ -120,14 +121,15 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
     for (const session of project.sessions) {
       const sessionDate = dateKeyFn(session.firstTimestamp)
       const sessionDay = ensure(sessionDate)
-      const countsOnce = !session.projectSplit
-        || splitHeads.get(`${session.projectSplit.primaryProjectPath}\0${session.sessionId}`) === session
+      const countSession = countsAsSession(session)
+      const countsOnce = countSession && (!session.projectSplit
+        || splitHeads.get(`${session.projectSplit.primaryProjectPath}\0${session.sessionId}`) === session)
       if (countsOnce) sessionDay.sessions += 1
-      ensureProject(sessionDay, session.project, project.projectPath).sessions += 1
+      if (countSession) ensureProject(sessionDay, session.project, project.projectPath).sessions += 1
       // A session belongs to exactly one provider; its calls all carry it.
       const sessionCalls = session.turns.flatMap(t => t.assistantCalls)
       const sessionProvider = sessionCalls[0]?.provider
-      if (sessionProvider) {
+      if (sessionProvider && countSession) {
         const account = sessionCalls.find(c => c.account)?.account
         const slice = ensureSlice(sessionDay, sessionProvider, account)
         if (countsOnce) {

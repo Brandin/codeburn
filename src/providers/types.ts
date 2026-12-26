@@ -185,7 +185,7 @@ export type ParsedProviderCall = {
   // the session cache accepts.
   account?: string
   // OpenAI Platform only. Local account ids deduplicated into this key
-  // during this fetch, and whether Costs answered without a Usage response.
+  // during this fetch, and whether Costs answered without Usage for this day.
   platformAliases?: string[]
   platformCostsOnly?: true
   // Reasoning effort the provider recorded for this call, validated against

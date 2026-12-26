@@ -444,6 +444,33 @@ const COMBOS = [
 ] as const
 
 describe('vercel-gateway + openai-platform: every opt-in combination reconciles', () => {
+  it('retains a net Platform credit when removing the gateway from the same day', async () => {
+    const credit = makeProject('openai-platform', 'OpenAI Platform', -2, 'credit', { account: 'default' })
+    cachedDays = aggregateProjectsIntoDays([gatewayProject(), credit, localProject()], yesterdayKey)
+    for (const include of [true, false]) {
+      setIncludeOpenAIPlatformInTotals(include)
+      const { current, history } = await buildMenubarPayloadForRange(getDateRange('week'), opts)
+      const expected = LOCAL_COST - (include ? 2 : 0)
+      expect(current.cost).toBeCloseTo(expected)
+      expect(history.daily[0]?.cost).toBeCloseTo(expected)
+      for (const rows of [current.topModels, current.topActivities, current.topProjects]) {
+        expect(rows.reduce((sum, row) => sum + row.cost, 0)).toBeCloseTo(expected)
+      }
+    }
+  })
+
+  it('keeps a Platform credit when restoring a richer local slice on the same day', async () => {
+    const timestamp = `${yesterdayKey()}T12:00:00Z`
+    const local = (requestCount: number) => makeProject('claude', 'local-repo', LOCAL_COST, 'local', { timestamp, requestCount })
+    cachedDays = aggregateProjectsIntoDays([local(2)])
+    corpus = [local(1), makeProject('openai-platform', 'OpenAI Platform', -2, 'credit', { timestamp, account: 'default' })]
+    setIncludeOpenAIPlatformInTotals(true)
+    const { current, history } = await buildMenubarPayloadForRange(getDateRange('week'), opts)
+    expect(current).toMatchObject({ cost: LOCAL_COST - 2, calls: 3 })
+    expect(current.topActivities).toMatchObject([{ cost: LOCAL_COST - 2 }])
+    expect(history.daily[0]?.cost).toBe(LOCAL_COST - 2)
+  })
+
   for (const [gateway, platform] of COMBOS) {
     const name = `gateway ${gateway ? 'on' : 'off'}, platform ${platform ? 'on' : 'off'}`
     const expected = LOCAL_COST + (gateway ? GATEWAY_COST : 0) + (platform ? PLATFORM_COST : 0)

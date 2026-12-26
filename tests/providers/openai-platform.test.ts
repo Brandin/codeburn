@@ -338,13 +338,22 @@ describe('openai-platform provider', () => {
       expect(rows.every(r => r.costSource === 'billed' && r.inputTokens === 0 && r.outputTokens === 0)).toBe(true)
     })
 
-    it('empty buckets and zero-value lines yield no rows', () => {
+    it('distinguishes explicit zero and offsetting USD lines from missing billing data', () => {
       const empty: CostPage & UsagePage = { data: [{ start_time: OCT_27, end_time: OCT_27 + DAY, results: [] }], has_more: false, next_page: null }
       const zero: CostPage = {
-        data: [{ start_time: OCT_27, results: [{ amount: { value: 0, currency: 'usd' }, line_item: 'gpt-4o, input' }] }],
+        data: [{ start_time: OCT_27, results: [
+          { amount: { value: 0, currency: 'usd' }, line_item: 'gpt-4o, input' },
+          { amount: { value: 10 }, line_item: 'Storage' },
+          { amount: { value: -10 }, line_item: 'Storage' },
+          { amount: null, line_item: 'Missing' },
+          { amount: { value: 0, currency: 'eur' }, line_item: 'Unsupported' },
+        ] }],
       }
       expect(buildOpenAIPlatformRows([empty], [empty])).toEqual([])
-      expect(buildOpenAIPlatformRows([zero], null)).toEqual([])
+      expect(buildOpenAIPlatformRows([zero], null)).toMatchObject([
+        { model: 'Storage', costSource: 'billed', costUSD: 0, requestCount: 0 },
+        { model: 'gpt-4o', costSource: 'billed', costUSD: 0, requestCount: 0 },
+      ])
       expect(buildOpenAIPlatformRows(null, null)).toEqual([])
     })
 

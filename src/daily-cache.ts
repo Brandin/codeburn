@@ -1321,8 +1321,11 @@ function applyRetention(days: DailyEntry[], newestDate: string): DailyEntry[] {
 /// Tokens count: a slice with usage but no call or cost (a Hermes session
 /// total) is already in the day's totals, so merging over it as a placeholder
 /// counts it twice.
-function hasSliceData(slice: ProviderDaySlice): boolean {
+export function hasSliceData(slice: ProviderDaySlice, provider?: string): boolean {
+  // Platform creates a model row for every explicit USD line, even when
+  // the bill nets to zero. Missing buckets and failed reads create none.
   return slice.cost > 0 || slice.calls > 0 || (slice.savingsUSD ?? 0) > 0 || TOKEN_KEYS.some(k => (slice[k] ?? 0) > 0)
+    || (provider === 'openai-platform' && (slice.cost < 0 || Object.keys(slice.models ?? {}).length > 0))
 }
 
 /// A day from a pre-v5-era cache: day-level totals exist but the providers map
@@ -1359,7 +1362,7 @@ function addSliceIntoDay(day: DailyEntry, provider: string, slice: ProviderDaySl
   const placeholderSessions = placeholder?.sessions ?? 0
   // A residual over a fresh slice that carries data is content no surviving
   // source explains, so it adds to that slice instead of replacing it.
-  const summed = residual && placeholder !== undefined && hasSliceData(placeholder)
+  const summed = residual && placeholder !== undefined && hasSliceData(placeholder, provider)
   const merged = summed ? addSliceInto(structuredClone(placeholder), slice) : structuredClone(slice)
   if (residual && !summed) {
     // The subtraction removed the placeholder's sessions from this residual, so
@@ -1557,9 +1560,15 @@ function capToTotals<T extends object>(entries: Record<string, T> | undefined, t
   return Object.keys(entries).length > 0 ? entries : undefined
 }
 
-function subtractModelStats(base: ModelDayStats, sub: ModelDayStats): ModelDayStats | null {
+// A legacy slice can exceed its day's recorded total. Clamp the remainder
+// at zero unless a known Platform credit is still in that same total.
+export function subtractDayCost(total: number, removed = 0, remainingPlatformCost = 0): number {
+  return Math.max(Math.min(0, remainingPlatformCost), total - removed)
+}
+
+function subtractModelStats(base: ModelDayStats, sub: ModelDayStats, platformCost?: number): ModelDayStats | null {
   const calls = Math.max(0, base.calls - (sub.calls ?? 0))
-  const cost = Math.max(0, base.cost - (sub.cost ?? 0))
+  const cost = subtractDayCost(base.cost, sub.cost, platformCost)
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
   const inputTokens = Math.max(0, base.inputTokens - (sub.inputTokens ?? 0))
   const outputTokens = Math.max(0, base.outputTokens - (sub.outputTokens ?? 0))
@@ -1580,9 +1589,9 @@ function subtractModels(base: DailyEntry['models'] | undefined, sub: DailyEntry[
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function subtractCategoryStats(base: CategoryDayStats, sub: CategoryDayStats): CategoryDayStats | null {
+function subtractCategoryStats(base: CategoryDayStats, sub: CategoryDayStats, platformCost?: number): CategoryDayStats | null {
   const turns = Math.max(0, base.turns - (sub.turns ?? 0))
-  const cost = Math.max(0, base.cost - (sub.cost ?? 0))
+  const cost = subtractDayCost(base.cost, sub.cost, platformCost)
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
   const editTurns = Math.max(0, base.editTurns - (sub.editTurns ?? 0))
   const oneShotTurns = Math.max(0, base.oneShotTurns - (sub.oneShotTurns ?? 0))
@@ -1601,8 +1610,8 @@ function subtractCategories(base: DailyEntry['categories'] | undefined, sub: Dai
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function subtractProjectStats(base: ProjectDayStats, sub: ProjectDayStats): ProjectDayStats | null {
-  const cost = Math.max(0, base.cost - (sub.cost ?? 0))
+function subtractProjectStats(base: ProjectDayStats, sub: ProjectDayStats, platformCost?: number): ProjectDayStats | null {
+  const cost = subtractDayCost(base.cost, sub.cost, platformCost)
   const calls = Math.max(0, base.calls - (sub.calls ?? 0))
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
   const sessions = Math.max(0, (base.sessions ?? 0) - (sub.sessions ?? 0))
@@ -1676,7 +1685,8 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
   if (reduced) setOwn(day.providers, provider, reduced)
   else delete day.providers[provider]
 
-  day.cost = Math.max(0, day.cost - (current.cost - (reduced?.cost ?? 0)))
+  const platform = day.providers['openai-platform']
+  day.cost = subtractDayCost(day.cost, current.cost - (reduced?.cost ?? 0), platform?.cost)
   day.calls = Math.max(0, day.calls - (current.calls - (reduced?.calls ?? 0)))
   day.savingsUSD = Math.max(0, (day.savingsUSD ?? 0) - ((current.savingsUSD ?? 0) - (reduced?.savingsUSD ?? 0)))
   day.sessions = Math.max(0, day.sessions - ((current.sessions ?? 0) - (reduced?.sessions ?? 0)))
@@ -1693,7 +1703,7 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
     if (!removed) continue
     const acc = Object.hasOwn(day.models, name) ? day.models[name] : undefined
     if (!acc) continue
-    const reducedM = subtractModelStats(acc, removed)
+    const reducedM = subtractModelStats(acc, removed, platform?.models?.[name]?.cost)
     if (reducedM) setOwn(day.models, name, reducedM)
     else delete day.models[name]
   }
@@ -1703,7 +1713,7 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
     if (!removed) continue
     const acc = Object.hasOwn(day.categories, cat) ? day.categories[cat] : undefined
     if (!acc) continue
-    const reducedC = subtractCategoryStats(acc, removed)
+    const reducedC = subtractCategoryStats(acc, removed, platform?.categories?.[cat]?.cost)
     if (reducedC) setOwn(day.categories, cat, reducedC)
     else delete day.categories[cat]
   }
@@ -1714,7 +1724,7 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
     if (!removed) continue
     const acc = Object.hasOwn(day.projects, name) ? day.projects[name] : undefined
     if (!acc) continue
-    const reducedP = subtractProjectStats(acc, removed)
+    const reducedP = subtractProjectStats(acc, removed, platform?.projects?.[name]?.cost)
     if (reducedP) setOwn(day.projects, name, reducedP)
     else delete day.projects[name]
   }
@@ -1885,7 +1895,7 @@ export function reconcilePlatformSlice(cached: ProviderDaySlice, fresh: Provider
     }
     // A failed Costs request can leave a complete Usage response. Pricing
     // those same requests locally cannot correct a bill already received.
-    const lostBill = current?.estimateOnly && !prior.estimateOnly && prior.cost > 0
+    const lostBill = current?.estimateOnly && !prior.estimateOnly
     if (current && (current.calls > prior.calls || (current.calls === prior.calls && !lostBill))) continue
     selected.set(key, current?.platformAliases ? { ...prior, platformAliases: current.platformAliases } : prior)
     retained++
@@ -2009,7 +2019,7 @@ export function mergeDayEntries(
     for (const [provider, slice] of Object.entries(day.providers)) {
       // Sessions-only slices (a session whose calls all landed on another
       // day) still carry a real session count — worth preserving.
-      if (!hasSliceData(slice) && !(slice.sessions ?? 0)) continue
+      if (!hasSliceData(slice, provider) && !(slice.sessions ?? 0)) continue
       const existingSlice = Object.hasOwn(existing.providers, provider) ? existing.providers[provider] : undefined
       let toAdd = slice
       let residual = false
@@ -2026,7 +2036,7 @@ export function mergeDayEntries(
           residual = true
         }
       }
-      if (existingSlice && hasSliceData(existingSlice) && !residual) {
+      if (existingSlice && hasSliceData(existingSlice, provider) && !residual) {
         if (!guardPartialSurvival || pendingRederive?.has(provider)) continue
         if (provider === 'openai-platform') {
           toAdd = reconcilePlatformSlice(slice, existingSlice)
@@ -2197,7 +2207,7 @@ async function rederivedDays(
     for (const d of freshDays) {
       for (const [provider, slice] of Object.entries(d.providers)) {
         const seen = earliestFresh.get(provider)
-        if (pendingRederive.has(provider) && hasSliceData(slice) && (seen === undefined || d.date < seen)) earliestFresh.set(provider, d.date)
+        if (pendingRederive.has(provider) && hasSliceData(slice, provider) && (seen === undefined || d.date < seen)) earliestFresh.set(provider, d.date)
       }
     }
     carriedBaseline = carriedBaseline.flatMap(day => {
@@ -2228,7 +2238,7 @@ function tzChangeStep(
   for (const day of carriedBaseline) {
     for (const [provider, slice] of Object.entries(day.providers)) {
       const explained = freshUnderOldTz.get(day.date)?.get(provider)
-      if (explained && hasSliceData(explained)) subtractSliceFromDay(day, provider, slice)
+      if (explained && hasSliceData(explained, provider)) subtractSliceFromDay(day, provider, slice)
     }
   }
   return { carriedBaseline: carriedBaseline.filter(hasPositiveDayContent), tzSubtraction: undefined }

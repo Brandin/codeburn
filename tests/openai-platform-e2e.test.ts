@@ -127,6 +127,85 @@ function stubHistoricalDay(cache: string, results: (key: string, costs: boolean)
 }
 
 describe('openai-platform end to end', () => {
+  it.each([
+    { name: 'credit', amounts: [-2], cost: -2 },
+    { name: 'zero', amounts: [0], cost: 0 },
+    { name: 'offset', amounts: [10, -10], cost: 0 },
+  ])('applies a storage correction ($name) without creating activity', async ({ name, amounts, cost }) => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const date = '2026-10-26'
+    let bill: number[] | null = [10]
+    stubHistoricalDay(name, (_, costs) => costs
+      ? bill?.map((value, i) => ({ line_item: i ? 'Storage credit' : 'File storage', amount: { value } })) ?? null
+      : [])
+    expect((await report('all')).current.cost).toBe(10)
+
+    bill = []
+    refresh()
+    expect((await report('all')).current.cost).toBe(10)
+    bill = amounts
+    refresh()
+    for (const [provider, account] of [['all'], ['openai-platform'], ['openai-platform', 'personal']]) {
+      const { current, history, periodTotals } = await report(provider, account)
+      expect(current.cost, provider).toBe(cost)
+      expect(current).toMatchObject({ calls: 0, sessions: 0, topSessions: [] })
+      if (provider === 'all') expect(periodTotals?.week?.cost).toBe(cost)
+      expect(current.providerDetails.find(p => p.id === 'openai-platform')).toMatchObject({ cost, calls: 0, sessions: 0, hasUsage: true })
+      const day = history.daily.find(d => d.date === date)!
+      expect(day).toMatchObject({ cost, calls: 0 })
+      expect(day.topModels.map(m => m.cost)).toEqual(amounts)
+      if (cost < 0) expect(current.topProjects).toMatchObject([{ cost, sessions: 0 }])
+    }
+
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    refresh()
+    await report('all')
+    const sealed = (await loadDailyCache()).days.find(d => d.date === date)!
+    expect(sealed).toMatchObject({ cost, calls: 0, sessions: 0 })
+    expect(sealed.providers['openai-platform']!.accounts!.personal).toMatchObject({ cost, calls: 0, sessions: 0 })
+    bill = null
+    refresh()
+    setIncludeOpenAIPlatformInTotals(false)
+    const excluded = await report('all')
+    expect(excluded.current.cost).toBe(0)
+    expect(excluded.current.providerDetails.find(p => p.id === 'openai-platform')).toMatchObject({ cost, excludedFromTotal: true })
+    expect((await report('openai-platform', 'personal')).current.cost).toBe(cost)
+  })
+
+  it('keeps Usage and a missing key when Costs alone corrects a bill to zero or a credit', async () => {
+    let bill: number | null = 10
+    const usage = [{ model: 'gpt-4.1', num_model_requests: 3, input_tokens: 1000 }]
+    let usageRows: typeof usage | null = usage
+    stubHistoricalDay('credit-with-usage', (key, costs) => {
+      if (key === BUSINESS_KEY) {
+        if (bill !== 10) return null
+        return costs ? [{ line_item: 'File storage', amount: { value: 1 } }] : []
+      }
+      if (!costs) return usageRows
+      return bill === null ? null : [{ line_item: 'gpt-4.1, input', amount: { value: bill } }]
+    })
+    expect((await report('all')).current.cost).toBe(11)
+    const counters = { calls: 3, inputTokens: 1000, sessions: 1 }
+    for (const [day, cost] of [[29, 0], [30, -2]]) {
+      vi.setSystemTime(new Date(`2026-10-${day}T15:00:00Z`))
+      bill = cost
+      usageRows = day === 29 ? null : []
+      refresh()
+      const { current, history } = await report('all')
+      expect(current).toMatchObject({ cost: cost + 1, ...counters })
+      expect(current.providerDetails.find(p => p.id === 'openai-platform')?.accounts).toMatchObject([
+        { id: 'personal', cost, ...counters }, { id: 'business', cost: 1, calls: 0, sessions: 0 },
+      ])
+      expect(history.daily.find(d => d.date === '2026-10-26')).toMatchObject({ cost: cost + 1, calls: 3 })
+      // An estimate for the same usage cannot overwrite the corrected bill.
+      bill = null
+      usageRows = usage
+      refresh()
+      expect((await report('openai-platform')).current).toMatchObject({ cost: cost + 1, ...counters })
+      expect((await report('openai-platform', 'personal')).current).toMatchObject({ cost, ...counters })
+    }
+  })
+
   it('updates a sealed estimate from Costs alone without losing Usage, including on a later reseal', async () => {
     delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
     const date = '2026-10-26'

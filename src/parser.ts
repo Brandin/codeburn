@@ -2446,7 +2446,10 @@ export async function readAgentType(filePath: string): Promise<string | undefine
 // session left with only background calls because a fork owns its messages) have
 // apiCalls 0 by design but their tokens/cost are real and must serve.
 function hasUsage(session: SessionSummary): boolean {
-  return session.apiCalls > 0 || session.totalCostUSD > 0 || session.totalInputTokens + session.totalOutputTokens + session.totalCacheReadTokens + session.totalCacheWriteTokens + session.totalReasoningTokens > 0
+  return session.apiCalls > 0 || session.totalCostUSD > 0
+    || session.totalInputTokens + session.totalOutputTokens + session.totalCacheReadTokens + session.totalCacheWriteTokens + session.totalReasoningTokens > 0
+    // Platform credits and explicit zero bills still correct historical spend.
+    || session.turns.some(t => t.assistantCalls.some(c => c.provider === OPENAI_PLATFORM_PROVIDER && c.costBasis === 'recorded'))
 }
 
 async function scanProjectDirs(

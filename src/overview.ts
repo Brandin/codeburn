@@ -5,7 +5,7 @@ import { homedir } from 'os'
 import { CATEGORY_LABELS, type ProjectSummary, type TaskCategory } from './types.js'
 import { formatCost as baseCost, getCurrency } from './currency.js'
 import { findUnpricedModels, modelRowKey, unpricedModelHint } from './models.js'
-import { callBillableOutputTokens, countSessions, sessionBillableOutputTokens, sessionModelBillableOutputTokens } from './session-output.js'
+import { callBillableOutputTokens, countSessions, countsAsSession, sessionBillableOutputTokens, sessionModelBillableOutputTokens } from './session-output.js'
 import { markEstimated, excludedProviderNotes, isEstimatedCost, ESTIMATED_COST_LEGEND } from './format.js'
 import { AGGREGATE_ONLY_PROVIDER } from './parser.js'
 import { toolOf } from './tools.js'
@@ -159,7 +159,7 @@ export function renderOverview(
   out.push(c.bold('CodeBurn') + c.dim('  ' + opts.label))
   out.push('')
 
-  if (projects.length === 0 && !(durable && durable.cost > 0)) {
+  if (projects.length === 0 && !durable?.cost && !durable?.days.some(d => d.providers['openai-platform'])) {
     out.push(c.dim(`No usage found for ${opts.label}.`))
     return out.join('\n') + '\n'
   }
@@ -186,10 +186,10 @@ export function renderOverview(
     const pkey = origin ? `origin:${origin}` : temporary ? TEMPORARY_PROJECTS : projectAggKey(p)
     const pe = byProject.get(pkey) ?? { cost: 0, sessions: 0, sample: p, ...(origin ? { repo: originRepoName(origin) } : temporary ? { repo: 'Temporary folders' } : {}) }
     pe.cost += p.totalCostUSD
-    pe.sessions += p.sessions.length
     if (origin && !realOrigin) pe.byFolderName = true
     byProject.set(pkey, pe)
     for (const s of p.sessions) {
+      if (countsAsSession(s)) pe.sessions++
       inTok += s.totalInputTokens
       outTok += sessionBillableOutputTokens(s)
       cacheR += s.totalCacheReadTokens
@@ -345,7 +345,7 @@ export function renderOverview(
   // shares below still sum over the counted tools only; each gets one labelled
   // row of its own with no share, because a share of a total it is not in is
   // meaningless. Its account rows come from the day slices it kept.
-  const excluded = (durable ? overviewExcludedProviders(durable) : []).filter(e => e.costUSD > 0)
+  const excluded = (durable ? overviewExcludedProviders(durable) : []).filter(e => e.costUSD > 0 || e.provider === 'openai-platform')
   const excludedAccounts = excluded.length > 0 && durable ? sumProviderAccountDays(durable.days) : undefined
   const excludedRows = excluded.flatMap(e => {
     const sums = excludedAccounts?.get(e.provider)
@@ -361,10 +361,10 @@ export function renderOverview(
     ]
   })
   const providerRows = [...byProvider.entries()]
-    .filter(([, v]) => v.cost > 0 || v.tokens > 0)
+    .filter(([name, v]) => v.cost > 0 || v.tokens > 0 || name === 'openai-platform')
     .sort((a, b) => b[1].cost - a[1].cost)
   if (providerRows.length || excludedRows.length) {
-    const share = (part: number): string => cost > 0 ? `${Math.round((part / cost) * 100)}%` : '0%'
+    const share = (part: number): string => cost !== 0 ? `${Math.round((part / cost) * 100)}%` : '0%'
     out.push(heading('By tool'))
     out.push(renderTable(c,
       [{ header: 'Tool' }, { header: 'Cost', right: true }, { header: 'Tokens', right: true }, { header: 'Share', right: true }],
@@ -391,7 +391,7 @@ export function renderOverview(
   }
 
   // Top models
-  const modelRows = [...byModel.entries()].filter(([, v]) => v.cost > 0 || v.tokens > 0).sort((a, b) => b[1].cost - a[1].cost).slice(0, 10)
+  const modelRows = [...byModel.entries()].filter(([, v]) => v.cost !== 0 || v.tokens > 0).sort((a, b) => b[1].cost - a[1].cost).slice(0, 10)
   if (modelRows.length) {
     out.push(heading('Top models'))
     out.push(renderTable(c,
@@ -444,7 +444,7 @@ export function renderOverview(
   }
 
   // By activity
-  const catRows = [...byCat.entries()].filter(([, v]) => v.cost > 0 || v.turns > 0).sort((a, b) => b[1].cost - a[1].cost)
+  const catRows = [...byCat.entries()].filter(([, v]) => v.cost !== 0 || v.turns > 0).sort((a, b) => b[1].cost - a[1].cost)
   if (catRows.length) {
     out.push(heading('By activity'))
     out.push(renderTable(c,

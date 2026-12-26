@@ -705,10 +705,15 @@ function buildOptimize(optimize: OptimizeResult | null): MenubarPayload['optimiz
   }
 }
 
+// Organization Costs can report a net credit for the period.
+function validProviderCost(p: ProviderCost): boolean {
+  return Number.isFinite(p.cost) && (p.cost >= 0 || p.name === 'openai-platform')
+}
+
 function buildProviders(providers: ProviderCost[]): Record<string, number> {
   const map: Record<string, number> = {}
   for (const p of providers) {
-    if (p.cost < 0) continue
+    if (!validProviderCost(p)) continue
     map[p.displayName.toLowerCase()] = p.cost
   }
   return map
@@ -716,13 +721,13 @@ function buildProviders(providers: ProviderCost[]): Record<string, number> {
 
 function buildProviderDetails(providers: ProviderCost[]): MenubarPayload['current']['providerDetails'] {
   return providers
-    .filter(p => p.cost >= 0)
+    .filter(validProviderCost)
     .map(p => ({
       id: p.name,
       label: p.displayName,
       cost: p.cost,
       calls: p.calls ?? 0,
-      hasUsage: p.hasUsage ?? (p.cost > 0 || (p.calls ?? 0) > 0),
+      hasUsage: p.hasUsage ?? (p.cost !== 0 || (p.calls ?? 0) > 0),
       ...(p.excludedFromTotal ? { excludedFromTotal: true as const } : {}),
       ...(p.inputTokens === undefined ? {} : { inputTokens: p.inputTokens }),
       ...(p.outputTokens === undefined ? {} : { outputTokens: p.outputTokens }),
@@ -744,7 +749,7 @@ function buildHistory(daily: DailyHistoryEntry[] | undefined, timeline?: Granula
 
 function buildTopProjects(projects: PeriodData['projects']): MenubarPayload['current']['topProjects'] {
   return (projects ?? [])
-    .filter(p => p.cost > 0 || p.savingsUSD > 0)
+    .filter(p => p.cost !== 0 || p.savingsUSD > 0)
     .sort((a, b) => (b.cost + b.savingsUSD) - (a.cost + a.savingsUSD))
     .slice(0, TOP_PROJECTS_LIMIT)
     .map(p => ({

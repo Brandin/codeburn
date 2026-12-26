@@ -225,6 +225,32 @@ describe('codeburn with two OpenAI admin keys', () => {
 describe('codeburn with an OpenAI admin key added after history was sealed', () => {
   type MenubarJson = { current: { providers: Record<string, number> } }
 
+  it('reports a historical credit on its own row and as a signed provider total', async () => {
+    const home = join(root, 'credits')
+    await mkdir(home, { recursive: true })
+    const day = utcMidnightDaysAgo(2)
+    const bill = (value: number) => ({
+      OPENAI_ADMIN_KEY_PERSONAL: PERSONAL_KEY,
+      CODEBURN_TEST_OPENAI_ORGS: JSON.stringify({
+        [PERSONAL_KEY]: { costs: page(day, [{ line_item: 'File storage', amount: { value } }]), usage: page(day, []) },
+      }),
+    })
+    const args = ['report', '--format', 'json', '--period', 'week']
+    expect(JSON.parse(ok(home, args, bill(10)).stdout).overview.excludedProviders[0].cost).toBe(10)
+    const env = bill(-2)
+    const json = JSON.parse(ok(home, args, env).stdout)
+    expect(json.overview).toMatchObject({
+      cost: 0, calls: 0, sessions: 0,
+      excludedProviders: [{ id: 'openai-platform', cost: -2, calls: 0, tokens: 0, excludedFromTotal: true }],
+    })
+    const text = ok(home, ['overview', '--period', 'week', '--no-color'], env).stdout
+    expect(text).toContain('openai-platform (not in total)')
+    expect(text).toContain('platform-totals on')
+    const scoped = ok(home, ['overview', '--period', 'week', '--provider', 'openai-platform', '--no-color'], env).stdout
+    expect(scoped).toMatch(/openai-platform\s+│\s+\$-2\.00/)
+    expect(scoped).toMatch(/OpenAI Platform\s+│\s+\$-2\.00\s+│\s+0\s+│/)
+  })
+
   it('shows the re-fetched past days in all-provider views, not only today', async () => {
     const home = join(root, 'late-key')
     await claudeSession(home)

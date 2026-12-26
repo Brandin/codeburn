@@ -104,6 +104,8 @@ export type OpenAIPlatformRow = {
   // token bill landed without a line for it). 'estimated': the bill has not
   // reached this day, so the usage tokens were priced locally.
   costSource: 'billed' | 'estimated'
+  /** Costs answered for this day, but Usage supplied no rows for it. */
+  costsOnly?: true
 }
 
 
@@ -678,7 +680,9 @@ export function buildOpenAIPlatformRows(
       const tokens = usage
         ? usage.inputTokens + usage.outputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens
         : 0
-      if (costUSD === 0 && tokens === 0 && !usage?.requestCount) continue
+      // A zero line or offsetting charges can reverse a previously sealed
+      // bill. Only an empty Usage row without a Costs line is disposable.
+      if (billed === undefined && tokens === 0 && !usage?.requestCount) continue
       rows.push({
         day,
         model,
@@ -689,6 +693,7 @@ export function buildOpenAIPlatformRows(
         requestCount: usage?.requestCount ?? 0,
         costUSD,
         costSource,
+        ...(!dayUsage ? { costsOnly: true as const } : {}),
       })
     }
   }
@@ -749,7 +754,7 @@ function createParser(
           model: row.model,
           ...(account ? { account } : {}),
           ...(read.aliases?.length ? { platformAliases: read.aliases } : {}),
-          ...(usagePages === null ? { platformCostsOnly: true } : {}),
+          ...(row.costsOnly ? { platformCostsOnly: true } : {}),
           ...(row.requestCount > 1 ? { requestCount: row.requestCount } : {}),
           ...(row.requestCount === 0 ? { supplementaryAccounting: true } : {}),
           inputTokens: row.inputTokens,

@@ -123,12 +123,18 @@ export function sessionBillableOutputTokens(session: SessionSummary): number {
   return sessionBillableOutput(session).total
 }
 
+/** A Platform model row with no requests contributes only costs and tokens. */
+export function countsAsSession(session: SessionSummary): boolean {
+  return session.apiCalls !== 0 || inferSessionProvider(session) !== 'openai-platform'
+}
+
 /** Sessions across projects, counting a session split across projects once. */
 export function countSessions(projects: ReadonlyArray<{ sessions: SessionSummary[] }>): number {
   const split = new Set<string>()
   let count = 0
   for (const project of projects) {
     for (const session of project.sessions) {
+      if (!countsAsSession(session)) continue
       if (session.projectSplit) split.add(`${session.projectSplit.primaryProjectPath}\0${session.sessionId}`)
       else count++
     }

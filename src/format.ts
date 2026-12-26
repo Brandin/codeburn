@@ -52,7 +52,7 @@ export function excludedGatewayNote(excludedGatewayCostUSD: number): string | nu
 /// Same footnote for OpenAI Platform org usage: local tools that call the API
 /// with a key from the same org record those requests themselves.
 export function excludedOpenAIPlatformNote(excludedCostUSD: number): string | null {
-  return excludedCostUSD > 0
+  return excludedCostUSD !== 0
     ? `excludes ${formatCost(excludedCostUSD)} of OpenAI Platform org usage (local tools using an API key from that org may already count it). To include it, run codeburn platform-totals on`
     : null
 }

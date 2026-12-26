@@ -6,7 +6,7 @@ import { modelRowKey } from './models.js'
 import { maxOf } from './math-utils.js'
 import { isHostCall } from './providers/agent-host-session.js'
 import { callCommands, createHead, ghPrCommands, isCommit, namedPr, namedPrNumber, prNumbersIn, pushes, readPrNumbers, readsCode, reviewVerdict, roundStarts, type NamedPr } from './pr-signals.js'
-import { costBasisShares, sessionTool, sessionBillableOutputTokens, type CostBasisShares } from './session-output.js'
+import { costBasisShares, countsAsSession, sessionTool, sessionBillableOutputTokens, type CostBasisShares } from './session-output.js'
 import { CATEGORY_LABELS } from './types.js'
 import type { CostBasis, ProjectSummary, SessionSummary, TaskCategory } from './types.js'
 import { resolveWorkUnits, workUnitSessionKey } from './work-units.js'
@@ -105,7 +105,7 @@ function durationMs(startedAt: string, endedAt: string): number {
 }
 
 export function aggregateSessions(projects: ProjectSummary[]): SessionRow[] {
-  return projects.flatMap(project => project.sessions.map(session => ({
+  return projects.flatMap(project => project.sessions.filter(countsAsSession).map(session => ({
     sessionId: session.sessionId,
     title: session.title ?? '',
     project: session.project || project.project,

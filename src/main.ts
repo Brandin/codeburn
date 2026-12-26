@@ -693,9 +693,8 @@ function buildJsonReport(projects: ProjectSummary[], period: string, periodKey: 
   const totalProxiedUSD = projects.reduce((s, p) => s + p.totalProxiedCostUSD, 0)
   const netCostUSD = totalCostUSD - totalProxiedUSD
   const excludedGateway = durable.excludedGateway
-  // Same rule as the gateway row: an entry only for a provider that actually
-  // held spend out of `cost`.
-  const excludedProviders = (durable.excludedProviders ?? []).filter(e => e.costUSD > 0)
+  // A Platform bill can report a credit or a confirmed zero.
+  const excludedProviders = (durable.excludedProviders ?? []).filter(e => e.costUSD > 0 || e.provider === OPENAI_PLATFORM_PROVIDER)
   const totalCalls = durable.data.calls
   const totalSessions = durable.data.sessions
   const totalInput = durable.data.inputTokens
