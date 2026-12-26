@@ -3,7 +3,10 @@ import { describe, expect, it } from 'vitest'
 import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
 import { decodeGrokBuildUsage, grokBuildUsedPct } from '../src/quota/grok-build.js'
 import { grokBuildKeyId, grokBuildLabelProblem } from '../src/providers/grok-build-keys.js'
+import { projectQuotaWindow } from '../windows/src/lib/plan'
+
 const NOW = Date.parse('2026-12-24T12:00:00.000Z')
+const DAY = 86_400_000
 
 describe('Grok Build key labels', () => {
   it('accepts P1 and P2 and rejects an empty label', () => {
@@ -24,16 +27,62 @@ describe('Grok Build usage decode', () => {
     })).toBeCloseTo(72.115, 2)
   })
 
-  it('reads a weekly window from the billing cycle end', () => {
+  it('reads a weekly window from both billing cycle boundaries', () => {
     const decoded = decodeGrokBuildUsage({
-      billingCycleEnd: NOW + 7 * 86_400_000,
+      billingCycleStart: NOW,
+      billingCycleEnd: NOW + 7 * DAY,
       planUsage: { limit: 1000, remaining: 890, totalPercentUsed: 11 },
-    }, NOW)
+    })
     expect(decoded?.window).toEqual({
       label: 'Weekly',
       usedPct: 11,
-      resetsAt: new Date(NOW + 7 * 86_400_000).toISOString(),
+      resetsAt: new Date(NOW + 7 * DAY).toISOString(),
     })
+  })
+
+  it('keeps the monthly Windows projection with seven days left in a 30-day cycle', () => {
+    const end = NOW + 7 * DAY
+    const { window } = decodeGrokBuildUsage({
+      billingCycleStart: String((end - 30 * DAY) / 1000),
+      billingCycleEnd: String(end / 1000),
+      planUsage: { limit: 100, remaining: 54 },
+    })!
+    expect(window).toEqual({ label: 'Monthly', usedPct: 46, resetsAt: new Date(end).toISOString() })
+    const projection = projectQuotaWindow(window.label, window.usedPct, window.resetsAt, new Date(NOW))
+    expect(projection?.percent).toBeCloseTo(60)
+  })
+
+  it.each([
+    { start: undefined, daysLeft: 7 },
+    { start: 'invalid', daysLeft: 30 },
+    { start: NOW + 8 * DAY, daysLeft: 7 },
+    { start: NOW - 7 * DAY, daysLeft: 7 },
+  ])('keeps usage and reset without guessing a period from $daysLeft days left (start $start)', ({ start, daysLeft }) => {
+    const end = NOW + daysLeft * DAY
+    const { window } = decodeGrokBuildUsage({
+      billingCycleStart: start,
+      billingCycleEnd: end,
+      planUsage: { limit: 100, remaining: 78 },
+    })!
+    expect(window).toEqual({ label: 'Usage', usedPct: 22, resetsAt: new Date(end).toISOString() })
+    expect(projectQuotaWindow(window.label, window.usedPct, window.resetsAt, new Date(NOW))).toBeNull()
+  })
+
+  it('accepts ISO billing dates for a short calendar month', () => {
+    const decoded = decodeGrokBuildUsage({
+      billingCycleStart: '2027-02-01T00:00:00Z',
+      billingCycleEnd: '2027-03-01T00:00:00Z',
+      planUsage: { totalPercentUsed: 15 },
+    })
+    expect(decoded?.window).toEqual({ label: 'Monthly', usedPct: 15, resetsAt: '2027-03-01T00:00:00.000Z' })
+  })
+
+  it('keeps the reading without a projection or reset when the end is invalid', () => {
+    const decoded = decodeGrokBuildUsage({
+      billingCycleStart: NOW, billingCycleEnd: 'invalid',
+      planUsage: { totalPercentUsed: 15 },
+    })
+    expect(decoded?.window).toEqual({ label: 'Usage', usedPct: 15 })
   })
 })
 
@@ -60,20 +109,31 @@ describe('quota payload', () => {
     expect(table).toContain(key.error ?? '22%')
   })
 
-  it('carries one Grok Build account per key and prints each in the table', async () => {
+  it.each([
+    { start: NOW, label: 'Weekly' },
+    { start: NOW - 24 * DAY, label: 'Monthly' },
+  ])('prints a separate row per key for Weekly and $label limits', async ({ start, label }) => {
+    const weekly = decodeGrokBuildUsage({
+      billingCycleStart: NOW - 6 * DAY, billingCycleEnd: NOW + DAY,
+      planUsage: { totalPercentUsed: 22 },
+    })!
+    const second = decodeGrokBuildUsage({
+      billingCycleStart: start, billingCycleEnd: NOW + 7 * DAY,
+      planUsage: { totalPercentUsed: 11 },
+    })!
     const report = await collectQuota({
       provider: 'grok-build',
       readers: [{ id: 'grok', name: 'Grok Build CLI', read: async () => { throw new Error('unexpected CLI read') } }],
       grokBuildAccounts: async () => [
-        { id: 'p1', label: 'P1', available: true, windows: [{ label: 'Weekly', usedPct: 22 }] },
-        { id: 'p2', label: 'P2', available: true, windows: [{ label: 'Weekly', usedPct: 11 }] },
+        { id: 'p1', label: 'P1', available: true, windows: [weekly.window] },
+        { id: 'p2', label: 'P2', available: true, windows: [second.window] },
       ],
     })
     expect(report.providers).toEqual([])
     expect(report.grokBuildAccounts).toHaveLength(2)
     const keysOnly = renderQuotaTable(report)
-    expect(keysOnly).toContain('Grok P1')
-    expect(keysOnly).toContain('Grok P2')
+    expect(keysOnly).toMatch(/Grok P1.*Weekly.*22%/)
+    expect(keysOnly).toMatch(new RegExp(`Grok P2.*${label}.*11%`))
     expect(keysOnly).not.toContain('Grok Build CLI')
     expect(keysOnly).not.toContain('Not connected')
     const table = renderQuotaTable({

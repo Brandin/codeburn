@@ -31,7 +31,6 @@ export type GrokBuildQuotaDeps = {
   keys: () => GrokBuildKey[]
   values: () => Promise<Map<string, string>>
   fetch: typeof fetch
-  now: () => number
 }
 
 function defaultDeps(): GrokBuildQuotaDeps {
@@ -39,7 +38,6 @@ function defaultDeps(): GrokBuildQuotaDeps {
     keys: () => getGrokBuildKeys({ env: process.env }),
     values: () => readGrokBuildKeyValues({ env: process.env }),
     fetch: globalThis.fetch,
-    now: Date.now,
   }
 }
 
@@ -59,18 +57,25 @@ function asPercent(value: unknown): number | null {
   return clampPct(parsed <= 1 ? parsed * 100 : parsed)
 }
 
-function resetIso(value: unknown): string | undefined {
-  const ms = num(value)
-  if (ms === null || ms <= 0) return undefined
-  const at = new Date(ms > 1e12 ? ms : ms * 1000)
-  return Number.isNaN(at.getTime()) ? undefined : at.toISOString()
+function cycleDate(value: unknown): Date | undefined {
+  const timestamp = num(value)
+  let at: Date
+  if (timestamp !== null) {
+    at = new Date(timestamp > 1e12 ? timestamp : timestamp * 1000)
+  } else if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
+    at = new Date(value)
+  } else {
+    return undefined
+  }
+  return at.getTime() > 0 ? at : undefined
 }
 
-function windowLabel(resetsAt: string | undefined, now: number): string {
-  if (!resetsAt) return 'Usage'
-  const days = Math.round((Date.parse(resetsAt) - now) / 86_400_000)
-  if (days >= 4 && days <= 12) return 'Weekly'
-  if (days >= 20 && days <= 45) return 'Monthly'
+// Windows projects usage from this label. Only a full cycle tells us its length.
+function windowLabel(start: Date | undefined, end: Date | undefined): string {
+  if (!start || !end) return 'Usage'
+  const days = Math.round((end.getTime() - start.getTime()) / 86_400_000)
+  if (days === 7) return 'Weekly'
+  if (days >= 28 && days <= 31) return 'Monthly'
   return 'Usage'
 }
 
@@ -91,19 +96,20 @@ export function grokBuildUsedPct(plan: Record<string, unknown> | null): number |
   return auto ?? api ?? asPercent(plan['totalPercentUsed'])
 }
 
-export function decodeGrokBuildUsage(body: unknown, now: number): { window: QuotaCommandWindow; plan?: string } | null {
+export function decodeGrokBuildUsage(body: unknown): { window: QuotaCommandWindow; plan?: string } | null {
   const data = body && typeof body === 'object' ? body as Record<string, unknown> : {}
   const plan = data['planUsage'] && typeof data['planUsage'] === 'object'
     ? data['planUsage'] as Record<string, unknown>
     : null
   const usedPct = grokBuildUsedPct(plan)
   if (usedPct === null) return null
-  const resetsAt = resetIso(data['billingCycleEnd'])
+  const start = cycleDate(data['billingCycleStart'])
+  const end = cycleDate(data['billingCycleEnd'])
   return {
     window: {
-      label: windowLabel(resetsAt, now),
+      label: windowLabel(start, end),
       usedPct: Math.round(usedPct * 10) / 10,
-      ...(resetsAt ? { resetsAt } : {}),
+      ...(end ? { resetsAt: end.toISOString() } : {}),
     },
   }
 }
@@ -173,7 +179,7 @@ export async function fetchGrokBuildAccountQuota(
     if (usage.status < 200 || usage.status >= 300) {
       return { id: key.id, label: key.label, available: false, windows: [], error: `Grok Build answered with error ${usage.status}.` }
     }
-    const decoded = decodeGrokBuildUsage(usage.body, deps.now())
+    const decoded = decodeGrokBuildUsage(usage.body)
     if (!decoded) {
       return { id: key.id, label: key.label, available: false, windows: [], error: 'Grok Build returned an unrecognized quota response.' }
     }
