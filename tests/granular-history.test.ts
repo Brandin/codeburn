@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { buildGranularChart, chartTooltip } from '../dash/src/lib/usage-chart'
 import { buildGranularHistory, granularBucketMinutes, type GranularHistory } from '../src/granular-history.js'
 import type { ParsedApiCall, ProjectSummary, TokenUsage } from '../src/types.js'
 
@@ -45,13 +46,13 @@ function apiCall(options: {
   }
 }
 
-function project(sessions: Array<{ id: string; project?: string; title?: string; lastTimestamp?: string; calls: ParsedApiCall[] }>): ProjectSummary {
+function project(sessions: Array<{ id: string; project?: string; title?: string; lastTimestamp?: string; apiCalls?: number; calls: ParsedApiCall[] }>): ProjectSummary {
   return {
     project: 'demo',
     projectPath: '/repos/demo',
     totalCostUSD: 0,
     totalSavingsUSD: 0,
-    totalApiCalls: sessions.reduce((sum, session) => sum + session.calls.length, 0),
+    totalApiCalls: sessions.reduce((sum, session) => sum + (session.apiCalls ?? session.calls.length), 0),
     totalProxiedCostUSD: 0,
     sessions: sessions.map(session => ({
       sessionId: session.id,
@@ -66,7 +67,7 @@ function project(sessions: Array<{ id: string; project?: string; title?: string;
       totalReasoningTokens: 0,
       totalCacheReadTokens: 0,
       totalCacheWriteTokens: 0,
-      apiCalls: session.calls.length,
+      apiCalls: session.apiCalls ?? session.calls.length,
       turns: session.calls.map((call, index) => ({
         userMessage: '',
         assistantCalls: [call],
@@ -94,6 +95,86 @@ function sumSeries(history: GranularHistory, kind: 'models' | 'sessions', series
     return sum + (row?.[field] ?? 0)
   }, 0)
 }
+
+describe('dashboard timeline', () => {
+  const timestamp = '2026-07-15T12:00:00.000Z'
+  const start = new Date(timestamp)
+  const storage = (cost: number, time = timestamp) =>
+    apiCall({ timestamp: time, provider: 'openai-platform', model: 'storage', cost })
+
+  function costTooltips(history: GranularHistory, breakdown: 'sessions' | 'models') {
+    const { rows, series } = buildGranularChart(history, breakdown, 'cost')
+    return rows.map(row => chartTooltip(series.map(({ key }) => ({ dataKey: key, value: Number(row[key]) })), true))
+  }
+
+  it.each([
+    { request: 10, bill: 2, total: 12 },
+    { request: 10, bill: -10, total: 0 },
+    { request: 0, bill: 2, total: 2 },
+  ])('combines storage ($bill) and request cost ($request) without creating a session', ({ request, bill, total }) => {
+    const history = buildGranularHistory([project([
+      { id: 'request', calls: [apiCall({ timestamp, provider: 'openai-platform', model: 'gpt-4.1', cost: request, input: 20 })] },
+      { id: 'storage', apiCalls: 0, calls: [storage(bill)] },
+    ])], { start, end: start }, start)
+
+    expect(costTooltips(history, 'sessions')[0]?.total).toBe(total)
+    expect(costTooltips(history, 'models')[0]?.total).toBe(total)
+    expect(history.sessionSeries).toHaveLength(1)
+    const tokens = buildGranularChart(history, 'sessions', 'tokens')
+    expect(tokens.series).toHaveLength(1)
+    expect(tokens.rows[0]?.session_0).toBe(20)
+  })
+
+  it('shows each signed bill alongside six sessions and Other even when the bills cancel across buckets', () => {
+    const later = '2026-07-15T12:15:00.000Z'
+    const end = new Date(later)
+    const sessions = Array.from({ length: 7 }, (_, i) => ({
+      id: `request-${i}`,
+      calls: [timestamp, later].map(time => apiCall({ timestamp: time, cost: 1, input: 10 })),
+    }))
+    const history = buildGranularHistory([project([
+      ...sessions,
+      { id: 'storage', apiCalls: 0, calls: [storage(0.25), storage(-0.25, later)] },
+    ])], { start, end }, end)
+    const { series } = buildGranularChart(history, 'sessions', 'cost')
+    expect(series.filter(item => item.label === 'Other')).toHaveLength(1)
+    const billing = series.find(item => item.label === 'Non-session costs & credits')
+    const tips = costTooltips(history, 'sessions')
+    expect(tips.map(tip => tip.total)).toEqual([7.25, 6.75])
+    for (const [index, value] of [0.25, -0.25].entries()) {
+      expect(tips[index]?.visibleItems).toHaveLength(8)
+      expect(tips[index]?.visibleItems).toContainEqual({ dataKey: billing?.key, value })
+    }
+  })
+
+  it('ignores rounding differences between the bucket and the grouped sessions', () => {
+    const history = buildGranularHistory([project([
+      { id: 'a', calls: [apiCall({ timestamp, cost: 0.1 })] },
+      { id: 'b', calls: [0.2, 0.3].map(cost => apiCall({ timestamp, cost })) },
+    ])], { start, end: start }, start)
+
+    expect(buildGranularChart(history, 'sessions', 'cost').series).toHaveLength(2)
+  })
+
+  it('shows a zero tooltip total when a credit exactly offsets fractional costs', () => {
+    const history = buildGranularHistory([project([
+      { id: 'a', calls: [apiCall({ timestamp, cost: 0.1 })] },
+      { id: 'b', calls: [apiCall({ timestamp, cost: 0.7 })] },
+      { id: 'storage', apiCalls: 0, calls: [storage(-0.8)] },
+    ])], { start, end: start }, start)
+
+    expect(costTooltips(history, 'sessions')[0]?.total).toBe(0)
+  })
+
+  it('keeps billing in Models when there are no sessions', () => {
+    const history = buildGranularHistory([project([
+      { id: 'storage', apiCalls: 0, calls: [storage(-2)] },
+    ])], { start, end: start }, start)
+
+    expect(buildGranularChart(history, 'sessions', 'cost').series).toEqual([])
+    expect(costTooltips(history, 'models')[0]?.total).toBe(-2)
+  })
+})
 
 describe('granular history', () => {
   it('selects 15-minute, hourly, and daily buckets from the requested duration', () => {

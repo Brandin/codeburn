@@ -2,9 +2,10 @@ import { useMemo, useState } from 'react'
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 
 import type { DailyEntry, DeviceUsage, GranularHistory } from '@/lib/api'
+import { buildGranularChart, chartTooltip, TOP_N, type Breakdown, type Unit } from '@/lib/usage-chart'
 import { CHART_COLORS, cn, compactUsd, fmtTokens, label, usd } from '@/lib/utils'
 
-export type Unit = 'cost' | 'tokens'
+export type { Unit } from '@/lib/usage-chart'
 
 const MONTHS = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 function fmtDay(d: string): string {
@@ -12,13 +13,7 @@ function fmtDay(d: string): string {
   return m && day ? `${Number(day)} ${MONTHS[Number(m)]}` : d
 }
 
-const TOP_N = 6
-
 type Series = { key: string; label: string; color: string }
-
-function hasValue(value: number, includeCredits: boolean) {
-  return value > 0 || (includeCredits && value < 0)
-}
 
 function makeTooltip(
   labels: Record<string, string>,
@@ -29,19 +24,13 @@ function makeTooltip(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return function ChartTooltip({ active, payload, label: lbl }: any) {
     if (!active || !payload?.length) return null
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const items = payload.filter((p: any) => hasValue(p.value, includeCredits)).sort((a: any, b: any) => b.value - a.value)
-    if (!items.length) return null
-    // A credit sorts last, so keep the seventh row when it explains the net total.
-    const visibleItems = items[TOP_N]?.value < 0 ? items : items.slice(0, TOP_N)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const total = items.reduce((s: number, p: any) => s + p.value, 0)
+    const { visibleItems, total } = chartTooltip(payload, includeCredits)
+    if (!visibleItems.length) return null
     return (
       <div className="rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-xl ring-1 ring-border">
         <div className="mb-1.5 font-medium text-foreground">{formatPeriod(String(lbl))}</div>
         <div className="flex flex-col gap-1">
-          {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-          {visibleItems.map((p: any) => (
+          {visibleItems.map(p => (
             <div key={p.dataKey} className="flex items-center gap-2">
               <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ background: p.color }} />
               <span
@@ -62,8 +51,6 @@ function makeTooltip(
     )
   }
 }
-
-type Breakdown = 'sessions' | 'models'
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0')
@@ -114,61 +101,12 @@ function GranularLines({
   unit: Unit
 }) {
   const { rows, series, labels } = useMemo(() => {
-    const metadata = breakdown === 'sessions' ? timeline.sessionSeries : timeline.modelSeries
-    const totals = new Map<string, number>()
-    for (const point of timeline.points) {
-      const values = breakdown === 'sessions' ? point.sessions : point.models
-      for (const value of values) {
-        // Rank by magnitude so a later credit cannot erase an earlier charge.
-        // The plotted rows below keep the original signs.
-        const amount = unit === 'tokens' ? value.tokens : Math.abs(value.cost)
-        totals.set(value.seriesId, (totals.get(value.seriesId) ?? 0) + amount)
-      }
-    }
-
-    // The backend already folds its beyond-cap remainder into a "*_other"
-    // series; never give it a top slot or it renders as a second "Other"
-    // line next to our own display_other fold.
-    const isBackendOther = (id: string) => id === 'session_other' || id === 'model_other'
-    const top = [...totals.entries()]
-      .filter(([id, total]) => total > 0 && !isBackendOther(id))
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, TOP_N)
-      .map(([id]) => id)
-    const topSet = new Set(top)
-    const hasOther = [...totals.entries()].some(([id, total]) => total > 0 && !topSet.has(id))
-    const keys = hasOther ? [...top, 'display_other'] : top
-    const metadataById = new Map(metadata.map(item => [item.id, item.label]))
-    const rowData = timeline.points.map((point) => {
-      const row: Record<string, number | string> = { period: point.timestamp }
-      for (const key of keys) row[key] = 0
-      const values = breakdown === 'sessions' ? point.sessions : point.models
-      for (const value of values) {
-        const key = topSet.has(value.seriesId) ? value.seriesId : 'display_other'
-        if (!(key in row)) continue
-        row[key] = (row[key] as number) + (unit === 'tokens' ? value.tokens : value.cost)
-      }
-      return row
-    })
-    const chartSeries: Series[] = keys.map((key, index) => ({
-      key,
-      label: key === 'display_other'
-        ? 'Other'
-        : breakdown === 'models'
-          ? label(metadataById.get(key) ?? key)
-          : metadataById.get(key) ?? key,
+    const { rows, series } = buildGranularChart(timeline, breakdown, unit)
+    const chartSeries = series.map((item, index) => ({
+      key: item.key,
+      label: breakdown === 'models' ? label(item.label) : item.label,
       color: CHART_COLORS[index % CHART_COLORS.length]!,
     }))
-    // Trim LEADING zero-only buckets: the server zero-fills the whole range, so
-    // a flat zero line before the first real value asserts spend that was never
-    // recorded. Trimming by value needs no date comparison, so producer/viewer
-    // timezone skew cannot drop a real first-day bucket, and an all-zero series
-    // trims to nothing, landing in the established empty state. Idle buckets
-    // after the first real value stay: those zeros are true.
-    const firstValueIdx = rowData.findIndex(row =>
-      chartSeries.some(item => hasValue(Number(row[item.key] ?? 0), unit === 'cost')),
-    )
-    const rows = firstValueIdx > 0 ? rowData.slice(firstValueIdx) : firstValueIdx === 0 ? rowData : []
     return {
       rows,
       series: chartSeries,
