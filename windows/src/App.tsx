@@ -4,7 +4,6 @@ import { listen } from '@tauri-apps/api/event'
 
 import type { MenubarPayload } from './lib/payload'
 import type { CurrencyState } from './lib/currency'
-import { headlineEstimatedUSD } from './lib/providerDetails'
 import { USD, formatCurrency, formatTokens, isEstimatedCost, trayBadgeText } from './lib/currency'
 import { PayloadCache, sameSelection, selectionKey, type Selection } from './lib/cache'
 import { relativePast } from './lib/dates'
@@ -16,8 +15,10 @@ import {
 import { formatMessage, t, useI18nRevision } from './lib/i18n'
 import { TRAY_BADGE_SUPPORTED } from './lib/platform'
 import { usageRefreshPlan } from './lib/refresh'
+import { accountRowsFor, detailFor, headlineEstimatedUSD } from './lib/providerDetails'
+import { issuesForSelection } from './lib/accounts'
 import { EMPTY_QUOTA, refreshQuota, refreshQuotaIfDue, subscribeQuota, worstSeverity, type QuotaState } from './lib/quota'
-import { AgentTabStrip, ALL_PROVIDER, providerLabel, providerTabs } from './components/AgentTabStrip'
+import { AgentTabStrip, ALL_PROVIDER, providerLabel, providerTabs, tabFor, tabKey } from './components/AgentTabStrip'
 import type { Provider } from './components/AgentTabStrip'
 import { ModelsSection } from './components/ModelsSection'
 import { InsightPills, INSIGHT_ORDER, isInsightMode, type InsightMode } from './components/InsightPills'
@@ -59,6 +60,7 @@ const TODAY_ALL: Selection = {
   days: [],
   scope: 'local',
   claudeConfigSourceId: null,
+  account: null,
 }
 
 /// What the tray figure is measured over, from the settings window's Period and Scope. The
@@ -71,6 +73,7 @@ function menubarSelection(settings: AppSettings): Selection {
     days: [],
     scope: settings.menubarScope,
     claudeConfigSourceId: null,
+    account: null,
   }
 }
 
@@ -115,6 +118,9 @@ export function App() {
   const [scope, setScope] = useState<Scope>('local')
   const [claudeConfigSourceId, setClaudeConfigSourceId] = useState<string | null>(null)
   const [provider, setProvider] = useState<Provider>(ALL_PROVIDER)
+  // One login or key of `provider`, picked from its account tab. Null is the provider as a
+  // whole, and always null beside All.
+  const [account, setAccount] = useState<string | null>(null)
   const [payload, setPayload] = useState<MenubarPayload | null>(null)
   const [todayPayload, setTodayPayload] = useState<MenubarPayload | null>(null)
   const [currency, setCurrency] = useState<CurrencyState>(USD)
@@ -149,6 +155,7 @@ export function App() {
     days,
     scope: effectiveScope,
     claudeConfigSourceId,
+    account: provider === ALL_PROVIDER ? null : account,
   }
   const selection = useRef(current)
   selection.current = current
@@ -173,6 +180,7 @@ export function App() {
         days: key.days,
         scope: key.scope,
         claudeConfigSource: key.claudeConfigSourceId,
+        account: key.account,
         includeOptimize: opts.includeOptimize,
       })
       // A quiet (no-optimize) refresh must not wipe findings a previous full fetch had.
@@ -330,6 +338,11 @@ export function App() {
       if (cadence.current === 0) return
       refreshAll({ includeOptimize: false, showOverlay: false })
     })
+    // An OpenAI Platform key was added, replaced or removed in the settings window: the
+    // provider's rows and any "needs an admin key" note on screen are from before it.
+    const unlistenPlatform = listen('codeburn://platform-keys-changed', () => {
+      refreshAll({ includeOptimize: false, showOverlay: false })
+    })
     const unlistenBudget = listen<Budgets>('codeburn://budget-changed', event => {
       if (event.payload) setBudgets(event.payload)
     })
@@ -344,6 +357,7 @@ export function App() {
       unlistenShown.then(fn => fn())
       unlistenHidden.then(fn => fn())
       unlistenWake.then(fn => fn())
+      unlistenPlatform.then(fn => fn())
       unlistenBudget.then(fn => fn())
       unlistenCurrency.then(fn => fn())
     }
@@ -577,6 +591,7 @@ export function App() {
     setScope(next)
     if (next === 'combined') {
       setProvider(ALL_PROVIDER)
+      setAccount(null)
       setClaudeConfigSourceId(null)
     }
   }
@@ -585,12 +600,14 @@ export function App() {
     setClaudeConfigSourceId(id)
     if (id !== null) {
       setProvider(ALL_PROVIDER)
+      setAccount(null)
       setScope('local')
     }
   }
 
-  const chooseProvider = (next: Provider) => {
+  const chooseProvider = (next: Provider, nextAccount: string | null = null) => {
     setProvider(next)
+    setAccount(next === ALL_PROVIDER ? null : nextAccount)
     if (next !== ALL_PROVIDER && next !== 'claude') setClaudeConfigSourceId(null)
   }
 
@@ -600,12 +617,47 @@ export function App() {
   }
 
   const tabs = providerTabs(todayPayload)
+  const selectedAccount = provider === ALL_PROVIDER ? null : account
+  // A provider-scoped payload is one provider row, which carries its own account split for
+  // the selected period; one account's payload carries none. Whether the All total leaves it
+  // out is only said on the all-provider row, so that comes from today's tabs.
+  const providerAccounts = provider === ALL_PROVIDER || selectedAccount !== null
+    ? null
+    : accountRowsFor(payload?.current?.providerDetails, provider)
+  const providerExcluded = provider !== ALL_PROVIDER && tabs.some(t => t.id === provider && t.excludedFromTotal)
+  const accountLabel = selectedAccount === null ? null : tabFor(tabs, provider, selectedAccount)?.accountLabel ?? null
+  // Keys whose usage read failed, said on the hero rather than left as a bare $0. The selected
+  // payload's row is this run's word, and omits the list when there is nothing to say; today's
+  // row stands in while it loads. An account tab shows the same issues its tab carries, so a
+  // key with no tab of its own appears on the first one only.
+  const selectedRow = provider === ALL_PROVIDER ? undefined : detailFor(payload, provider)
+  const providerIssues = provider === ALL_PROVIDER
+    ? []
+    : issuesForSelection(
+        selectedRow ? selectedRow.issues ?? [] : undefined,
+        detailFor(todayPayload, provider)?.issues,
+        selectedAccount,
+        tabs.flatMap(t => (t.id === provider && t.account ? [t.account] : [])),
+      )
+
+  // An account tab exists only while today's row splits. When it goes, the view falls back
+  // to the provider's own tab, or to All when the provider has no tab today either. Nothing
+  // is decided before today's payload has answered, since the strip is a placeholder then.
+  const tabSignature = tabs.map(tabKey).join(',')
+  useEffect(() => {
+    if (todayPayload === null || provider === ALL_PROVIDER || account === null) return
+    if (tabFor(tabs, provider, account)) return
+    if (!tabs.some(t => t.id === provider)) setProvider(ALL_PROVIDER)
+    setAccount(null)
+    // The signature is the tab set; the array is a fresh object every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabSignature, todayPayload === null, provider, account])
   // The selector is worth showing only when there is a choice, so the CLI emits the block
   // only past one config. Today's payload is the fallback while the selected key loads.
   const claudeConfigs = payload?.claudeConfigs?.options ?? todayPayload?.claudeConfigs?.options ?? []
-  // The Plan pill is offered exactly when there is one plan to show. All aggregates several
+  // The Plan pill is offered when there is at least one plan to show. All aggregates several
   // providers and so has no plan of its own, as on the mac.
-  const planVisible = planTarget(quota, provider) !== null
+  const planVisible = planTarget(quota, provider, selectedAccount) !== null
   const visibleModes = useMemo(
     () => INSIGHT_ORDER.filter(m => m !== 'plan' || planVisible),
     [planVisible],
@@ -638,7 +690,14 @@ export function App() {
       />
 
       {!cliBlocked && (
-        <AgentTabStrip selected={provider} onSelect={chooseProvider} payload={todayPayload} currency={currency} quota={quota} />
+        <AgentTabStrip
+          selected={provider}
+          selectedAccount={selectedAccount}
+          onSelect={chooseProvider}
+          payload={todayPayload}
+          currency={currency}
+          quota={quota}
+        />
       )}
 
       <div className="main-content">
@@ -655,6 +714,11 @@ export function App() {
               dailyBudget={isTokenMetric ? budgets.tokens : budgets.cost}
               combinedScope={effectiveScope === 'combined'}
               cursorSync={provider === 'grok' ? payload?.cursorSync : undefined}
+              accounts={providerAccounts}
+              excludedFromTotal={providerExcluded}
+              accountLabel={accountLabel}
+              accountId={selectedAccount}
+              issues={providerIssues}
             />
             <PeriodTabs
               selected={period}
@@ -671,7 +735,7 @@ export function App() {
             />
 
             {isFilteredEmpty ? (
-              <EmptyProviderState label={providerLabel(tabs, provider)} period={period} />
+              <EmptyProviderState label={providerLabel(tabs, provider, selectedAccount)} period={period} />
             ) : neverAnyData ? (
               <NoDataState onRefresh={userRefresh} />
             ) : (
@@ -685,6 +749,7 @@ export function App() {
                       payload={payload}
                       currency={currency}
                       provider={provider}
+                      account={selectedAccount}
                       quota={quota}
                       onOpenTerminal={openTerminal}
                       onConnectClaude={connectClaude}

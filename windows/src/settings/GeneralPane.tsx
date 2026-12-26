@@ -11,16 +11,17 @@ import {
 } from '../lib/appSettings'
 import { applyTheme } from '../lib/settings'
 import { TRAY_BADGE_SUPPORTED, homePath } from '../lib/platform'
-import { dockPeriods, summaryFor, type QuotaState } from '../lib/quota'
+import { dockPeriods, type QuotaState } from '../lib/quota'
 import { windowSecondsForLabel } from '../lib/plan'
 import {
   DEFAULT_DOCK_PREFS, DOCK_CLAUDE_PROFILES, DOCK_DETAIL_THEMES, DOCK_GAUGE_SHAPES, DOCK_RESET_TIME_MIN_PERCENT, DOCK_SCALE_MAX, DOCK_SCALE_MIN, DOCK_SCALE_STEP,
-  DOCK_THEMES, canDeselect, dockWindowMode, loadDockPrefs, manageableProviders, onDockPrefsChanged,
-  writeDockPrefs, type DockPrefs, type DockWindowMode,
+  DOCK_THEMES, canDeselect, dockProviderAccounts, dockProviderAvailable, dockWindowMode, loadDockPrefs,
+  manageableProviders, onDockPrefsChanged, writeDockPrefs, type DockPrefs, type DockWindowMode,
 } from '../lib/dockPrefs'
 import {
   addClaudeAccount, cliMessage, loadClaudeAccounts, renameClaudeAccount, subscribeClaudeAccounts, type ClaudeAccount,
 } from '../lib/claudeAccounts'
+import { activeHiddenRings, hiddenRingHint, withoutHiddenRing } from '../lib/ringHide'
 import { ProviderGlyph } from '../providerIcons'
 import { TelemetryNotice } from '../components/TelemetryNotice'
 import {
@@ -333,17 +334,14 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
     void writeDockPrefs(patch).then(setPrefs)
   }
 
-  const isConnected = (id: string) => {
-    const summary = summaryFor(quota, id)
-    return summary !== null && (summary.connection === 'connected' || summary.connection === 'stale')
-  }
+  const isConnected = (id: string) => !quota.retrying && dockProviderAvailable(quota, id)
   const nameOf = (id: string) => quota.providers.find(p => p.id === id)?.name ?? id
 
   const periodsFor = (id: string) => {
     const pair = dockPeriods(quota.providers.find(p => p.id === id)?.windows ?? [])
-    if (pair || id !== 'claude') return pair
-    for (const profile of quota.claudeProfiles) {
-      const periods = dockPeriods(profile.windows ?? [])
+    if (pair) return pair
+    for (const account of dockProviderAccounts(quota, id)) {
+      const periods = dockPeriods(account.windows ?? [])
       if (periods) return periods
     }
     return null
@@ -505,8 +503,24 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
           }
         />
       )}
+      {activeHiddenRings(prefs.hiddenRings, Date.now()).map(ring => (
+        <Row
+          key={ring.id}
+          label={ring.label}
+          hint={hiddenRingHint(ring)}
+          control={
+            <button
+              type="button"
+              className="btn"
+              onClick={() => apply({ hiddenRings: withoutHiddenRing(prefs.hiddenRings, ring.id) })}
+            >
+              Show
+            </button>
+          }
+        />
+      ))}
       {manageable.length === 0 ? (
-        <Note>Connect a provider from its page in the sidebar to make it available here.</Note>
+        <Note>A provider shows up here once CodeBurn can read a login for it.</Note>
       ) : (
         manageable.map(id => {
           const on = prefs.providers.length > 0 ? prefs.providers.includes(id) : isConnected(id)

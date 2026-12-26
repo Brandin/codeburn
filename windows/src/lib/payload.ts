@@ -41,18 +41,7 @@ export type MenubarPayload = {
     /// Absent on older CLI payloads; absent or empty -> the Models footnote hides.
     unpricedModels?: Array<{ model: string; calls: number; tokens: number }>
     providers: Record<string, number>
-    providerDetails?: Array<{
-      id: string
-      label: string
-      cost: number
-      calls?: number
-      hasUsage?: boolean
-      /// The CLI reports this spend separately from the headline total.
-      excludedFromTotal?: boolean
-      sessions?: number
-      sessionCountBasis?: 'identity' | 'partial'
-      estimatedCostUSD?: number
-    }>
+    providerDetails?: ProviderDetail[]
   }
   optimize: {
     findingCount: number
@@ -69,6 +58,53 @@ export type MenubarPayload = {
   /// Cursor's usage sync from cursor.com. Absent on older CLIs and whenever Cursor is not
   /// on this machine. `error` is one of a few fixed messages, never server text.
   cursorSync?: CursorSyncStatus
+}
+
+export type ProviderDetail = {
+  id: string
+  label: string
+  cost: number
+  calls?: number
+  hasUsage?: boolean
+  /// Present (and always `true`) only on a provider the headline deliberately leaves out:
+  /// daily aggregates the local tools may already report (Vercel AI Gateway, OpenAI
+  /// Platform). The row carries its real `cost`, which is never part of `current.cost`.
+  excludedFromTotal?: boolean
+  sessions?: number
+  sessionCountBasis?: 'identity' | 'partial'
+  estimatedCostUSD?: number
+  /// The row split by the login or key each call was billed to (Codex Personal / Business,
+  /// one OpenAI Platform admin key each). Present only when at least two accounts besides
+  /// `unattributed` are named; the rows sum to this row, default login first, `other` and
+  /// `unattributed` last.
+  accounts?: ProviderAccountRow[]
+  /// OpenAI Platform only: the keys whose usage read failed in this run, so a $0 row can say
+  /// why rather than read as no spend. `message` is already human text.
+  issues?: ProviderIssue[]
+}
+
+export type ProviderIssue = {
+  accountId: string
+  label: string
+  kind: 'accessDenied' | 'unreachable'
+  message: string
+}
+
+/// ProviderAccountRow in src/provider-accounts.ts. Ids are resolved ones (`personal`,
+/// `business`, ...), never the raw account keys the CLI's caches hold. USD like every
+/// other payload cost; `sessions` is a count for the period, not a share.
+export type ProviderAccountRow = {
+  id: string
+  label: string
+  plan?: string
+  cost: number
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  sessions: number
+  estimatedCostUSD?: number
 }
 
 export type CursorSyncStatus = {

@@ -37,6 +37,11 @@
   --menu-bg: rgba(252, 250, 247, 0.98);
   --menu-shadow: 0 8px 28px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.10);
   --icon-contrast: #FFFFFF;
+  /* An account's letter badge on a provider glyph: a dark chip in both themes, with an
+     edge that only the dark theme needs to keep it off the surface behind it. */
+  --acct-badge-bg: #1C1816;
+  --acct-badge-fg: rgba(255, 255, 255, 0.94);
+  --acct-badge-edge: transparent;
   --danger: #C83F2C;
   /* Routing waste, from the mac OptimizeInsight purple. */
   --routing-ink: #8944AB;
@@ -120,6 +125,9 @@
     --routing-ink: #BF5AF2;
     --update-ink: #0A84FF;
     --icon-contrast: #1C1816;
+    --acct-badge-bg: #0D0B0A;
+    --acct-badge-fg: rgba(255, 255, 255, 0.92);
+    --acct-badge-edge: rgba(255, 255, 255, 0.22);
     color-scheme: dark;
   }
 }
@@ -163,6 +171,9 @@
   --routing-ink: #BF5AF2;
   --update-ink: #0A84FF;
   --icon-contrast: #1C1816;
+  --acct-badge-bg: #0D0B0A;
+  --acct-badge-fg: rgba(255, 255, 255, 0.92);
+  --acct-badge-edge: rgba(255, 255, 255, 0.22);
   color-scheme: dark;
 }
 
@@ -452,6 +463,56 @@ code { font-family: var(--font-mono); }
 .tab-quota-fill.is-warning { background: var(--sev-warning); }
 .tab-quota-fill.is-critical { background: var(--sev-critical); }
 .tab-quota-fill.is-danger { background: var(--sev-danger); }
+
+/* One tab per login or key of a split provider: the glyph and its letter badge stand in for
+   the name, which the tooltip and the aria-label carry. The extra right padding is the
+   badge's overhang, so it never touches the cost beside it. */
+.tab-chip-account { align-items: center; gap: 9px; }
+.tab-account .acct-badge { --acct-badge-ring: var(--surface); }
+.tab-account.tab-active .acct-badge { --acct-badge-ring: var(--brand-accent); }
+/* A split provider picked as a whole, before its tab was split: every one of its account
+   tabs is outlined, since none of them alone is what is on screen. */
+.tab-group-active { box-shadow: inset 0 0 0 1px var(--brand-accent); color: var(--label); }
+/* A key whose usage could not be read: said on the tab rather than left as a bare $0. */
+.tab-issue { display: inline-flex; color: var(--sev-critical-ink); }
+.tab-active .tab-issue { color: #fff; }
+
+/* ---- account badge --------------------------------------------------------------- */
+
+/* T3 Code's model-picker badge: the account's letter in a small rounded chip hung off the
+   glyph's bottom-right corner, cut out of whatever the glyph sits on by a ring of that
+   surface's colour (--acct-badge-ring). Sizes arrive inline from BadgedGlyph, scaled from
+   the glyph, so the chip reads the same at a tab's 14 px as on the dock's largest ring. */
+.acct-glyph {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  line-height: 0;
+}
+.acct-badge {
+  position: absolute;
+  right: calc(var(--acct-glyph) * -0.3);
+  bottom: calc(var(--acct-glyph) * -0.24);
+  min-width: var(--acct-badge-h);
+  height: var(--acct-badge-h);
+  padding: 0 2px;
+  border-radius: calc(var(--acct-badge-h) * 0.36);
+  background: var(--acct-badge-bg);
+  color: var(--acct-badge-fg);
+  box-shadow:
+    0 0 0 1.5px var(--acct-badge-ring, var(--surface)),
+    inset 0 0 0 0.5px var(--acct-badge-edge);
+  font-family: var(--font-sans);
+  font-size: var(--acct-badge-font);
+  font-weight: 700;
+  line-height: var(--acct-badge-h);
+  letter-spacing: 0;
+  text-align: center;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.acct-badge.is-wide { right: calc(var(--acct-glyph) * -0.45); letter-spacing: -0.2px; }
 
 /* ---- quota hover card ------------------------------------------------------------ */
 
@@ -862,6 +923,28 @@ code { font-family: var(--font-mono); }
 }
 .device-cost { font-size: 10.5px; color: var(--label-2); font-variant-numeric: tabular-nums; }
 .device-tokens { font-size: 10px; color: var(--label-3); font-variant-numeric: tabular-nums; }
+
+/* The device rows' type, without the status dot: an account has no reachability to show. */
+.account-breakdown { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; }
+.account-row { display: flex; align-items: baseline; gap: 6px; }
+.account-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--label);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.account-cost { font-size: 10.5px; color: var(--label-2); font-variant-numeric: tabular-nums; }
+.account-meta {
+  min-width: 52px;
+  font-size: 10px;
+  color: var(--label-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---- insight area -------------------------------------------------------------- */
 
@@ -2137,7 +2220,7 @@ code { font-family: var(--font-mono); }
 .stg-row-label { font-size: 12px; font-weight: 500; color: var(--label); }
 .stg-row-hint { margin-top: 1px; font-size: 10.5px; line-height: 1.35; color: var(--label-2); }
 .stg-row-control { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
-.stg-row-stacked .stg-row-control { justify-content: flex-start; }
+.stg-row-stacked .stg-row-control { justify-content: flex-start; flex-wrap: wrap; }
 .stg-note {
   padding: 8px 12px;
   font-size: 10.5px;
@@ -2146,6 +2229,11 @@ code { font-family: var(--font-mono); }
   border-bottom: 1px solid var(--separator-soft);
 }
 .stg-error { color: var(--danger); }
+.stg-warn { color: var(--sev-critical-ink); }
+.stg-ok { color: var(--sev-normal-ink); }
+/* A small caption beside a field inside a row's controls (a balance entry's two dates). */
+.stg-inline-field { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--label-2); }
+.stg-date { min-width: 0; width: 128px; color-scheme: inherit; }
 
 /* 18 px on a 26 px pitch: the popover's own swatches are 12 px and easy to miss. */
 .stg-swatches { display: flex; gap: 8px; }

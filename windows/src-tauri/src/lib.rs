@@ -11,6 +11,7 @@ mod taskbar;
 mod fx;
 mod glance;
 mod i18n;
+mod mission_control;
 mod plan;
 mod quota_crossing;
 mod quota_pace;
@@ -290,6 +291,7 @@ pub fn run() {
             commands::launch_at_login,
             commands::set_launch_at_login,
             commands::dock_quota,
+            mission_control::publish_mission_capacity,
             commands::dock_set_layout,
             commands::dock_set_preferred,
             commands::dock_context_menu,
@@ -318,6 +320,12 @@ pub fn run() {
             commands::set_daily_budget,
             commands::provider_key_providers,
             commands::set_provider_key,
+            commands::platform_key_list,
+            commands::platform_key_set,
+            commands::platform_key_remove,
+            commands::platform_balance_list,
+            commands::platform_balance_set,
+            commands::platform_balance_remove,
             commands::usage_refresh_plan,
             commands::check_updates,
             commands::download_update,
@@ -982,6 +990,48 @@ fn position_popover(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
     let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
+/// The one quota answer the popover and the dock share, and the generation of key and
+/// balance changes it was asked under. A change bumps the generation and drops the answer,
+/// and an answer is kept only if no change landed while its run was out: a run that started
+/// before a new key was saved would otherwise put its pre-change answer back, and the
+/// window that queued behind it would be handed that.
+struct QuotaCoalesce<T> {
+    generation: u64,
+    answer: Option<(T, bool, std::time::Instant)>,
+}
+
+impl<T: Clone> QuotaCoalesce<T> {
+    const fn new() -> Self {
+        Self { generation: 0, answer: None }
+    }
+
+    /// The kept answer, while it is younger than `window` and was asked in the same profiles
+    /// mode: a combined answer cannot serve a rail just switched to separate rings.
+    fn fresh(&self, separate: bool, window: std::time::Duration) -> Option<T> {
+        let (answer, kept_separate, taken) = self.answer.as_ref()?;
+        (taken.elapsed() < window && *kept_separate == separate).then(|| answer.clone())
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Keeps `answer` and says true when nothing changed since `generation` was read; false
+    /// means the run predates a change, and its answer must be neither kept nor served.
+    fn store(&mut self, generation: u64, answer: T, separate: bool) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.answer = Some((answer, separate, std::time::Instant::now()));
+        true
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.answer = None;
+    }
+}
+
 mod commands {
     use super::{AppState, POPOVER_LABEL};
     use serde_json::Value;
@@ -998,6 +1048,7 @@ mod commands {
         days: Vec<String>,
         scope: String,
         claude_config_source: Option<String>,
+        account: Option<String>,
         include_optimize: bool,
         state: State<'_, AppState>,
     ) -> Result<Value, String> {
@@ -1009,6 +1060,7 @@ mod commands {
                 &days,
                 &scope,
                 claude_config_source.as_deref(),
+                account.as_deref(),
                 include_optimize,
             )
             .await
@@ -1018,8 +1070,8 @@ mod commands {
         crate::usage_guard::record_success();
         // The dock draws part of this answer and has no way of its own to ask for it. Only a
         // glance that actually moved is broadcast, so a poll that found the same sessions and
-        // the same totals costs the dock no render.
-        let is_today = crate::glance::is_today_key(&period, &provider, &days, &scope);
+        // the same totals costs the dock no render. One login's payload is never today's.
+        let is_today = account.is_none() && crate::glance::is_today_key(&period, &provider, &days, &scope);
         if let Some(glance) = state.glance.record(&payload, is_today) {
             let _ = app.emit("codeburn://glance", &glance);
         }
@@ -1282,14 +1334,12 @@ mod commands {
     /// Retry a reader presses is still a live answer. It is keyed on the profiles mode,
     /// because a combined answer cannot serve a rail just switched to separate rings.
     const QUOTA_COALESCE: std::time::Duration = std::time::Duration::from_secs(10);
-    static QUOTA_CACHE: std::sync::Mutex<Option<(crate::cli::DockQuota, bool, std::time::Instant)>> =
-        std::sync::Mutex::new(None);
+    static QUOTA_CACHE: std::sync::Mutex<super::QuotaCoalesce<crate::cli::DockQuota>> =
+        std::sync::Mutex::new(super::QuotaCoalesce::new());
     static QUOTA_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn cached_quota(separate: bool) -> Option<crate::cli::DockQuota> {
-        let guard = QUOTA_CACHE.lock().ok()?;
-        let (answer, cached_separate, taken) = guard.as_ref()?;
-        (taken.elapsed() < QUOTA_COALESCE && *cached_separate == separate).then(|| answer.clone())
+        QUOTA_CACHE.lock().ok()?.fresh(separate, QUOTA_COALESCE)
     }
 
     #[tauri::command]
@@ -1300,19 +1350,28 @@ mod commands {
             return Ok(fresh);
         }
         let _gate = QUOTA_GATE.lock().await;
-        // The run we queued behind has just answered; that answer is this one.
-        if let Some(fresh) = cached_quota(separate) {
-            return Ok(fresh);
+        loop {
+            // The run we queued behind has just answered; that answer is this one.
+            if let Some(fresh) = cached_quota(separate) {
+                return Ok(fresh);
+            }
+            let generation = QUOTA_CACHE.lock().map(|cache| cache.generation()).unwrap_or(0);
+            let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+            let mut answer = cli.fetch_quota(separate).await;
+            if let crate::cli::DockQuota::Ready { providers, .. } = &mut answer {
+                crate::quota_crossing::observe(&app, providers);
+            }
+            let kept = QUOTA_CACHE
+                .lock()
+                .map(|mut cache| cache.store(generation, answer.clone(), separate))
+                .unwrap_or(true);
+            // A key or balance changed while this run was out, so its answer is from before
+            // the change. The window that asked would keep it until the next cadence (its own
+            // refresh joins the request already in flight), so the CLI is asked again instead.
+            if kept {
+                return Ok(answer);
+            }
         }
-        let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
-        let mut answer = cli.fetch_quota(separate).await;
-        if let crate::cli::DockQuota::Ready { providers, .. } = &mut answer {
-            crate::quota_crossing::observe(&app, providers);
-        }
-        if let Ok(mut guard) = QUOTA_CACHE.lock() {
-            *guard = Some((answer.clone(), separate, std::time::Instant::now()));
-        }
-        Ok(answer)
     }
 
     /// The page only knows its row count, hover state and the bubble's measured height; the
@@ -1592,6 +1651,138 @@ mod commands {
         Ok(crate::settings::stored_key_providers())
     }
 
+    // OpenAI Platform admin keys and balance anchors ---------------------------------------
+    //
+    // The CLI owns both stores (its encrypted key store and config.json), so the tray, the
+    // desktop app and a terminal all see the same keys. Every command here is a `codeburn
+    // platform-key` / `platform-balance` run with an argv built from checked fields only.
+
+    /// A key or balance just changed, so the coalesced quota answer is out of date and every
+    /// window's quota store and usage view should ask again.
+    fn platform_changed(app: &AppHandle) {
+        if let Ok(mut cache) = QUOTA_CACHE.lock() {
+            cache.invalidate();
+        }
+        let _ = app.emit("codeburn://platform-keys-changed", ());
+    }
+
+    /// Labels, kinds, sources and hashes; never a key. Nothing is decrypted to answer this.
+    #[tauri::command]
+    pub async fn platform_key_list(state: State<'_, AppState>) -> Result<Value, String> {
+        let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+        cli.platform_json(&crate::cli::PLATFORM_KEY_LIST_ARGS).await
+    }
+
+    /// The key travels on the child's stdin and nowhere else: not the argv, not the
+    /// environment, not a log line or an error. The buffer it arrived in is wiped as soon as
+    /// the run is over, whichever way it went.
+    #[tauri::command]
+    pub async fn platform_key_set(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        label: String,
+        key: String,
+    ) -> Result<crate::cli::PlatformOutcome, String> {
+        let mut secret = key.into_bytes();
+        let outcome = async {
+            let args = crate::cli::platform_key_set_args(&label).map_err(|e| e.to_string())?;
+            let trimmed = secret.trim_ascii();
+            if trimmed.is_empty() {
+                return Err("Paste a key first.".to_string());
+            }
+            // One line is all the CLI reads; a pasted newline or control character would
+            // either cut the key short or smuggle a second line in.
+            if trimmed.len() > 1024 || trimmed.iter().any(|b| b.is_ascii_control()) {
+                return Err("A key is a single line of text.".to_string());
+            }
+            let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+            cli.platform_run(&args, Some(trimmed)).await
+        }
+        .await;
+        crate::cli::wipe(&mut secret);
+        drop(secret);
+        if outcome.is_ok() {
+            platform_changed(&app);
+        }
+        outcome
+    }
+
+    /// Absent is not an error: the CLI exits 0 either way. `id` is the listed key's id, as
+    /// for both balance commands below.
+    #[tauri::command]
+    pub async fn platform_key_remove(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        id: String,
+    ) -> Result<crate::cli::PlatformOutcome, String> {
+        let args = crate::cli::platform_key_remove_args(&id).map_err(|e| e.to_string())?;
+        let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+        let outcome = cli.platform_run(&args, None).await?;
+        platform_changed(&app);
+        Ok(outcome)
+    }
+
+    #[tauri::command]
+    pub async fn platform_balance_list(state: State<'_, AppState>) -> Result<Value, String> {
+        let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+        cli.platform_json(&crate::cli::PLATFORM_BALANCE_LIST_ARGS).await
+    }
+
+    /// The amount may arrive as the typed string or as a number; either way the argv carries
+    /// the string the validator passed.
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    pub enum Amount {
+        Text(String),
+        Number(f64),
+    }
+
+    impl Amount {
+        fn text(&self) -> String {
+            match self {
+                Amount::Text(text) => text.trim().to_string(),
+                Amount::Number(n) if n.is_finite() && *n >= 0.0 => {
+                    let fixed = format!("{n:.6}");
+                    fixed.trim_end_matches('0').trim_end_matches('.').to_string()
+                }
+                Amount::Number(_) => String::new(),
+            }
+        }
+    }
+
+    #[tauri::command]
+    pub async fn platform_balance_set(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        id: String,
+        amount: Amount,
+        as_of: Option<String>,
+        expires: Option<String>,
+    ) -> Result<crate::cli::PlatformOutcome, String> {
+        // An empty date field is "not given", which is what lets the CLI default as-of to today.
+        let blank = |value: Option<String>| value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let (as_of, expires) = (blank(as_of), blank(expires));
+        let args = crate::cli::platform_balance_set_args(&id, &amount.text(), as_of.as_deref(), expires.as_deref())
+            .map_err(|e| e.to_string())?;
+        let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+        let outcome = cli.platform_run(&args, None).await?;
+        platform_changed(&app);
+        Ok(outcome)
+    }
+
+    #[tauri::command]
+    pub async fn platform_balance_remove(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        id: String,
+    ) -> Result<crate::cli::PlatformOutcome, String> {
+        let args = crate::cli::platform_balance_remove_args(&id).map_err(|e| e.to_string())?;
+        let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
+        let outcome = cli.platform_run(&args, None).await?;
+        platform_changed(&app);
+        Ok(outcome)
+    }
+
     /// How long the page's background usage loop should wait before its next tick, and what
     /// the machine is running on. Asked once per tick rather than worked out in the page:
     /// the power state is a Win32 read, and it changes under a loop already armed.
@@ -1672,7 +1863,38 @@ mod commands {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_second_launch, SecondLaunch};
+    use super::{parse_second_launch, QuotaCoalesce, SecondLaunch};
+    use std::time::Duration;
+
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_quota_answer_is_shared_within_its_window_and_profiles_mode() {
+        let mut cache = QuotaCoalesce::new();
+        assert_eq!(cache.fresh(false, WINDOW), None::<&str>);
+        let generation = cache.generation();
+        assert!(cache.store(generation, "answer", false));
+        assert_eq!(cache.fresh(false, WINDOW), Some("answer"));
+        assert_eq!(cache.fresh(true, WINDOW), None);
+        assert_eq!(cache.fresh(false, Duration::ZERO), None);
+    }
+
+    /// A run already out when a key was saved must not put its answer back: the window that
+    /// queued behind it would be handed the pre-change answer.
+    #[test]
+    fn a_run_that_started_before_a_key_change_is_not_kept() {
+        let mut cache = QuotaCoalesce::new();
+        let before = cache.generation();
+        assert!(cache.store(before, "old", false));
+        cache.invalidate();
+        assert_eq!(cache.fresh(false, WINDOW), None);
+        assert!(!cache.store(before, "stale", false));
+        assert_eq!(cache.fresh(false, WINDOW), None);
+        let after = cache.generation();
+        assert_ne!(after, before);
+        assert!(cache.store(after, "new", false));
+        assert_eq!(cache.fresh(false, WINDOW), Some("new"));
+    }
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()

@@ -7,6 +7,10 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import { OPENAI_PLATFORM_ID } from './openaiPlatform'
+import type { QuotaState } from './quota'
+import { parseHiddenRings, type HiddenRing } from './ringHide'
+
 export type DockTheme = 'graphite' | 'glass'
 export type DockGaugeShape = 'circle' | 'squircle'
 export type DockWindowMode = 'billing' | 'burst' | 'both'
@@ -73,6 +77,8 @@ export type DockPrefs = {
   /// Periods are shared by all profiles of a provider.
   glanceWindows: Partial<Record<string, DockWindowMode>>
   percentMode: DockPercentMode
+  /// Rings the user hid from the rail, each with when it comes back.
+  hiddenRings: HiddenRing[]
 }
 
 export const DEFAULT_DOCK_PREFS: DockPrefs = {
@@ -89,6 +95,7 @@ export const DEFAULT_DOCK_PREFS: DockPrefs = {
   showResetTime: false,
   glanceWindows: {},
   percentMode: 'used',
+  hiddenRings: [],
 }
 
 // Preserve the compact dual rings when upgrading from a build without period controls.
@@ -119,6 +126,7 @@ export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
     showResetTime: raw.showResetTime === true,
     glanceWindows: parsePeriods(raw.glanceWindows),
     percentMode: raw.percentMode === 'remaining' ? 'remaining' : 'used',
+    hiddenRings: parseHiddenRings(raw.hiddenRings),
   }
 }
 
@@ -227,6 +235,23 @@ export function autoSeed(prefs: DockPrefs, connected: string[], known?: string[]
   return { providers: desired, preferred }
 }
 
+/// The main row may only describe the first login. Keep the other logins available
+/// for provider selection and look up quota periods within one account at a time.
+export function dockProviderAccounts(quota: QuotaState, id: string) {
+  switch (id) {
+    case 'claude': return quota.claudeProfiles
+    case 'codex': return quota.codexAccounts
+    case 'grok': return quota.grokBuildAccounts
+    case OPENAI_PLATFORM_ID: return quota.platformAccounts
+    default: return []
+  }
+}
+
+export function dockProviderAvailable(quota: QuotaState, id: string): boolean {
+  return quota.providers.some(provider => provider.id === id && provider.available)
+    || dockProviderAccounts(quota, id).some(account => account.available)
+}
+
 /// CapacityDockProviderSelection.canDeselect: the rail must never end up with nothing to
 /// show, so the last connected provider in the set stays switched on.
 export function canDeselect(id: string, selected: string[], isConnected: (id: string) => boolean): boolean {
@@ -239,4 +264,23 @@ export function canDeselect(id: string, selected: string[], isConnected: (id: st
 /// already in the set, so a provider whose connection later fails can still be removed.
 export function manageableProviders(all: string[], selected: string[], isConnected: (id: string) => boolean): string[] {
   return all.filter(id => selected.includes(id) || isConnected(id))
+}
+
+/// A read that failed because the network blipped, not because the login is gone.
+/// These strings are the CLI's own (`src/quota/index.ts`).
+const RAIL_BLIP_ERRORS = new Set(['Timed out.', 'Temporarily unavailable.'])
+
+/// Whether a Capacity Dock ring, or a settings sidebar row, should be drawn.
+/// A live login stays even when it has been idle today. A second Codex login or an extra
+/// OpenAI Platform key stays so a failed read of that account is still a dashed ring.
+/// A timeout stays. A provider with no login, or one that refused the login, stays only
+/// while it is actually in use.
+export function showOnRail(row: {
+  available: boolean
+  error?: string
+  keepWhenUnread?: boolean
+  inUse?: boolean
+}): boolean {
+  if (row.available || row.keepWhenUnread || row.inUse) return true
+  return row.error !== undefined && RAIL_BLIP_ERRORS.has(row.error)
 }
