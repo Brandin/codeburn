@@ -1547,7 +1547,8 @@ function validateCall(c: unknown): c is CachedCall {
     && (o['platformAliases'] === undefined || (Array.isArray(o['platformAliases']) && o['platformAliases'].every(id => callAccountKey(id) !== undefined)))
     && (o['platformCostsOnly'] === undefined || o['platformCostsOnly'] === true)
     && (o['platformCharges'] === undefined || (Array.isArray(o['platformCharges']) && o['platformCharges'].every(c =>
-      c && typeof c.model === 'string' && isNum(c.cost) && (c.source === 'token' || c.source === 'other'))))
+      c && typeof c.model === 'string' && isNum(c.cost) && (c.source === 'token' || c.source === 'other')
+      && (c.settled === undefined || (c.source === 'token' && c.settled === true)))))
     && isOptionalString(o['effort'])
     && validateUsage(o['usage'])
 }

@@ -105,7 +105,7 @@ export type OpenAIPlatformRow = {
   // token bill landed without a line for it). 'estimated': the bill has not
   // reached this day, so the usage tokens were priced locally.
   costSource: 'billed' | 'estimated'
-  /** Original lines for this row until the day's token bill settles. */
+  /** Original lines on billed rows. Empty for Usage covered by settlement alone. */
   charges?: PlatformCharge[]
   /** Costs answered for this day, but Usage supplied no rows for it. */
   costsOnly?: true
@@ -641,12 +641,14 @@ export function buildOpenAIPlatformRows(
   for (const day of days) {
     const dayUsage = usageByDay.get(day)
     const dayCosts = costByDay.get(day) ?? []
-    const settled = billSettled(day, nowMs) && dayCosts.some(c => c.source === 'token')
-    const prices = joinPlatformPrices(dayCosts, dayUsage ?? new Map<string, UsageTotals>(),
-      (model, usage) => settled ? 0 : estimateCost(model, day, usage))
+    if (billSettled(day, nowMs)) {
+      for (const charge of dayCosts) if (charge.source === 'token') charge.settled = true
+    }
+    const { prices } = joinPlatformPrices(dayCosts, dayUsage ?? new Map<string, UsageTotals>(),
+      (model, usage) => estimateCost(model, day, usage))
     for (const model of [...prices.keys()].sort()) {
       const usage = dayUsage?.get(model)
-      const { charges, cost } = prices.get(model)!
+      const { charges, cost, estimated } = prices.get(model)!
       const tokens = usage
         ? usage.inputTokens + usage.outputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens
         : 0
@@ -662,8 +664,8 @@ export function buildOpenAIPlatformRows(
         cacheCreationInputTokens: usage?.cacheCreationInputTokens ?? 0,
         requestCount: usage?.requestCount ?? 0,
         costUSD: cost,
-        costSource: charges.length || settled ? 'billed' : 'estimated',
-        ...(charges.length && !settled ? { charges } : {}),
+        costSource: estimated ? 'estimated' : 'billed',
+        ...(!estimated ? { charges } : {}),
         ...(!dayUsage ? { costsOnly: true as const } : {}),
       })
     }

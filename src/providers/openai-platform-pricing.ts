@@ -22,36 +22,40 @@ export type PlatformCharge = {
   model: string
   cost: number
   source: 'token' | 'other'
+  // Coverage belongs to the bill we received. An outage cannot settle a
+  // partial bill, and a replacement storage line cannot inherit coverage.
+  settled?: true
 }
 
-// Only legacy estimate-only days lack the raw model id.
-export type PlatformPrice = { row: string } & (PlatformCharge | {
+// Older caches lack the UTC bucket. Legacy estimate-only days can also
+// lack the raw model id.
+export type PlatformPrice = { row: string; utcDay?: string } & (PlatformCharge | {
   model: string | null
   cost: number
   source: 'estimated'
 })
 
-/** Match Costs against actual Usage only. Keep the original lines even
- * when several resolve to one model, since later Usage can split them. */
+/** Match one UTC bucket against actual Usage only. Keep the original lines
+ * even when several resolve to one model, since later Usage can split them. */
 export function joinPlatformPrices<T>(
   charges: PlatformCharge[], usage: ReadonlyMap<string, T>, estimate: (model: string, data: T) => number,
 ) {
-  const prices = new Map<string, { cost: number; charges: PlatformCharge[] }>()
+  const settled = charges.some(c => c.source === 'token' && c.settled)
+  const prices = new Map<string, { cost: number; charges: PlatformCharge[]; estimated: boolean }>()
   for (const charge of charges) {
     const model = charge.source === 'token' ? matchUsageModel(charge.model, usage) ?? charge.model : charge.model
-    const price = prices.get(model) ?? { cost: 0, charges: [] }
+    const price = prices.get(model) ?? { cost: 0, charges: [], estimated: false }
     price.charges.push(charge)
     price.cost += charge.cost
     prices.set(model, price)
   }
   for (const [model, data] of usage) {
-    if (!prices.has(model)) prices.set(model, { cost: estimate(model, data), charges: [] })
+    if (!prices.has(model)) prices.set(model, { cost: settled ? 0 : estimate(model, data), charges: [], estimated: !settled })
   }
-  return prices
+  return { prices, settled }
 }
 
-/** Reprice a cached day before folding raw model ids into report rows. */
-export function platformRowCosts(prices: PlatformPrice[]) {
+function bucketCosts(prices: PlatformPrice[]) {
   const rows = new Map<string, string>()
   const charges: PlatformCharge[] = []
   const usage = new Map<string, number>()
@@ -60,13 +64,28 @@ export function platformRowCosts(prices: PlatformPrice[]) {
     if (p.source !== 'estimated') charges.push(p)
     else if (p.model !== null) usage.set(p.model, p.cost)
   }
-  const joined = joinPlatformPrices(charges, usage, (_, cost) => cost)
-  const costs = [...joined].map(([model, { cost, charges }]) => ({
-    row: rows.get(model)!, cost, estimated: !charges.length,
+  const { prices: joined, settled } = joinPlatformPrices(charges, usage, (_, cost) => cost)
+  const costs = [...joined].map(([model, { cost, estimated }]) => ({
+    row: rows.get(model)!, cost, estimated,
   }))
+  if (settled) return costs
   // Legacy estimates only have a report row to match against.
   for (const p of prices) {
     if (p.model === null && !costs.some(c => c.row === p.row)) costs.push({ row: p.row, cost: p.cost, estimated: true })
   }
   return costs
+}
+
+/** Reprice before folding model ids or UTC buckets into local report rows. */
+export function platformRowCosts(prices: PlatformPrice[]) {
+  const buckets = new Map<string, PlatformPrice[]>()
+  for (const price of prices) {
+    // Keep matching legacy bills against newer Usage (or vice versa).
+    // Splitting undated lines off would double count them.
+    if (!price.utcDay) return bucketCosts(prices)
+    const bucket = buckets.get(price.utcDay) ?? []
+    bucket.push(price)
+    buckets.set(price.utcDay, bucket)
+  }
+  return [...buckets.values()].flatMap(bucketCosts)
 }

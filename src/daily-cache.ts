@@ -716,8 +716,8 @@ export type AccountDaySlice = {
   cacheWriteTokens: number
   /// Platform usage answered for this key, but no billed row did.
   estimateOnly?: true
-  /// Until a token bill settles, store original charges and all Usage
-  /// estimates independently. Only uncovered estimates count toward cost.
+  /// Keep charges and recoverable Usage estimates by UTC bucket, even
+  /// after settlement. Only uncovered estimates count toward cost.
   platformPrices?: PlatformPrice[]
   /// Evidence from the current Platform fetch only. Reloading a daily
   /// cache must not treat a past alias match as proof on a later refresh.
@@ -911,9 +911,13 @@ function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undef
     if (a.estimateOnly === true) clean.estimateOnly = true
     if (Array.isArray(a.platformPrices) && a.platformPrices.length && a.platformPrices.every(p =>
       isRecord(p) && typeof p.row === 'string' && Number.isFinite(p.cost)
+      && (p.utcDay === undefined || (typeof p.utcDay === 'string' && DATE_KEY_RE.test(p.utcDay)))
+      && (p.settled === undefined || (p.source === 'token' && p.settled === true))
       && (p.source === 'token' || p.source === 'other' || p.source === 'estimated')
       && (typeof p.model === 'string' || (p.model === null && p.source === 'estimated')))) {
-      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source }) => ({ model, row, cost, source }))
+      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source, utcDay, settled }) => ({
+        model, row, cost, source, ...(utcDay ? { utcDay } : {}), ...(settled ? { settled } : {}),
+      }))
     }
     if (isRecord(a.models)) clean.models = sanitizeModels(a.models)
     if (isRecord(a.categories)) clean.categories = sanitizeCategories(a.categories)
@@ -1888,9 +1892,8 @@ function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice)
   const merged = { ...usage, cost: bill.cost, platformAliases: current.platformAliases }
   delete merged.estimateOnly
   delete merged.platformPrices
-  // A settled token bill covers even renamed models. Keep that conservative
-  // behavior for old bills too. Only an explicitly partial bill can be
-  // combined with estimates, and only from the chosen Usage response.
+  // Only rejoin a bill with known coverage. Older bills without the
+  // original lines still conservatively cover all Usage.
   let charges = bill.models
   const confirmed = bill.platformPrices?.filter(p => p.source !== 'estimated')
   if (confirmed?.length) {

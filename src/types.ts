@@ -230,7 +230,7 @@ export type ParsedApiCall = {
   platformAliases?: string[]
   platformCostsOnly?: true
   platformCharges?: PlatformCharge[]
-  /// What the usage would cost without its current partial bill.
+  /// What the usage would cost without its current bill.
   platformUsageEstimate?: number
   /// Reasoning effort the provider recorded for this call (see
   /// ParsedProviderCall.effort). Display metadata only; absent means the

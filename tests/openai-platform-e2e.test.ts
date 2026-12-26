@@ -7,8 +7,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { getDateRange } from '../src/cli-date.js'
 import { setIncludeOpenAIPlatformInTotals } from '../src/config.js'
-import { loadDailyCache, saveDailyCache } from '../src/daily-cache.js'
-import { loadPricing } from '../src/models.js'
+import { loadDailyCache, platformPeriodPrices, saveDailyCache } from '../src/daily-cache.js'
+import { aggregateProjectsIntoDays } from '../src/day-aggregator.js'
+import { loadPricing, setLocalModelSavings } from '../src/models.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
 import { clearOpenAIPlatformState } from '../src/providers/openai-platform.js'
 import { clearLoadCacheMemo } from '../src/session-cache.js'
@@ -98,6 +99,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   globalThis.fetch = originalFetch
+  setLocalModelSavings({})
   setIncludeOpenAIPlatformInTotals(false)
   delete process.env['CODEBURN_WSL']
 })
@@ -127,6 +129,100 @@ function stubHistoricalDay(cache: string, results: (key: string, costs: boolean)
 }
 
 describe('openai-platform end to end', () => {
+  it.each([true, false])('prices two UTC buckets on one local day independently (first billed: %s)', async billed => {
+    process.env.TZ = 'America/Los_Angeles'
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-29T02:00:00Z'))
+    process.env['CODEBURN_CACHE_DIR'] = join(home, `two-buckets-${billed}`)
+    setIncludeOpenAIPlatformInTotals(true)
+    const first = utcMidnightDaysAgo(1)
+    globalThis.fetch = async (input, init) => {
+      const costs = new URL(String(input)).pathname.endsWith('/costs')
+      if (new Headers(init?.headers).get('authorization') === `Bearer ${BUSINESS_KEY}`) {
+        return Response.json(page(first, costs ? [{ line_item: 'File storage', amount: { value: 0 } }] : []))
+      }
+      if (costs) return Response.json(page(first, billed ? [{ line_item: 'gpt-4.1, input', amount: { value: 3 } }] : []))
+      const data = [1, 2].flatMap(n => page(first + (n - 1) * DAY, [
+        { model: 'gpt-4.1', num_model_requests: n, input_tokens: n * 1_000_000 },
+      ]).data)
+      return Response.json({ data, has_more: false })
+    }
+
+    const { current, history } = await report('all')
+    const totals = { cost: billed ? 7 : 6, estimatedCostUSD: billed ? 4 : 6, calls: 3 }
+    expect(history.daily.find(d => d.date === '2026-10-28')).toMatchObject({ cost: totals.cost, calls: 3 })
+    expect(current).toMatchObject(totals)
+    expect(current.costBasis).toEqual(billed ? { recorded: 3 / 7, estimated: 4 / 7 } : { estimated: 1 })
+    expect(current.topModels.find(m => m.name === 'GPT-4.1')).toMatchObject(totals)
+    const platform = current.providerDetails.find(p => p.id === 'openai-platform')!
+    expect(platform).toMatchObject(totals)
+    expect(platform.accounts?.find(a => a.id === 'personal')).toMatchObject(totals)
+    expect((await report('openai-platform', 'personal')).current).toMatchObject(totals)
+
+    const days = aggregateProjectsIntoDays(await parseAllSessions(getDateRange('week').range, 'openai-platform'))
+    await saveDailyCache({ ...await loadDailyCache(), days })
+    const prices = platformPeriodPrices((await loadDailyCache()).days).filter(p => p.account === 'personal')
+    expect(prices.filter(p => p.costBasis === 'estimated').map(p => p.costUSD).sort()).toEqual(billed ? [4] : [2, 4])
+  })
+
+  it.each(['gpt-4.1', 'gpt-4o'])('recovers Usage when storage replaces a settled %s bill without Usage', async model => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let bill = [{ line_item: `${model}, input`, amount: { value: 3 } }]
+    let usage: unknown[] | null = [{ model: 'gpt-4.1', num_model_requests: 20, input_tokens: 1_000_000 }]
+    stubHistoricalDay(`settled-${model}`, (_, costs) => costs ? bill : usage)
+    const counters = { calls: 20, inputTokens: 1_000_000 }
+    expect((await report('all')).current).toMatchObject({ cost: 3, estimatedCostUSD: 0, ...counters })
+    bill = [{ line_item: 'File storage', amount: { value: 7 } }]
+    refresh()
+    const fresh = (await report('all')).current
+    expect(fresh).toMatchObject({ cost: 9, estimatedCostUSD: 2, ...counters })
+
+    usage = null
+    for (const day of [29, 30]) {
+      vi.setSystemTime(new Date(`2026-10-${day}T15:00:00Z`))
+      refresh()
+      const { current } = await report('all')
+      expect(current).toMatchObject({ cost: 9, estimatedCostUSD: 2, ...counters })
+      expect(current.costBasis).toEqual(fresh.costBasis)
+      expect(current.topModels).toEqual(fresh.topModels)
+      expect((await loadDailyCache()).days.find(d => d.date === '2026-10-26')).toMatchObject({ cost: 9, ...counters })
+    }
+  })
+
+  it('keeps the effective local savings price through a Costs outage', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    setLocalModelSavings({ 'gpt-4.1': 'gpt-4o' })
+    let bill: unknown[] | null = [{ line_item: 'gpt-4.1, input', amount: { value: 3 } }]
+    stubHistoricalDay('local-savings', (_, costs) => costs ? bill
+      : [{ model: 'gpt-4.1', num_model_requests: 20, input_tokens: 1_000_000 }], 1)
+    const expected = { cost: 0, estimatedCostUSD: 0, calls: 20 }
+    const savings = { totalUSD: 2.5 }
+    expect((await report('all')).current).toMatchObject({ ...expected, localModelSavings: savings })
+    bill = null
+    refresh()
+    const { current } = await report('all')
+    expect(current).toMatchObject({ ...expected, localModelSavings: savings })
+    expect(current.topModels).toMatchObject([{ name: 'GPT-4.1', savingsUSD: 2.5, ...expected }])
+    expect(current.costBasis).toBeUndefined()
+  })
+
+  it('keeps signed model contributions separate for cost basis across settlement', async () => {
+    stubHistoricalDay('signed-variants', (key, costs) => {
+      if (key === BUSINESS_KEY) return costs ? [] : [{ model: 'gpt-4o', num_model_requests: 1, input_tokens: 400_000 }]
+      return costs ? [
+        { line_item: 'gpt-4.1, input', amount: { value: 3 } },
+        { line_item: 'gpt-4.1-2025-04-14, input', amount: { value: -3 } },
+      ] : []
+    }, 1)
+    for (const day of [28, 29]) {
+      vi.setSystemTime(new Date(`2026-10-${day}T15:00:00Z`))
+      refresh()
+      const { current } = await report('all')
+      expect(current).toMatchObject({ cost: 1, estimatedCostUSD: 1, costBasis: { recorded: 0.75, estimated: 0.25 } })
+      expect(current.topModels.find(m => m.name === 'GPT-4.1')).toMatchObject({ cost: 0 })
+    }
+  })
+
   it.each([
     { name: 'credit', amounts: [-2], cost: -2 },
     { name: 'zero', amounts: [0], cost: 0 },

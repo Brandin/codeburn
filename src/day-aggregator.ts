@@ -286,14 +286,17 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           if (call.platformCostsOnly) sliceAccount.platformCostsOnly = true
           if (call.provider === 'openai-platform') {
             if (!call.isEstimated) billedPlatformSlices.add(slice)
+            // openAIPlatformRowTimestamp always stays inside its UTC bucket,
+            // even when two such buckets land on the same local report day.
+            const utcDay = call.timestamp.slice(0, 10)
             for (const charge of call.platformCharges ?? []) {
               const prices = sliceAccount.platformPrices ??= []
-              prices.push({ ...charge, row: modelRowKey(charge.model) })
+              prices.push({ ...charge, utcDay, row: modelRowKey(charge.model), cost: call.isLocalSavings ? 0 : charge.cost })
             }
             const estimate = call.isEstimated ? call.costUSD : call.platformUsageEstimate
             if (estimate !== undefined) {
               const prices = sliceAccount.platformPrices ??= []
-              prices.push({ model: call.model, row: dayModelKey, cost: estimate, source: 'estimated' })
+              prices.push({ utcDay, model: call.model, row: dayModelKey, cost: estimate, source: 'estimated' })
             }
           }
           sliceAccount.calls += callWeight

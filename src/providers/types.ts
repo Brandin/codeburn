@@ -189,7 +189,8 @@ export type ParsedProviderCall = {
   // during this fetch, and whether Costs answered without Usage for this day.
   platformAliases?: string[]
   platformCostsOnly?: true
-  // Original Costs lines for this model until the token bill settles.
+  // Billed rows retain Costs lines, including [] for Usage covered only
+  // by a settled token bill. A replacement bill may uncover that Usage.
   platformCharges?: PlatformCharge[]
   // Reasoning effort the provider recorded for this call, validated against
   // the provider's own level vocabulary at parse time. Display metadata
