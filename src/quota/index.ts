@@ -547,7 +547,10 @@ async function rememberReadings(
       const reading = toLastReading({ plan: row.plan, windows: row.windows, folder, ...(source ? { source } : {}) }, now)
       const stored = readings[key]
       const same = stored && JSON.stringify({ ...stored, at: '' }) === JSON.stringify({ ...reading, at: '' })
-      if (!same || now.getTime() - Date.parse(stored.at) >= REWRITE_AFTER_MS) {
+      // Local readers use the account timestamp to distinguish a successful poll
+      // from an old value. Coalesce repeats within the shortest tray interval.
+      const interval = key.startsWith(CLAUDE_ACCOUNT_KEY) ? 60_000 : REWRITE_AFTER_MS
+      if (!same || now.getTime() - Date.parse(stored.at) >= interval) {
         readings[key] = reading
         changed = true
       }
