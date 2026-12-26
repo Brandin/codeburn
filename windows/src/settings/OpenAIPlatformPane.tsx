@@ -123,11 +123,16 @@ export function OpenAIPlatformPane({ quota }: { quota: QuotaState }) {
           title="Credit balance"
           footer="OpenAI has no API for a prepaid credit balance, so CodeBurn can only estimate it: the amount you enter, minus the spend OpenAI reports since that date. An organization with a monthly spend limit shows that limit instead. Since 28 October 2026, ChatGPT Pro and Business subscribers also get monthly API credit grants that expire and are spent before purchased credits, so the estimate can run low. The billing page has the real balance."
         >
+          {balances.filter(balance => balance.needsConfirmation).map(balance => (
+            <Note key={balance.id}>
+              Unassigned balance for {balance.label} (${balance.amountUsd.toFixed(2)} on {balance.asOf}). Enter it again for the correct key.
+            </Note>
+          ))}
           {listed.map(key => (
             <BalanceRow
               key={key.id}
               entry={key}
-              balance={balances.find(balance => balance.id === key.id) ?? null}
+              balance={balances.find(balance => !balance.needsConfirmation && balance.id === key.id) ?? null}
               account={accountOf(key)}
             />
           ))}

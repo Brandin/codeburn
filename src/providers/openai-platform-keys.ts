@@ -122,7 +122,7 @@ export function openAIPlatformLabelProblem(label: string): string | null {
 
 /** The label a key is shown under (`my_org` -> `My Org`). */
 export function openAIPlatformKeyLabel(label: string): string {
-  return titleCase(label)
+  return openAIPlatformEnvLabel(label) ?? titleCase(label)
 }
 
 export function openAIPlatformKeyKind(value: string): OpenAIPlatformKeyKind {
@@ -133,9 +133,28 @@ export function openAIPlatformKeyKind(value: string): OpenAIPlatformKeyKind {
 
 // ── Environment ────────────────────────────────────────────────────────
 
-function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredOpenAIPlatformKey[]): OpenAIPlatformKeyEntry[] {
+// A slug belongs to its uppercase, single-underscore spelling. Only the plain
+// variable owns "default". Other spellings need their own id even when alone:
+// a balance or dock choice can outlive every other key in the environment.
+// Reserve this shape even from literal env slugs. Stored labels stop at 32.
+const ENV_ID = /^([a-z0-9]+(?:-[a-z0-9]+)*)-env-([a-f0-9]{32})$/
+
+function suffixedEnvId(name: string, slug: string): string {
+  const canonical = `${ENV_PREFIX}_${slug.toUpperCase().replaceAll('-', '_')}`
+  if (slug !== 'default' && name === canonical && slug.length <= MAX_ID_LENGTH && !ENV_ID.test(slug)) return slug
+  const tag = `-env-${createHash('sha256').update(name).digest('hex').slice(0, 32)}`
+  return slug.slice(0, MAX_ID_LENGTH - tag.length).replace(/-$/, '') + tag
+}
+
+/** Distinguish shared labels in history, including after a variable is unset. */
+export function openAIPlatformEnvLabel(id: string, label?: string): string | undefined {
+  const match = id.length <= MAX_ID_LENGTH && ENV_ID.exec(id)
+  return match ? `${label ?? titleCase(match[1]!)} (env ${match[2]!.slice(0, 6)})` : undefined
+}
+
+function envKeyEntries(env: NodeJS.ProcessEnv): OpenAIPlatformKeyEntry[] {
   let plain: string | undefined
-  const suffixed: Array<{ name: string; suffix: string; value: string }> = []
+  const suffixed: Array<{ name: string; slug: string; value: string }> = []
   for (const [name, raw] of Object.entries(env)) {
     if (name !== ENV_PREFIX && !name.startsWith(`${ENV_PREFIX}_`)) continue
     const value = raw?.trim()
@@ -146,8 +165,8 @@ function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredOpenAIPlatformKey[]
       plain = value
       continue
     }
-    const suffix = name.slice(ENV_PREFIX.length + 1)
-    if (slugify(suffix)) suffixed.push({ name, suffix, value })
+    const slug = slugify(name.slice(ENV_PREFIX.length + 1))
+    if (slug) suffixed.push({ name, slug, value })
   }
   suffixed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 
@@ -157,23 +176,11 @@ function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredOpenAIPlatformKey[]
   for (const s of suffixed) {
     if (seenValues.has(s.value)) continue
     seenValues.add(s.value)
-    kept.push({ id: slugify(s.suffix), label: titleCase(s.suffix), value: s.value })
+    kept.push({ id: suffixedEnvId(s.name, s.slug), label: titleCase(s.slug), value: s.value })
   }
   if (plain && !seenValues.has(plain)) kept.unshift({ id: 'default', label: 'Default', value: plain })
 
-  // An explicit env id wins over a stored id. Only generated suffixes must
-  // skip all stored ids and the names of retained env keys, even later ones.
-  const reserved = new Set([...kept, ...stored].map(k => k.id))
-  const assigned = new Set<string>()
-  return kept.map(k => {
-    let id = k.id
-    if (assigned.has(id)) {
-      let n = 2
-      do { id = `${k.id}-${n++}` } while (reserved.has(id) || assigned.has(id))
-    }
-    assigned.add(id)
-    return { id, label: k.label, keyHash: hashKey(k.value), kind: openAIPlatformKeyKind(k.value), source: 'env', value: k.value }
-  })
+  return kept.map(k => ({ ...k, keyHash: hashKey(k.value), kind: openAIPlatformKeyKind(k.value), source: 'env' }))
 }
 
 // ── Stored keys ────────────────────────────────────────────────────────
@@ -302,7 +309,7 @@ export async function saveOpenAIPlatformKey(
 
   const spec = openAIPlatformSecretSpec(id, metadataPath)
   const store = createStore(spec)
-  const { saved, stored } = await withMetadataLock(metadataPath, async assertOwner => {
+  const saved = await withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredOpenAIPlatformKeys(metadataPath)
     const previous = existing.find(k => k.id === id)
     const others = existing.filter(k => k.id !== id)
@@ -318,15 +325,14 @@ export async function saveOpenAIPlatformKey(
         throw new OpenAIPlatformKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
       }
       const row: StoredOpenAIPlatformKey = { id, label: displayLabel, keyHash: hashKey(secret), kind: openAIPlatformKeyKind(secret), storage: store.method() }
-      const stored = [...others, row]
-      writeStoredKeys(metadataPath, stored)
+      writeStoredKeys(metadataPath, [...others, row])
       if (previous && previous.storage !== row.storage) openStore(spec, previous.storage).delete()
-      return { saved: row, stored }
+      return row
     } finally {
       forgetKeyValues(id)
     }
   })
-  const shadowed = envKeyEntries(opts.env ?? process.env, stored).some(k => k.id === id)
+  const shadowed = envKeyEntries(opts.env ?? process.env).some(k => k.id === id)
   return { ...saved, ...(shadowed ? { shadowedByEnv: true as const } : {}) }
 }
 
@@ -376,7 +382,7 @@ function orderKeys(keys: OpenAIPlatformKey[]): OpenAIPlatformKey[] {
 // Discovery and value lookup must agree on which key owns each id.
 function configuredKeys(env: NodeJS.ProcessEnv, metadataPath?: string) {
   const stored = readStoredOpenAIPlatformKeys(metadataPath)
-  const fromEnv = envKeyEntries(env, stored)
+  const fromEnv = envKeyEntries(env)
   const ids = new Set(fromEnv.map(k => k.id))
   const hashes = new Set(fromEnv.map(k => k.keyHash))
   const fromStore: StoredOpenAIPlatformKey[] = []

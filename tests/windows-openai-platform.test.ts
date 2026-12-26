@@ -271,14 +271,14 @@ describe('OpenAI Platform key store client', () => {
     expect(invoke).toHaveBeenCalledWith('platform_balance_set', { id: 'business', amount: '25.50', asOf: '2026-10-01', expires: null })
   })
 
-  // Two env keys OPENAI_ADMIN_KEY_ACME and OPENAI_ADMIN_KEY_ACME_ are ids acme and acme-2,
-  // both labelled Acme; a label sent back would slug to acme and land on the first.
-  it('addresses a listed key by its id, never its label', async () => {
+  // Two env keys can both be labelled Acme. A label would land on the first.
+  it.each(['acme-2', `${'a'.repeat(27)}-env-${'b'.repeat(32)}`])('addresses a listed key by its id %s, never its label', async id => {
+    expect(isValidKeyId(id)).toBe(true)
     invoke.mockResolvedValue({ message: 'ok', warning: null })
-    await savePlatformBalance('acme-2', '25', null, null)
-    expect(invoke).toHaveBeenLastCalledWith('platform_balance_set', { id: 'acme-2', amount: '25', asOf: null, expires: null })
-    await removePlatformBalance('acme-2')
-    expect(invoke).toHaveBeenLastCalledWith('platform_balance_remove', { id: 'acme-2' })
+    await savePlatformBalance(id, '25', null, null)
+    expect(invoke).toHaveBeenLastCalledWith('platform_balance_set', { id, amount: '25', asOf: null, expires: null })
+    await removePlatformBalance(id)
+    expect(invoke).toHaveBeenLastCalledWith('platform_balance_remove', { id })
     await removePlatformKey('research-and-development-organization')
     expect(invoke).toHaveBeenLastCalledWith('platform_key_remove', { id: 'research-and-development-organization' })
   })

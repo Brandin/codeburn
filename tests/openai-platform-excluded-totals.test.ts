@@ -9,6 +9,7 @@ import type { DailyCache } from '../src/daily-cache.js'
 import { renderOverview } from '../src/overview.js'
 import { excludedProviderNotes } from '../src/format.js'
 import { resetProviderAccountResolvers, resolveProviderAccount } from '../src/provider-accounts.js'
+import { getOpenAIPlatformKeys } from '../src/providers/openai-platform-keys.js'
 import {
   AGGREGATE_ONLY_PROVIDERS,
   aggregateOnlyCostByProvider,
@@ -426,7 +427,12 @@ describe('openai-platform: org usage is shown but not totalled', () => {
     process.env['OPENAI_ADMIN_KEY_DEFAULT'] = 'sk-admin-fixture-other'
     process.env['OPENAI_ADMIN_KEY_MY_ORG'] = 'sk-admin-fixture-org'
     expect(resolveProviderAccount('openai-platform', 'default')).toEqual({ id: 'default', label: 'Default', primary: true })
-    // OPENAI_ADMIN_KEY and OPENAI_ADMIN_KEY_DEFAULT both read as "Default".
+    const alias = getOpenAIPlatformKeys().find(k => k.label === 'Default' && k.id !== 'default')!
+    const account = resolveProviderAccount('openai-platform', alias.id)
+    expect(account).toEqual({ id: alias.id, label: expect.stringMatching(/^Default \(env [a-f0-9]{6}\)$/) })
+    delete process.env['OPENAI_ADMIN_KEY_DEFAULT']
+    expect(resolveProviderAccount('openai-platform', alias.id)).toEqual(account)
+    // Historical numbers stay separate from the alias.
     expect(resolveProviderAccount('openai-platform', 'default-2')).toEqual({ id: 'default-2', label: 'Default 2' })
     expect(resolveProviderAccount('openai-platform', 'my-org')).toEqual({ id: 'my-org', label: 'My Org' })
     // A key removed since its days were sealed keeps a name from its id.

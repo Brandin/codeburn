@@ -92,7 +92,7 @@ export type PlatformKeyRow = { id: string; label: string; keyHash: string; kind:
 export type PlatformKeyList = { keys: PlatformKeyRow[] }
 
 /** `platform-balance list --format json`: the balances the user entered, USD. */
-export type PlatformBalanceRow = { id: string; label: string; amountUsd: number; asOf: string; expiresAt?: string }
+export type PlatformBalanceRow = { id: string; label: string; amountUsd: number; asOf: string; expiresAt?: string; needsConfirmation?: true }
 export type PlatformBalanceList = { balances: PlatformBalanceRow[] }
 
 export type ProviderName = QuotaProvider['provider']

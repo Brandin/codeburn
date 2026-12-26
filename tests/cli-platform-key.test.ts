@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -108,6 +108,10 @@ describe('codeburn platform-key', () => {
 
   it('lists stored Default 2 alongside both default env keys without a shadow warning', () => {
     const env = { OPENAI_ADMIN_KEY: PERSONAL_KEY, OPENAI_ADMIN_KEY_DEFAULT: ENV_KEY }
+    const before = JSON.parse(run(['platform-key', 'list', '--format', 'json'], { env }).stdout).keys
+    const id = before[1].id
+    expect(id).toMatch(/^default-env-[a-f0-9]{32}$/)
+    expect(run(['platform-balance', 'set', id, '100', '--as-of', '2026-01-03'], { env }).status).toBe(0)
     const saved = run(['platform-key', 'set', 'Default 2'], { input: PROJECT_KEY, env })
     expect(saved.status, saved.stderr).toBe(0)
     expect(saved.stderr).not.toContain('used instead of the stored key')
@@ -115,9 +119,14 @@ describe('codeburn platform-key', () => {
     expect(listed.status, listed.stderr).toBe(0)
     expect(JSON.parse(listed.stdout).keys).toMatchObject([
       { id: 'default', label: 'Default', keyHash: hash12(PERSONAL_KEY), source: 'env' },
-      { id: 'default-3', label: 'Default', keyHash: hash12(ENV_KEY), source: 'env' },
+      { id, label: 'Default', keyHash: hash12(ENV_KEY), source: 'env' },
       { id: 'default-2', label: 'Default 2', keyHash: hash12(PROJECT_KEY), source: 'store', storage: 'file' },
     ])
+    const balances = () => JSON.parse(run(['platform-balance', 'list', '--format', 'json'], { env }).stdout).balances
+    expect(balances()).toEqual([{ id, label: 'Default', amountUsd: 100, asOf: '2026-01-03' }])
+    // The full id also removes an orphan after the alias is unset.
+    expect(run(['platform-balance', 'remove', id]).status).toBe(0)
+    expect(balances()).toEqual([])
   })
 
   it('takes the apps\' label rule: 1 to 32 letters, digits, spaces, "_" or "-"', () => {
@@ -154,7 +163,11 @@ describe('codeburn platform-balance', () => {
     const suffix = 'A'.repeat(32)
     const env = { [`OPENAI_ADMIN_KEY_${suffix}`]: PERSONAL_KEY, [`OPENAI_ADMIN_KEY_${suffix}_`]: ENV_KEY }
     const first = suffix.toLowerCase()
-    const second = `${first}-2`
+    const listed = JSON.parse(run(['platform-key', 'list', '--format', 'json'], { env }).stdout).keys
+    const second = listed.find((k: { keyHash: string }) => k.keyHash === hash12(ENV_KEY)).id
+    expect(second).not.toBe(first)
+    expect(second.length).toBeGreaterThan(32)
+    expect(second.length).toBeLessThanOrEqual(64)
     const label = 'A' + 'a'.repeat(31)
     const initial = run(['platform-balance', 'set', label, '10', '--as-of', '2026-01-03'], { env })
     expect(initial.status, initial.stderr).toBe(0)
@@ -164,9 +177,49 @@ describe('codeburn platform-balance', () => {
     const entries = () => JSON.parse(readFileSync(configPath(), 'utf-8')).openaiPlatformBalances
     const original = { amountUsd: 10, asOf: '2026-01-03' }
     expect(entries()).toEqual({ [first]: original, [second]: { amountUsd: 75, asOf: '2026-01-04' } })
+    expect(JSON.parse(run(['platform-balance', 'list', '--format', 'json'], { env }).stdout).balances).toEqual(expect.arrayContaining([
+      { id: first, label, ...original },
+      { id: second, label, amountUsd: 75, asOf: '2026-01-04' },
+    ]))
     const removed = run(['platform-balance', 'remove', second], { env })
     expect(removed.stdout.trim()).toBe(`Removed OpenAI Platform balance "${label}"`)
     expect(entries()).toEqual({ [first]: original })
+  })
+
+  it('accepts a unique alias label and refuses to choose between noncanonical spellings', () => {
+    const env = { OPENAI_ADMIN_KEY_TEAM_: PERSONAL_KEY }
+    const [key] = JSON.parse(run(['platform-key', 'list', '--format', 'json'], { env }).stdout).keys
+    expect(run(['platform-balance', 'set', 'Team', '10'], { env }).status).toBe(0)
+    // A window that listed the canonical key before it disappeared still
+    // sends its literal id. It must not update or remove the remaining alias.
+    expect(run(['platform-balance', 'remove', 'team'], { env }).stdout).toContain('No OpenAI Platform balance')
+    expect(run(['platform-balance', 'set', 'team', '30'], { env }).stderr).toContain('no OpenAI Platform key')
+    expect(run(['platform-balance', 'remove', 'team'], { env }).stdout).toContain('Removed OpenAI Platform balance')
+    const both = { ...env, OPENAI_ADMIN_KEY_TEAM__: ENV_KEY }
+    for (const action of [['set', 'Team', '20'], ['remove', 'Team']]) {
+      const result = run(['platform-balance', ...action], { env: both })
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain('platform-key list --format json')
+    }
+    const list = JSON.parse(run(['platform-balance', 'list', '--format', 'json'], { env: both }).stdout)
+    expect(list.balances).toMatchObject([{ id: key.id, amountUsd: 10 }])
+    expect(run(['platform-balance', 'remove', 'Team'], { env }).stdout).toContain('Removed OpenAI Platform balance "Team"')
+  })
+
+  it('keeps unconfirmed old numbered balances visible and removable until explicitly set again', () => {
+    const env = { OPENAI_ADMIN_KEY: PERSONAL_KEY, OPENAI_ADMIN_KEY_DEFAULT: ENV_KEY, OPENAI_ADMIN_KEY_DEFAULT_2: PROJECT_KEY }
+    const entry = { amountUsd: 100, asOf: '2026-01-03' }
+    expect(run(['platform-balance', 'set', 'Default 2', '100'], { env }).status).toBe(0)
+    writeFileSync(configPath(), JSON.stringify({ openaiPlatformBalances: { 'default-2': entry, 'default-12': entry } }))
+    const balances = () => JSON.parse(run(['platform-balance', 'list', '--format', 'json'], { env }).stdout).balances
+    expect(balances()).toEqual([
+      { id: 'default-2', label: 'Default 2', ...entry, needsConfirmation: true },
+      { id: 'default-12', label: 'Default 12', ...entry, needsConfirmation: true },
+    ])
+    expect(run(['platform-balance', 'list'], { env }).stdout).toContain('Unassigned balance (default-2)')
+    expect(run(['platform-balance', 'remove', 'default-12'], { env }).status).toBe(0)
+    expect(run(['platform-balance', 'set', 'Default 2', '40', '--as-of', entry.asOf], { env }).status).toBe(0)
+    expect(balances()).toEqual([{ id: 'default-2', label: 'Default 2', amountUsd: 40, asOf: entry.asOf }])
   })
 
   it('sets, lists and removes a balance entry in config.json', () => {

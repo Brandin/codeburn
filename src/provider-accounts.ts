@@ -20,7 +20,7 @@ import {
   type CodexAccountDirectoryEntry,
 } from './codex-accounts.js'
 import { emptyAccountDaySlice, NO_ACCOUNT_KEY, type AccountDaySlice, type DailyEntry } from './daily-cache.js'
-import { getOpenAIPlatformKeys } from './providers/openai-platform-keys.js'
+import { getOpenAIPlatformKeys, openAIPlatformEnvLabel } from './providers/openai-platform-keys.js'
 
 export type ProviderAccount = {
   id: string
@@ -93,16 +93,13 @@ const codexResolver: ProviderAccountResolver = {
   fingerprint: () => codexAccountDirectoryFingerprint(codexDirectory),
 }
 
-// OpenAI Platform keys are admin-key ids named after the env var they came
-// from (`default`, `personal`, `business`). A configured key takes its label
-// from there; an id whose key has since been removed, or whose label another
-// key shares (`default-2`), is named from the id itself.
+// The account filter accepts both ids and labels. Distinguish an environment
+// alias from its canonical name even when only one is still configured.
 const openAIPlatformResolver: ProviderAccountResolver = {
   resolve(key) {
-    const keys = getOpenAIPlatformKeys()
-    const configured = keys.find(k => k.id === key)
-    const unique = configured && keys.filter(k => k.label === configured.label).length === 1
-    const account = configured && unique ? { id: configured.id, label: configured.label } : namedAccount(key)
+    const configured = getOpenAIPlatformKeys().find(k => k.id === key)
+    const label = openAIPlatformEnvLabel(key, configured?.label) ?? configured?.label
+    const account = label ? { id: key, label } : namedAccount(key)
     return account.id === 'default' ? { ...account, primary: true } : account
   },
   // The hash too: a key replaced under the same label is another org.

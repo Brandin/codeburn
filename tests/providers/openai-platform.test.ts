@@ -169,9 +169,37 @@ describe('openai-platform provider', () => {
       expect(keys.map(k => [k.id, k.label])).toEqual([['personal', 'Personal'], ['business', 'Business']])
     })
 
-    it('gives distinct keys whose names slug alike distinct ids', () => {
+    it('reserves default for the plain key and identifies the alias by its literal variable name alone', () => {
       const keys = getOpenAIPlatformKeys({ OPENAI_ADMIN_KEY: DEFAULT_KEY, OPENAI_ADMIN_KEY_DEFAULT: BUSINESS_KEY })
-      expect(keys.map(k => k.id)).toEqual(['default', 'default-2'])
+      const id = 'default-env-' + createHash('sha256').update('OPENAI_ADMIN_KEY_DEFAULT').digest('hex').slice(0, 32)
+      expect(keys.map(k => [k.id, k.label, k.keyHash])).toEqual([
+        ['default', 'Default', hash12(DEFAULT_KEY)],
+        [id, 'Default', hash12(BUSINESS_KEY)],
+      ])
+      expect(getOpenAIPlatformKeys({ OPENAI_ADMIN_KEY_DEFAULT: PERSONAL_KEY })[0]!.id).toBe(id)
+      // Even a literal slug spelling the public id cannot take that slot.
+      const literal = 'OPENAI_ADMIN_KEY_' + id.toUpperCase().replaceAll('-', '_')
+      const both = getOpenAIPlatformKeys({ [literal]: DEFAULT_KEY, OPENAI_ADMIN_KEY_DEFAULT: PERSONAL_KEY })
+      expect(new Set(both.map(k => k.id)).size).toBe(2)
+      expect(both.find(k => k.id === id)?.keyHash).toBe(hash12(PERSONAL_KEY))
+    })
+
+    it('keeps each spelling stable alone, together and in reverse order, within the app id limit', () => {
+      const entries = [
+        ['OPENAI_ADMIN_KEY_TEAM-A', DEFAULT_KEY], ['OPENAI_ADMIN_KEY_TEAM__A', BUSINESS_KEY],
+        ['OPENAI_ADMIN_KEY_TEAM_A', PERSONAL_KEY], ['OPENAI_ADMIN_KEY_Team_A', 'sk-test-mixed'],
+        ['OPENAI_ADMIN_KEY_' + 'A'.repeat(220), 'sk-test-long'],
+      ]
+      const alone = entries.map(([name, value]) => getOpenAIPlatformKeys({ [name!]: value })[0]!)
+      expect(alone[2]!.id).toBe('team-a')
+      expect(new Set(alone.map(k => k.id)).size).toBe(entries.length)
+      for (const { id } of alone) {
+        expect(id).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+        expect(id.length).toBeLessThanOrEqual(64)
+      }
+      const all = getOpenAIPlatformKeys(Object.fromEntries(entries))
+      expect(all).toEqual(expect.arrayContaining(alone))
+      expect(getOpenAIPlatformKeys(Object.fromEntries(entries.reverse()))).toEqual(all)
     })
 
     it('fingerprints the key set without the keys: stable across order, moved by a swap', () => {

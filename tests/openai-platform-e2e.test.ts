@@ -11,7 +11,7 @@ import { loadDailyCache, platformPeriodPrices, saveDailyCache } from '../src/dai
 import { aggregateProjectsIntoDays } from '../src/day-aggregator.js'
 import { loadPricing, setLocalModelSavings } from '../src/models.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
-import { clearOpenAIPlatformState } from '../src/providers/openai-platform.js'
+import { clearOpenAIPlatformState, getOpenAIPlatformKeys } from '../src/providers/openai-platform.js'
 import { clearLoadCacheMemo } from '../src/session-cache.js'
 import type { ProjectSummary } from '../src/types.js'
 import { buildMenubarPayloadForRange } from '../src/usage-aggregator.js'
@@ -129,6 +129,30 @@ function stubHistoricalDay(cache: string, results: (key: string, costs: boolean)
 }
 
 describe('openai-platform end to end', () => {
+  it('routes history by stable id when a new key takes the old generated number', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_PERSONAL']
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    process.env['OPENAI_ADMIN_KEY'] = PERSONAL_KEY
+    process.env['OPENAI_ADMIN_KEY_DEFAULT'] = BUSINESS_KEY
+    const numbered = 'sk-admin-fixture-numbered-e2e'
+    const byKey = new Map([[PERSONAL_KEY, 11], [BUSINESS_KEY, 22], [numbered, 33]])
+    stubHistoricalDay('stable-account', (key, costs) => costs
+      ? [{ line_item: 'gpt-4.1, input', amount: { value: byKey.get(key) } }]
+      : [{ model: 'gpt-4.1', num_model_requests: 1, input_tokens: 100 }])
+    const alias = getOpenAIPlatformKeys().find(k => k.keyHash === hash12(BUSINESS_KEY))!
+    expect((await report('openai-platform', alias.id)).current.cost).toBe(22)
+    process.env['OPENAI_ADMIN_KEY_DEFAULT_2'] = numbered
+    refresh()
+    const { current } = await report('openai-platform')
+    const accounts = current.providerDetails.find(p => p.id === 'openai-platform')!.accounts!
+    expect(accounts.find(a => a.id === alias.id)).toMatchObject({ label: expect.stringMatching(/^Default \(env [a-f0-9]{6}\)$/), cost: 22 })
+    for (const [id, cost] of [['default', 11], [alias.id, 22], ['default-2', 33]] as const) {
+      const scoped = await report('openai-platform', id)
+      expect(scoped.current.cost).toBe(cost)
+      expect(scoped.history.daily.reduce((sum, day) => sum + day.cost, 0)).toBe(cost)
+    }
+  })
+
   it.each([true, false])('prices two UTC buckets on one local day independently (first billed: %s)', async billed => {
     process.env.TZ = 'America/Los_Angeles'
     vi.useFakeTimers({ toFake: ['Date'] })

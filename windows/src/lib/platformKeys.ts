@@ -25,6 +25,7 @@ export type PlatformBalance = {
   amountUsd: number
   asOf: string
   expiresAt?: string
+  needsConfirmation?: true
 }
 
 /// What the CLI printed: its success line, and the warning it adds for a key that is not an

@@ -43,7 +43,13 @@ export type PlatformAccountReport = {
 }
 
 /** A balance the user entered for one key id (config.openaiPlatformBalances). */
-export type OpenAIPlatformBalanceAnchor = { amountUsd: number; asOf: string; expiresAt?: string }
+export type OpenAIPlatformBalanceAnchor = { amountUsd: number; asOf: string; expiresAt?: string; needsConfirmation?: true }
+
+// Older versions assigned any free number starting at 2. Even if the alias
+// is now gone, the id alone cannot establish who entered that balance.
+export function wasNumberedPlatformId(id: string): boolean {
+  return /-(?:[2-9]|[1-9]\d+)$/.test(id)
+}
 
 export type OpenAIPlatformSpendLimit = { thresholdUsd: number; enforcing: boolean }
 
@@ -231,7 +237,12 @@ export async function readOpenAIPlatformBalances(): Promise<Record<string, OpenA
   const out: Record<string, OpenAIPlatformBalanceAnchor> = {}
   if (!raw || typeof raw !== 'object') return out
   for (const [id, anchor] of Object.entries(raw)) {
-    if (validAnchor(anchor)) out[id] = { amountUsd: anchor.amountUsd, asOf: anchor.asOf, ...(anchor.expiresAt ? { expiresAt: anchor.expiresAt } : {}) }
+    if (!validAnchor(anchor)) continue
+    out[id] = {
+      amountUsd: anchor.amountUsd, asOf: anchor.asOf,
+      ...(anchor.expiresAt ? { expiresAt: anchor.expiresAt } : {}),
+      ...(anchor.idVersion !== 2 && wasNumberedPlatformId(id) ? { needsConfirmation: true } : {}),
+    }
   }
   return out
 }
@@ -312,7 +323,12 @@ export async function collectOpenAIPlatformAccounts(opts: { timeoutMs?: number; 
       } }), timeoutMs)
     })
     try {
-      return await Promise.race([readAccount(key, balances[key.id], now, deps), timedOut])
+      const anchor = balances[key.id]
+      const read = await Promise.race([readAccount(key, anchor?.needsConfirmation ? undefined : anchor, now, deps), timedOut])
+      if (anchor?.needsConfirmation) {
+        read.report.notes = [...(read.report.notes ?? []), `The previous balance for "${key.id}" may belong to another key. Re-enter it for the correct account to estimate credits.`]
+      }
+      return read
     } finally {
       clearTimeout(timer)
     }

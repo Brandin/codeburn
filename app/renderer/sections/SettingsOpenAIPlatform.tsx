@@ -63,9 +63,9 @@ export function OpenAIPlatformPane({ refreshToken, onConfigMutated }: { refreshT
   const rows = Array.isArray(keys.data?.keys) ? keys.data!.keys : []
   const entries = Array.isArray(balances.data?.balances) ? balances.data!.balances : []
   const badges = accountBadges(rows)
-  const byId = new Map(entries.map(entry => [entry.id, entry]))
+  const byId = new Map(entries.filter(entry => !entry.needsConfirmation).map(entry => [entry.id, entry]))
   // An entry outlives its key (the key was removed, or its variable unset).
-  const orphans = entries.filter(entry => !rows.some(row => row.id === entry.id))
+  const orphans = entries.filter(entry => entry.needsConfirmation || !rows.some(row => row.id === entry.id))
 
   return (
     <section className="set-p on">
@@ -156,7 +156,7 @@ function OrphanBalanceRow({ entry, onChanged }: { entry: PlatformBalanceRow; onC
   }
   return (
     <div className="about-row platform-balance-row">
-      <span className="tx">{entry.label}<small>{balanceLine(entry)} · {t('platform.balance.noKey')}</small></span>
+      <span className="tx">{entry.label}<small>{balanceLine(entry)} · {entry.needsConfirmation ? t('platform.balance.unassigned') : t('platform.balance.noKey')}</small></span>
       <span className="r"><button type="button" className="set-text-button" onClick={remove}>{t('platform.balance.remove')}</button></span>
     </div>
   )

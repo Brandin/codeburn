@@ -226,6 +226,23 @@ describe('Settings → OpenAI Platform', () => {
     expect(mocks.platformBalanceRemove).toHaveBeenCalledWith('default-2')
   })
 
+  it('keeps a legacy balance separate from a new key with the same numbered id', async () => {
+    const user = userEvent.setup()
+    mocks.platformKeyList.mockResolvedValue({ keys: [
+      { id: 'default-2', label: 'Default 2', keyHash: '123456abcdef', kind: 'admin', source: 'env' },
+    ] })
+    mocks.platformBalanceList.mockResolvedValue({ balances: [
+      { id: 'default-2', label: 'Default 2', amountUsd: 100, asOf: '2026-01-02', needsConfirmation: true },
+    ] })
+    renderPane()
+    await screen.findByText(/unassigned balance/)
+    const row = within(await screen.findByTestId('platform-key-default-2'))
+    expect(row.getByText('Not entered')).toBeInTheDocument()
+    expect(row.queryByText(/100\.00/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Remove balance' }))
+    expect(mocks.platformBalanceRemove).toHaveBeenCalledWith('default-2')
+  })
+
   it('points at the CLI on a host that does not carry key entry', () => {
     const { platformKeyList, platformBalanceList } = mocks
     delete (mocks as Partial<typeof mocks>).platformKeyList

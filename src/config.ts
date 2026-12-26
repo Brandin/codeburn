@@ -104,7 +104,8 @@ export type CodeburnConfig = {
   // USD on `asOf` (YYYY-MM-DD, local date), optionally expiring on
   // `expiresAt`. `codeburn quota` estimates what is left from it by
   // subtracting the Costs API spend since that day (src/quota/openai-platform.ts).
-  openaiPlatformBalances?: Record<string, { amountUsd: number; asOf: string; expiresAt?: string }>
+  // idVersion 2 confirms a numbered id was saved after automatic numbering ended.
+  openaiPlatformBalances?: Record<string, { amountUsd: number; asOf: string; expiresAt?: string; idVersion?: 2 }>
   // false stops the automatic download of the Cursor account's own usage
   // export (src/cursor-sync.ts). `codeburn import cursor --sync` still works.
   cursorSync?: boolean

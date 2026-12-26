@@ -281,22 +281,25 @@ describe('openai-platform key store', () => {
     expect(saved.shadowedByEnv).toBe(true)
   })
 
-  it('reserves both stored and later explicit ids for colliding named env keys', async () => {
+  it('keeps a noncanonical name separate from stored, canonical and explicitly numbered ids', async () => {
     const env = { OPENAI_ADMIN_KEY_TEAM: PERSONAL, OPENAI_ADMIN_KEY_TEAM_: BUSINESS, OPENAI_ADMIN_KEY_TEAM_3: PROJECT }
     const opts = { metadataPath, ...memoryVault().opts, env }
+    const [alias] = getOpenAIPlatformKeys({ OPENAI_ADMIN_KEY_TEAM_: BUSINESS }, opts)
+    expect(alias!.id).toMatch(/^team-env-[a-f0-9]{32}$/)
     const stored = 'sk-admin-test-store-team-444'
     const saved = await saveOpenAIPlatformKey('Team 2', stored, opts)
     expect.soft(saved.shadowedByEnv).toBeUndefined()
     const keys = getOpenAIPlatformKeys(env, opts)
     expect.soft(keys.map(k => [k.id, k.label, k.source])).toEqual([
       ['team', 'Team', 'env'],
-      ['team-4', 'Team', 'env'],
+      [alias!.id, 'Team', 'env'],
       ['team-2', 'Team 2', 'store'],
       ['team-3', 'Team 3', 'env'],
     ])
     expect(await Promise.all(keys.map(k => readOpenAIPlatformKeyValue(k, opts)))).toEqual([PERSONAL, BUSINESS, stored, PROJECT])
 
     const override = { ...opts, env: { ...env, OPENAI_ADMIN_KEY_TEAM_2: 'sk-admin-test-explicit-555' } }
+    expect(await readOpenAIPlatformKeyValue(alias!, override)).toBe(BUSINESS)
     expect(await readOpenAIPlatformKeyValue(keys[2]!, override)).toBeNull()
     expect((await saveOpenAIPlatformKey('Team 2', stored, override)).shadowedByEnv).toBe(true)
     const explicit = getOpenAIPlatformKeys(override.env, override).find(k => k.id === 'team-2')!
@@ -304,15 +307,21 @@ describe('openai-platform key store', () => {
     expect(await readOpenAIPlatformKeyValue(explicit, override)).toBe(override.env.OPENAI_ADMIN_KEY_TEAM_2)
   })
 
-  it('ignores a duplicate alias but yields a generated id to a new explicit key without reading the wrong value', async () => {
+  it('deduplicates values and keeps the original alias when the explicit value changes', async () => {
     const env = { OPENAI_ADMIN_KEY: PERSONAL, OPENAI_ADMIN_KEY_DEFAULT: BUSINESS, OPENAI_ADMIN_KEY_DEFAULT_2: BUSINESS }
     const before = getOpenAIPlatformKeys(env, { metadataPath })
-    expect(before.map(k => k.id)).toEqual(['default', 'default-2'])
+    const alias = before[1]!
+    expect(before.map(k => k.id)).toEqual(['default', expect.stringMatching(/^default-env-[a-f0-9]{32}$/)])
     const opts = { metadataPath, env: { ...env, OPENAI_ADMIN_KEY_DEFAULT_2: PROJECT } }
-    expect.soft(await readOpenAIPlatformKeyValue(before[1]!, opts)).toBeNull()
+    expect(await readOpenAIPlatformKeyValue(alias, opts)).toBe(BUSINESS)
     const keys = getOpenAIPlatformKeys(opts.env, opts)
-    expect(keys.map(k => k.id)).toEqual(['default', 'default-3', 'default-2'])
+    expect(keys.map(k => k.id)).toEqual(['default', alias.id, 'default-2'])
     expect(await Promise.all(keys.map(k => readOpenAIPlatformKeyValue(k, opts)))).toEqual([PERSONAL, BUSINESS, PROJECT])
+    const rotated = { metadataPath, env: { OPENAI_ADMIN_KEY_DEFAULT: PROJECT } }
+    expect(await readOpenAIPlatformKeyValue(alias, rotated)).toBeNull()
+    const [current] = getOpenAIPlatformKeys(rotated.env, rotated)
+    expect(current!.id).toBe(alias.id)
+    expect(await readOpenAIPlatformKeyValue(current!, rotated)).toBe(PROJECT)
   })
 
   it('decrypts a stored key only when asked, once per process, and checks it against its hash', async () => {
@@ -384,11 +393,12 @@ describe('openai-platform fingerprint with stored keys', () => {
     const saved = await saveOpenAIPlatformKey('Default 2', PROJECT)
     expect.soft(saved.shadowedByEnv).toBeUndefined()
     expect.soft(openAIPlatformEnvFingerprint()).not.toBe(before)
-    expect.soft(await readOpenAIPlatformKeyValue(previous)).toBeNull()
+    expect(await readOpenAIPlatformKeyValue(previous)).toBe(BUSINESS)
+    expect(previous.id).toMatch(/^default-env-[a-f0-9]{32}$/)
     const sources = await openaiPlatform.discoverSessions()
     expect(sources.map(s => s.path)).toEqual([
       `openai-platform/default/${hash12(PERSONAL)}`,
-      `openai-platform/default-3/${hash12(BUSINESS)}`,
+      `openai-platform/${previous.id}/${hash12(BUSINESS)}`,
       `openai-platform/default-2/${hash12(PROJECT)}`,
     ])
   })

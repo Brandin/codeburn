@@ -23,7 +23,7 @@ import {
   saveOpenAIPlatformKey,
 } from './providers/openai-platform-keys.js'
 import type { SecretStorageMethod } from './secret-store.js'
-import { isIsoDate, localDateString, readOpenAIPlatformBalances } from './quota/openai-platform.js'
+import { isIsoDate, localDateString, readOpenAIPlatformBalances, wasNumberedPlatformId } from './quota/openai-platform.js'
 
 const ADMIN_KEYS_URL = 'https://platform.openai.com/settings/organization/admin-keys'
 // Far longer than any OpenAI key; a stdin that never ends is cut off here.
@@ -125,6 +125,18 @@ function checkLabel(label: string, command: string): boolean {
   if (!problem) return true
   fail(`${command}: ${problem}`)
   return false
+}
+
+// A settings window can send an id after the key has disappeared. Never
+// reinterpret it as a different key's label. For a human label, prefer its
+// canonical key and never choose between multiple aliases by order.
+function balanceTarget(label: string, keys: ReturnType<typeof getOpenAIPlatformKeys>): string | undefined {
+  const id = openAIPlatformKeyId(label)
+  if (!id || label === id || keys.some(key => key.id === id)) return id
+  const matches = keys.filter(key => openAIPlatformKeyId(key.label) === id)
+  if (matches.length <= 1) return matches[0]?.id ?? id
+  fail('Several OpenAI Platform keys share that label. Use the id from codeburn platform-key list --format json.')
+  return undefined
 }
 
 export function registerOpenAIPlatformCommands(program: Command): void {
@@ -230,7 +242,8 @@ export function registerOpenAIPlatformCommands(program: Command): void {
       const configured = getOpenAIPlatformKeys()
       const exact = configured.find(k => k.id === label)
       if (!exact && !checkLabel(label, 'platform-balance set')) return
-      const id = exact?.id ?? openAIPlatformKeyId(label)
+      const id = exact?.id ?? balanceTarget(label, configured)
+      if (!id) return
       // Plain decimals only (25, 25.50, .5): no sign, exponent or currency symbol.
       const amount = /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(amountUsd.trim()) ? Number(amountUsd.trim()) : NaN
       if (!Number.isFinite(amount) || amount <= 0) {
@@ -253,7 +266,10 @@ export function registerOpenAIPlatformCommands(program: Command): void {
       const config = await readConfig()
       config.openaiPlatformBalances = {
         ...(config.openaiPlatformBalances ?? {}),
-        [id]: { amountUsd: amount, asOf, ...(opts.expires ? { expiresAt: opts.expires } : {}) },
+        [id]: {
+          amountUsd: amount, asOf, ...(opts.expires ? { expiresAt: opts.expires } : {}),
+          ...(wasNumberedPlatformId(id) ? { idVersion: 2 } : {}),
+        },
       }
       await saveConfig(config)
       const key = exact ?? configured.find(k => k.id === id)
@@ -269,8 +285,11 @@ export function registerOpenAIPlatformCommands(program: Command): void {
       const config = await readConfig()
       const entries = { ...(config.openaiPlatformBalances ?? {}) }
       // A balance can outlive its key. Prefer its exact id even in that case.
-      const id = Object.hasOwn(entries, label) ? label : openAIPlatformKeyId(label)
-      const display = getOpenAIPlatformKeys().find(k => k.id === id)?.label ?? (openAIPlatformKeyLabel(label) || label)
+      const configured = getOpenAIPlatformKeys()
+      const saved = Object.hasOwn(entries, label) ? label : openAIPlatformKeyId(label)
+      const id = Object.hasOwn(entries, saved) ? saved : balanceTarget(label, configured)
+      if (id === undefined) return
+      const display = configured.find(k => k.id === id)?.label ?? (openAIPlatformKeyLabel(label) || label)
       if (!id || !Object.hasOwn(entries, id)) {
         console.log(`No OpenAI Platform balance "${display}"`)
         return
@@ -302,6 +321,7 @@ export function registerOpenAIPlatformCommands(program: Command): void {
           amountUsd: entry.amountUsd,
           asOf: entry.asOf,
           ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
+          ...(entry.needsConfirmation ? { needsConfirmation: true } : {}),
         }))
       if (opts.format === 'json') {
         console.log(JSON.stringify({ balances: list }, null, 2))
@@ -314,6 +334,7 @@ export function registerOpenAIPlatformCommands(program: Command): void {
       console.log('')
       for (const b of list) {
         console.log(`  ${b.label.padEnd(16)} ${money(b.amountUsd).padStart(10)}  as of ${b.asOf}${b.expiresAt ? `, expires ${b.expiresAt}` : ''}`)
+        if (b.needsConfirmation) console.log(`    Unassigned balance (${b.id}). Re-enter it for the correct key to estimate credits.`)
       }
       console.log('')
     })

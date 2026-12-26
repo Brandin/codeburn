@@ -2,9 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Command } from 'commander'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { saveConfig } from '../src/config.js'
+import { registerOpenAIPlatformCommands } from '../src/platform-key-cli.js'
 import { OPENAI_PLATFORM_ACCESS_DENIED, saveOpenAIPlatformKey, type OpenAIPlatformKey } from '../src/providers/openai-platform-keys.js'
 import { clearOpenAIPlatformState, type OpenAIPlatformDailySpend } from '../src/providers/openai-platform.js'
 import { QUOTA_PROVIDER_IDS, collectQuota, renderQuotaTable, type QuotaReport } from '../src/quota/index.js'
@@ -21,6 +23,12 @@ import {
   type PlatformAccountReport,
 } from '../src/quota/openai-platform.js'
 import { setHome } from './setup/home.js'
+import { keyRing, normalizedPreferred, parseDockPrefs } from '../windows/src/lib/dockPrefs'
+import { isValidKeyId } from '../windows/src/lib/platformKeys'
+import { ringsOnRail } from '../windows/src/lib/ringHide'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
 
 // Fake keys only; every request is answered by a stub and nothing reaches the
 // network. "Now" is mid-day UTC on 2026-10-31 (TZ is UTC in the test setup).
@@ -346,26 +354,70 @@ describe('OpenAI Platform quota against a stubbed Admin API', () => {
     vi.restoreAllMocks()
   })
 
-  it('keeps the saved Default 2 balance with its stored key when the two default env keys collide', async ({ onTestFinished }) => {
+  it.each([
+    ['store', 'Default 2'], ['env', 'Default 2'], ['store', 'alias'], ['env', 'alias'],
+  ])('keeps the balance and dock choice on the same key (%s, %s first)', async (source, first) => {
     const home = mkdtempSync(join(tmpdir(), 'codeburn-platform-quota-'))
     onTestFinished(() => rmSync(home, { recursive: true, force: true }))
     setHome(home)
-    const stored = 'sk-admin-test-quota-stored-333'
+    const numbered = 'sk-admin-test-quota-numbered-333'
     const named = 'sk-admin-test-quota-named-444'
-    await saveOpenAIPlatformKey('Default 2', stored)
-    await saveConfig({ openaiPlatformBalances: { 'default-2': { amountUsd: 50, asOf: '2026-10-01' } } })
-    process.env['OPENAI_ADMIN_KEY'] = PERSONAL_KEY
-    process.env['OPENAI_ADMIN_KEY_DEFAULT'] = named
+    const rotated = 'sk-admin-test-quota-rotated-555'
+    const addNumbered = async () => {
+      if (source === 'store') await saveOpenAIPlatformKey('Default 2', numbered)
+      else process.env['OPENAI_ADMIN_KEY_DEFAULT_2'] = numbered
+    }
+    const addPair = () => {
+      process.env['OPENAI_ADMIN_KEY'] = PERSONAL_KEY
+      process.env['OPENAI_ADMIN_KEY_DEFAULT'] = named
+    }
     const noLimit = org(() => json({}, 404))
     const account = (usd: number): Route => url => url.pathname.endsWith('/costs') ? costs([['2026-10-31', usd]]) : noLimit(url)
-    stub({ [PERSONAL_KEY]: account(1), [named]: account(3), [stored]: account(7) })
+    stub({ [PERSONAL_KEY]: account(1), [named]: account(22), [numbered]: account(33), [rotated]: account(24) })
 
+    const aliasFirst = first === 'alias'
+    if (aliasFirst) addPair()
+    else await addNumbered()
+    const chosen = (await collectOpenAIPlatformAccounts()).find(a => a.spend?.todayUsd === (aliasFirst ? 22 : 33))!
+    expect(isValidKeyId(chosen.id)).toBe(true)
+    const preferred = keyRing('openai-platform', chosen.id).id
+    const prefs = parseDockPrefs({ preferred, hiddenRings: [{ id: preferred, label: chosen.label, until: null }] })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const program = new Command()
+    registerOpenAIPlatformCommands(program)
+    await program.parseAsync(['platform-balance', 'set', chosen.id, '100', '--as-of', '2026-10-01'], { from: 'user' })
+    const remaining = aliasFirst ? 78 : 67
+    expect((await collectOpenAIPlatformAccounts()).find(a => a.id === chosen.id)?.credits?.remainingUsd).toBe(remaining)
+
+    if (aliasFirst) await addNumbered()
+    else addPair()
+    for (const [value, spend] of [[named, 22], [rotated, 24]] as const) {
+      process.env['OPENAI_ADMIN_KEY_DEFAULT'] = value
+      const accounts = await collectOpenAIPlatformAccounts()
+      expect(accounts.map(a => [a.id, a.spend?.todayUsd, a.credits?.remainingUsd])).toEqual([
+        ['default', 1, undefined],
+        [expect.stringMatching(/^default-env-[a-f0-9]{32}$/), spend, aliasFirst ? 100 - spend : undefined],
+        ['default-2', 33, aliasFirst ? undefined : 67],
+      ])
+      const ids = accounts.map(a => keyRing('openai-platform', a.id).id)
+      const target = ids[aliasFirst ? 1 : 2]
+      expect(normalizedPreferred(prefs.preferred, ids)).toBe(target)
+      expect([...ringsOnRail(ids, prefs.hiddenRings, NOW.getTime())]).toEqual(ids.filter(id => id !== target))
+    }
+  })
+
+  it('does not apply an old numbered balance to either possible owner', async ({ onTestFinished }) => {
+    const home = mkdtempSync(join(tmpdir(), 'codeburn-platform-legacy-'))
+    onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+    setHome(home)
+    await saveConfig({ openaiPlatformBalances: { 'default-2': { amountUsd: 50, asOf: '2026-10-01' } } })
+    process.env['OPENAI_ADMIN_KEY_DEFAULT_2'] = PERSONAL_KEY
+    process.env['OPENAI_ADMIN_KEY_DEFAULT'] = PROJECT_KEY
+    const noLimit = org(() => json({}, 404))
+    stub({ [PERSONAL_KEY]: noLimit, [PROJECT_KEY]: noLimit })
     const accounts = await collectOpenAIPlatformAccounts()
-    expect(accounts.map(a => [a.id, a.spend?.todayUsd, a.credits?.remainingUsd])).toEqual([
-      ['default', 1, undefined],
-      ['default-3', 3, undefined],
-      ['default-2', 7, 43],
-    ])
+    expect(accounts.map(a => a.credits)).toEqual([undefined, undefined])
+    expect(accounts.find(a => a.id === 'default-2')?.notes?.join(' ')).toContain('Re-enter it for the correct account')
   })
 
   it('maps a 403 "Missing scopes" to accessDenied with the hint, the key and org redacted', async () => {
