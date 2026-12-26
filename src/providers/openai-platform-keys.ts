@@ -133,7 +133,7 @@ export function openAIPlatformKeyKind(value: string): OpenAIPlatformKeyKind {
 
 // ── Environment ────────────────────────────────────────────────────────
 
-function envKeyEntries(env: NodeJS.ProcessEnv): OpenAIPlatformKeyEntry[] {
+function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredOpenAIPlatformKey[]): OpenAIPlatformKeyEntry[] {
   let plain: string | undefined
   const suffixed: Array<{ name: string; suffix: string; value: string }> = []
   for (const [name, raw] of Object.entries(env)) {
@@ -161,11 +161,17 @@ function envKeyEntries(env: NodeJS.ProcessEnv): OpenAIPlatformKeyEntry[] {
   }
   if (plain && !seenValues.has(plain)) kept.unshift({ id: 'default', label: 'Default', value: plain })
 
-  const ids = new Set<string>()
+  // An explicit env id wins over a stored id. Only generated suffixes must
+  // skip all stored ids and the names of retained env keys, even later ones.
+  const reserved = new Set([...kept, ...stored].map(k => k.id))
+  const assigned = new Set<string>()
   return kept.map(k => {
     let id = k.id
-    for (let n = 2; ids.has(id); n++) id = `${k.id}-${n}`
-    ids.add(id)
+    if (assigned.has(id)) {
+      let n = 2
+      do { id = `${k.id}-${n++}` } while (reserved.has(id) || assigned.has(id))
+    }
+    assigned.add(id)
     return { id, label: k.label, keyHash: hashKey(k.value), kind: openAIPlatformKeyKind(k.value), source: 'env', value: k.value }
   })
 }
@@ -296,7 +302,7 @@ export async function saveOpenAIPlatformKey(
 
   const spec = openAIPlatformSecretSpec(id, metadataPath)
   const store = createStore(spec)
-  const saved = await withMetadataLock(metadataPath, async assertOwner => {
+  const { saved, stored } = await withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredOpenAIPlatformKeys(metadataPath)
     const previous = existing.find(k => k.id === id)
     const others = existing.filter(k => k.id !== id)
@@ -312,14 +318,15 @@ export async function saveOpenAIPlatformKey(
         throw new OpenAIPlatformKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
       }
       const row: StoredOpenAIPlatformKey = { id, label: displayLabel, keyHash: hashKey(secret), kind: openAIPlatformKeyKind(secret), storage: store.method() }
-      writeStoredKeys(metadataPath, [...others, row])
+      const stored = [...others, row]
+      writeStoredKeys(metadataPath, stored)
       if (previous && previous.storage !== row.storage) openStore(spec, previous.storage).delete()
-      return row
+      return { saved: row, stored }
     } finally {
       forgetKeyValues(id)
     }
   })
-  const shadowed = envKeyEntries(opts.env ?? process.env).some(k => k.id === id)
+  const shadowed = envKeyEntries(opts.env ?? process.env, stored).some(k => k.id === id)
   return { ...saved, ...(shadowed ? { shadowedByEnv: true as const } : {}) }
 }
 
@@ -366,24 +373,34 @@ function orderKeys(keys: OpenAIPlatformKey[]): OpenAIPlatformKey[] {
   })
 }
 
+// Discovery and value lookup must agree on which key owns each id.
+function configuredKeys(env: NodeJS.ProcessEnv, metadataPath?: string) {
+  const stored = readStoredOpenAIPlatformKeys(metadataPath)
+  const fromEnv = envKeyEntries(env, stored)
+  const ids = new Set(fromEnv.map(k => k.id))
+  const hashes = new Set(fromEnv.map(k => k.keyHash))
+  const fromStore: StoredOpenAIPlatformKey[] = []
+  for (const k of stored) {
+    // The same key stored twice, or also set in env, is one org: one source.
+    if (ids.has(k.id) || hashes.has(k.keyHash)) continue
+    ids.add(k.id)
+    hashes.add(k.keyHash)
+    fromStore.push(k)
+  }
+  return { fromEnv, fromStore }
+}
+
 /** Configured keys, without their values: env keys, then stored keys whose
  *  id and value no env key already covers. */
 export function getOpenAIPlatformKeys(
   env: NodeJS.ProcessEnv = process.env,
   opts: Pick<OpenAIPlatformKeyStoreOptions, 'metadataPath'> = {},
 ): OpenAIPlatformKey[] {
-  const fromEnv: OpenAIPlatformKey[] = envKeyEntries(env).map(({ id, label, keyHash, kind, source }) => ({ id, label, keyHash, kind, source }))
-  const ids = new Set(fromEnv.map(k => k.id))
-  const hashes = new Set(fromEnv.map(k => k.keyHash))
-  const fromStore: OpenAIPlatformKey[] = []
-  for (const k of readStoredOpenAIPlatformKeys(opts.metadataPath)) {
-    // The same key stored twice, or also set in env, is one org: one source.
-    if (ids.has(k.id) || hashes.has(k.keyHash)) continue
-    ids.add(k.id)
-    hashes.add(k.keyHash)
-    fromStore.push({ id: k.id, label: k.label, keyHash: k.keyHash, kind: k.kind, source: 'store' })
-  }
-  return orderKeys([...fromEnv, ...fromStore])
+  const { fromEnv, fromStore } = configuredKeys(env, opts.metadataPath)
+  return orderKeys([
+    ...fromEnv.map(({ id, label, keyHash, kind, source }) => ({ id, label, keyHash, kind, source })),
+    ...fromStore.map(({ id, label, keyHash, kind }) => ({ id, label, keyHash, kind, source: 'store' as const })),
+  ])
 }
 
 // Decrypting spawns PowerShell (DPAPI) or the keychain tool, so a key read
@@ -407,23 +424,20 @@ export async function readOpenAIPlatformKeyValue(
   key: Pick<OpenAIPlatformKey, 'id' | 'keyHash' | 'source'>,
   opts: OpenAIPlatformKeyStoreOptions & { env?: NodeJS.ProcessEnv } = {},
 ): Promise<string | null> {
+  const { fromEnv, fromStore } = configuredKeys(opts.env ?? process.env, opts.metadataPath)
   if (key.source === 'env') {
-    return envKeyEntries(opts.env ?? process.env).find(k => k.id === key.id && k.keyHash === key.keyHash)?.value ?? null
+    return fromEnv.find(k => k.id === key.id && k.keyHash === key.keyHash)?.value ?? null
   }
-  const { metadataPath, readMany } = storeOptions(opts)
+  // Even a memoized key may have been removed or shadowed since discovery.
+  if (!fromStore.some(k => k.id === key.id && k.keyHash === key.keyHash)) return null
   const memoKey = `${key.id}|${key.keyHash}`
   const hit = valueMemo.get(memoKey)
   if (hit) return hit
-  const stored = readStoredOpenAIPlatformKeys(metadataPath)
-  const entry = stored.find(k => k.id === key.id && k.keyHash === key.keyHash)
-  if (!entry) return null
   // The first decrypt reads every configured stored key this process has not
   // read yet, in one go: a run that fetches with N keys pays one PowerShell
   // start (DPAPI), not N in a row.
-  const configured = new Set(getOpenAIPlatformKeys(opts.env ?? process.env, { metadataPath })
-    .filter(k => k.source === 'store')
-    .map(k => `${k.id}|${k.keyHash}`))
-  const batch = [entry, ...stored.filter(k => k !== entry && configured.has(`${k.id}|${k.keyHash}`) && !valueMemo.has(`${k.id}|${k.keyHash}`))]
+  const { metadataPath, readMany } = storeOptions(opts)
+  const batch = fromStore.filter(k => !valueMemo.has(`${k.id}|${k.keyHash}`))
   const values = readMany(batch.map(k => ({ spec: openAIPlatformSecretSpec(k.id, metadataPath), method: k.storage }))).catch(() => batch.map(() => null))
   batch.forEach((k, i) => {
     const kMemo = `${k.id}|${k.keyHash}`

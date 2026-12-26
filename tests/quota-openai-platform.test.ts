@@ -1,6 +1,11 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { OPENAI_PLATFORM_ACCESS_DENIED, type OpenAIPlatformKey } from '../src/providers/openai-platform-keys.js'
+import { saveConfig } from '../src/config.js'
+import { OPENAI_PLATFORM_ACCESS_DENIED, saveOpenAIPlatformKey, type OpenAIPlatformKey } from '../src/providers/openai-platform-keys.js'
 import { clearOpenAIPlatformState, type OpenAIPlatformDailySpend } from '../src/providers/openai-platform.js'
 import { QUOTA_PROVIDER_IDS, collectQuota, renderQuotaTable, type QuotaReport } from '../src/quota/index.js'
 import type { QuotaProvider } from '../src/quota/types.js'
@@ -15,6 +20,7 @@ import {
   utcDayOfLocalMidnight,
   type PlatformAccountReport,
 } from '../src/quota/openai-platform.js'
+import { setHome } from './setup/home.js'
 
 // Fake keys only; every request is answered by a stub and nothing reaches the
 // network. "Now" is mid-day UTC on 2026-10-31 (TZ is UTC in the test setup).
@@ -338,6 +344,28 @@ describe('OpenAI Platform quota against a stubbed Admin API', () => {
     clearOpenAIPlatformState()
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('keeps the saved Default 2 balance with its stored key when the two default env keys collide', async ({ onTestFinished }) => {
+    const home = mkdtempSync(join(tmpdir(), 'codeburn-platform-quota-'))
+    onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+    setHome(home)
+    const stored = 'sk-admin-test-quota-stored-333'
+    const named = 'sk-admin-test-quota-named-444'
+    await saveOpenAIPlatformKey('Default 2', stored)
+    await saveConfig({ openaiPlatformBalances: { 'default-2': { amountUsd: 50, asOf: '2026-10-01' } } })
+    process.env['OPENAI_ADMIN_KEY'] = PERSONAL_KEY
+    process.env['OPENAI_ADMIN_KEY_DEFAULT'] = named
+    const noLimit = org(() => json({}, 404))
+    const account = (usd: number): Route => url => url.pathname.endsWith('/costs') ? costs([['2026-10-31', usd]]) : noLimit(url)
+    stub({ [PERSONAL_KEY]: account(1), [named]: account(3), [stored]: account(7) })
+
+    const accounts = await collectOpenAIPlatformAccounts()
+    expect(accounts.map(a => [a.id, a.spend?.todayUsd, a.credits?.remainingUsd])).toEqual([
+      ['default', 1, undefined],
+      ['default-3', 3, undefined],
+      ['default-2', 7, 43],
+    ])
   })
 
   it('maps a 403 "Missing scopes" to accessDenied with the hint, the key and org redacted', async () => {

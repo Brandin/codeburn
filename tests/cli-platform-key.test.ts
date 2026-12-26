@@ -106,6 +106,20 @@ describe('codeburn platform-key', () => {
     expect(JSON.parse(run(['platform-key', 'list', '--format', 'json']).stdout).keys.map((k: { id: string }) => k.id)).toEqual(['my-org'])
   })
 
+  it('lists stored Default 2 alongside both default env keys without a shadow warning', () => {
+    const env = { OPENAI_ADMIN_KEY: PERSONAL_KEY, OPENAI_ADMIN_KEY_DEFAULT: ENV_KEY }
+    const saved = run(['platform-key', 'set', 'Default 2'], { input: PROJECT_KEY, env })
+    expect(saved.status, saved.stderr).toBe(0)
+    expect(saved.stderr).not.toContain('used instead of the stored key')
+    const listed = run(['platform-key', 'list', '--format', 'json'], { env })
+    expect(listed.status, listed.stderr).toBe(0)
+    expect(JSON.parse(listed.stdout).keys).toMatchObject([
+      { id: 'default', label: 'Default', keyHash: hash12(PERSONAL_KEY), source: 'env' },
+      { id: 'default-3', label: 'Default', keyHash: hash12(ENV_KEY), source: 'env' },
+      { id: 'default-2', label: 'Default 2', keyHash: hash12(PROJECT_KEY), source: 'store', storage: 'file' },
+    ])
+  })
+
   it('takes the apps\' label rule: 1 to 32 letters, digits, spaces, "_" or "-"', () => {
     const long = run(['platform-key', 'set', 'A'.repeat(33)], { input: `${PERSONAL_KEY}\n` })
     expect(long.status).toBe(1)
