@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest'
 
 import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
 import { decodeGrokBuildUsage, grokBuildUsedPct } from '../src/quota/grok-build.js'
-import { grokBuildKeyId, grokBuildLabelProblem } from '../src/providers/grok-build-keys.js'
+import {
+  getGrokBuildKeys,
+  grokBuildKeyId,
+  grokBuildLabelProblem,
+  readGrokBuildKeyValues,
+} from '../src/providers/grok-build-keys.js'
 import { projectQuotaWindow } from '../windows/src/lib/plan'
 
 const NOW = Date.parse('2026-12-24T12:00:00.000Z')
@@ -14,6 +19,44 @@ describe('Grok Build key labels', () => {
     expect(grokBuildKeyId('P1')).toBe('p1')
     expect(grokBuildKeyId('P2')).toBe('p2')
     expect(grokBuildLabelProblem('')).not.toBeNull()
+  })
+})
+
+describe('Grok Build environment keys', () => {
+  const first = 'crsr_test_grok_build_first'
+  const second = 'crsr_test_grok_build_second'
+
+  it('gives the plain key and a distinct DEFAULT key separate ids and labels', async () => {
+    const env = { CURSOR_API_KEY_DEFAULT: second, CURSOR_API_KEY: first }
+    expect(getGrokBuildKeys({ env })).toMatchObject([
+      { id: 'default', label: 'Default' },
+      { id: 'default-2', label: 'Default 2' },
+    ])
+    expect(await readGrokBuildKeyValues({ env })).toEqual(new Map([
+      ['default', first],
+      ['default-2', second],
+    ]))
+  })
+
+  it('deduplicates values before assigning ids and skips an occupied -2 suffix', async () => {
+    const numbered = 'crsr_test_grok_build_numbered'
+    const env = {
+      CURSOR_API_KEY_TEAM__A: second,
+      CURSOR_API_KEY_TEAM_A_2: numbered,
+      CURSOR_API_KEY_TEAM_A: first,
+      CURSOR_API_KEY: first,
+    }
+    const values = await readGrokBuildKeyValues({ env })
+    expect(values).toEqual(new Map([
+      ['team-a', first],
+      ['team-a-2', numbered],
+      ['team-a-3', second],
+    ]))
+    expect(getGrokBuildKeys({ env })).toMatchObject([
+      { id: 'team-a', label: 'Team A' },
+      { id: 'team-a-2', label: 'Team A 2' },
+      { id: 'team-a-3', label: 'Team A 3' },
+    ])
   })
 })
 

@@ -119,14 +119,21 @@ function envKeyEntries(env: NodeJS.ProcessEnv): GrokBuildKeyEntry[] {
   }
   suffixed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   const seen = new Set<string>()
-  const kept: Array<{ id: string; label: string; value: string }> = []
+  const kept: Array<{ id: string; value: string }> = []
   for (const row of suffixed) {
     if (seen.has(row.value)) continue
     seen.add(row.value)
-    kept.push({ id: slugify(row.suffix), label: titleCase(row.suffix), value: row.value })
+    kept.push({ id: slugify(row.suffix), value: row.value })
   }
-  if (plain && !seen.has(plain)) kept.unshift({ id: 'default', label: 'Default', value: plain })
-  return kept.map(row => ({ ...row, keyHash: hashKey(row.value), source: 'env' as const }))
+  if (plain && !seen.has(plain)) kept.unshift({ id: 'default', value: plain })
+
+  const ids = new Set<string>()
+  return kept.map(row => {
+    let id = row.id
+    for (let n = 2; ids.has(id); n++) id = `${row.id}-${n}`
+    ids.add(id)
+    return { id, label: titleCase(id), value: row.value, keyHash: hashKey(row.value), source: 'env' }
+  })
 }
 
 let metadataMemo: { path: string; stamp: string; keys: StoredGrokBuildKey[] } | null = null
