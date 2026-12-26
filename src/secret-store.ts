@@ -23,6 +23,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { randomBytes } from 'crypto'
 import { dirname } from 'path'
 
+import { resolveSystem32Path } from './windows-paths.js'
+
 export type SecretStorageMethod = 'keychain' | 'secret-tool' | 'dpapi' | 'file'
 
 export const SECRET_STORAGE_METHODS: readonly SecretStorageMethod[] = ['keychain', 'secret-tool', 'dpapi', 'file']
@@ -251,7 +253,8 @@ const DPAPI_DECRYPT = [
 const DPAPI_BLOB = /^[0-9a-fA-F]+$/
 
 function powershell(script: string, extra: Pick<SecretCommand, 'env' | 'input'>): SecretCommand {
-  return { command: 'powershell', args: ['-NoProfile', '-NonInteractive', '-Command', script], ...extra, timeoutMs: SECRET_COMMAND_TIMEOUT_MS }
+  const command = resolveSystem32Path('WindowsPowerShell\\v1.0\\powershell.exe')
+  return { command, args: ['-NoProfile', '-NonInteractive', '-Command', script], ...extra, timeoutMs: SECRET_COMMAND_TIMEOUT_MS }
 }
 
 function decryptCommand(blobs: string[]): SecretCommand {

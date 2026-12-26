@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   SECRET_COMMAND_TIMEOUT_MS,
@@ -35,7 +35,7 @@ function fakeRunner(opts: { secretToolDaemon?: boolean } = {}): Fake {
   const run = (cmd: SecretCommand): string => {
     calls.push(cmd)
     const [verb, ...rest] = cmd.args
-    if (cmd.command === 'powershell') {
+    if (cmd.command.endsWith('\\powershell.exe')) {
       const script = cmd.args[cmd.args.length - 1]!
       if (script.includes('::Protect(')) return Buffer.from(`enc:${cmd.input!}`, 'utf-8').toString('hex')
       // One output line per CODEBURN_SECRET_BLOB_<i>: base64, or empty.
@@ -76,11 +76,13 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   rmSync(dir, { recursive: true, force: true })
 })
 
 describe('secret store', () => {
   it('Windows DPAPI: the secret goes in on stdin, lands on disk as ciphertext, and reads back', async () => {
+    vi.stubEnv('SystemRoot', 'D:\\Windows\\')
     const runner = fakeRunner()
     const store = createSecretStore(spec, { platform: 'win32', runner })
     expect(store.method()).toBe('dpapi')
@@ -94,7 +96,7 @@ describe('secret store', () => {
 
     expect(runner.calls[0]!.input).toBe(SECRET)
     for (const call of runner.calls) {
-      expect(call.command).toBe('powershell')
+      expect(call.command).toBe('D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
       expect(call.args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-Command'])
       expect(call.args.join(' ')).not.toContain(SECRET)
       // Never in the environment either, and every child is bounded.
@@ -135,6 +137,7 @@ describe('secret store', () => {
   })
 
   it('DPAPI: every blob decrypts in ONE PowerShell, in order, a missing or foreign one as null', async () => {
+    vi.stubEnv('SystemRoot', 'Windows')
     const runner = fakeRunner()
     const specs = ['personal', 'business', 'side'].map(account => ({ ...spec, account, dpapiPath: join(dir, 'keys', `${account}.dpapi`), filePath: join(dir, 'keys', `${account}.key`) }))
     specs.forEach((s, i) => openSecretStore(s, 'dpapi', runner).store(`${SECRET}-${i}`))
@@ -153,7 +156,7 @@ describe('secret store', () => {
       { spec: specs[2]!, method: 'dpapi' },
     ], runner)
     expect(values).toEqual([`${SECRET}-0`, 'sk-file-secret', `${SECRET}-1`, null, null])
-    expect(runner.calls.filter(c => c.command === 'powershell')).toHaveLength(1)
+    expect(runner.calls.map(c => c.command)).toEqual(['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'])
     expect(runner.calls[0]!.env!['CODEBURN_SECRET_COUNT']).toBe('3')
 
     // Nothing to decrypt: no PowerShell at all.
