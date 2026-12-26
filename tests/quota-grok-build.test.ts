@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
-import { decodeGrokBuildUsage, grokBuildUsedPct } from '../src/quota/grok-build.js'
+import { collectGrokBuildAccounts, decodeGrokBuildUsage, grokBuildUsedPct, type GrokBuildQuotaDeps } from '../src/quota/grok-build.js'
 import {
   getGrokBuildKeys,
   grokBuildKeyId,
@@ -15,7 +15,12 @@ import {
 } from '../src/providers/grok-build-keys.js'
 import type { SecretStore } from '../src/secret-store.js'
 import { accountBadges } from '../windows/src/lib/accounts'
+import { keyRing, normalizedPreferred, parseDockPrefs } from '../windows/src/lib/dockPrefs'
 import { projectQuotaWindow } from '../windows/src/lib/plan'
+import { ringsOnRail } from '../windows/src/lib/ringHide'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
 
 const NOW = Date.parse('2026-12-24T12:00:00.000Z')
 const DAY = 86_400_000
@@ -33,6 +38,78 @@ describe('Grok Build environment keys', () => {
   const first = 'crsr_test_grok_build_first'
   const second = 'crsr_test_grok_build_second'
   const numbered = 'crsr_test_grok_build_numbered'
+
+  function reports(env: NodeJS.ProcessEnv, overrides: Partial<GrokBuildQuotaDeps> = {}) {
+    return collectGrokBuildAccounts({ deps: {
+      keys: () => getGrokBuildKeys({ env }),
+      values: () => readGrokBuildKeyValues({ env }),
+      fetch: async (url, init) => {
+        // Distinct readings let us follow each key independently of its label or id.
+        const token = new Headers(init?.headers).get('Authorization')?.slice('Bearer '.length)
+        if (String(url).endsWith('/exchange_user_api_key')) {
+          const index = [first, second, numbered].findIndex(key => key === token)
+          return Response.json({ accessToken: String(index + 1) })
+        }
+        return Response.json({ planUsage: { totalPercentUsed: Number(token) } })
+      },
+      ...overrides,
+    } })
+  }
+
+  it.each(['DEFAULT', 'DEFAULT_2'])('keeps the dock choice on %s through additions, reordering and removals', async saved => {
+    const plain = { CURSOR_API_KEY: first }
+    const duplicate = { CURSOR_API_KEY_DEFAULT: second }
+    const explicit = { CURSOR_API_KEY_DEFAULT_2: numbered }
+    const original = saved === 'DEFAULT' ? duplicate : explicit
+    const [, chosen] = await reports({ ...plain, ...original })
+    const preferred = keyRing('grok', chosen.id).id
+    const prefs = parseDockPrefs({ preferred, hiddenRings: [{ id: preferred, label: chosen.label, until: null }] })
+    const all = await reports({ ...plain, ...duplicate, ...explicit })
+    expect(all).toMatchObject([
+      { id: 'default', label: 'Default', windows: [{ usedPct: 1 }] },
+      { id: 'default-2', label: 'Default 2', windows: [{ usedPct: 3 }] },
+      { label: 'Default 3', windows: [{ usedPct: 2 }] },
+    ])
+    const ids = all.map(row => keyRing('grok', row.id).id)
+    const target = saved === 'DEFAULT' ? ids[2] : ids[1]
+    expect.soft([...ringsOnRail(ids, prefs.hiddenRings, NOW)]).toEqual(ids.filter(id => id !== target))
+    expect.soft(normalizedPreferred(prefs.preferred, ids)).toBe(target)
+    expect(await reports({ ...explicit, ...duplicate, ...plain })).toEqual(all)
+    expect((await reports({ ...original, ...plain }))[1]).toEqual(chosen)
+    const other = saved === 'DEFAULT' ? explicit : duplicate
+    const [, remaining] = await reports({ ...plain, ...other })
+    expect(remaining.id).not.toBe(chosen.id)
+    expect(all[2].id).toMatch(/^env:[a-f0-9]+$/)
+  })
+
+  it('keeps noncanonical spellings distinct even before a canonical slug is present', async () => {
+    const early = { 'CURSOR_API_KEY_TEAM-A': second }
+    const late = { CURSOR_API_KEY_TEAM__A: numbered }
+    const [a] = await reports(early)
+    const [b] = await reports(late)
+    expect(a.id).not.toBe(b.id)
+    expect(await reports({ ...late, CURSOR_API_KEY_TEAM_A: first, ...early })).toMatchObject([
+      { id: a.id, label: 'Team A', windows: [{ usedPct: 2 }] },
+      { id: 'team-a', label: 'Team A 2', windows: [{ usedPct: 1 }] },
+      { id: b.id, label: 'Team A 3', windows: [{ usedPct: 3 }] },
+    ])
+  })
+
+  it('keeps the same report id across key rotation, read errors and refused requests', async () => {
+    const env = { CURSOR_API_KEY_DEFAULT: second }
+    const [single] = await reports(env)
+    const [, rotated] = await reports({ CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT: numbered })
+    expect(rotated.id).toBe(single.id)
+    const unread = await reports(env, { values: async () => new Map() })
+    const refused = await reports(env, { fetch: async () => new Response(null, { status: 401 }) })
+    const offline = await reports(env, { fetch: async () => { throw new Error('offline') } })
+    expect(unread).toMatchObject([{ id: single.id, available: false, error: expect.stringContaining('could not be read') }])
+    expect(refused).toMatchObject([{ id: single.id, available: false, error: expect.stringContaining('refused') }])
+    expect(offline).toMatchObject([{ id: single.id, available: false, error: 'offline' }])
+    const json = JSON.stringify([single, unread, refused, offline])
+    expect(json).not.toContain(second)
+    expect(json).not.toContain(getGrokBuildKeys({ env })[0].keyHash)
+  })
 
   it('gives the plain key and a distinct DEFAULT key separate ids and labels', async () => {
     const env = { CURSOR_API_KEY_DEFAULT: second, CURSOR_API_KEY: first }

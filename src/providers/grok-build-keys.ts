@@ -33,6 +33,8 @@ export type GrokBuildKeySource = 'store' | 'env'
 
 export type GrokBuildKey = {
   id: string
+  /** Stable quota identity when the allocated lookup id can move. */
+  reportId?: string
   label: string
   keyHash: string
   source: GrokBuildKeySource
@@ -103,9 +105,17 @@ export function grokBuildSecretSpec(id: string, metadataPath: string = grokBuild
   }
 }
 
+// Only the plain key owns "default". Each other slug belongs to its uppercase,
+// single-underscore spelling, even if a different spelling sorts ahead of it.
+// The dock saves this id, so disambiguate by literal name even when alone.
+function envReportId(name: string, slug: string): string {
+  const canonical = slug === 'default' ? ENV_PREFIX : `${ENV_PREFIX}_${slug.toUpperCase().replaceAll('-', '_')}`
+  return name === canonical ? slug : `env:${createHash('sha256').update(name).digest('hex').slice(0, 32)}`
+}
+
 function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredGrokBuildKey[]): GrokBuildKeyEntry[] {
   let plain: string | undefined
-  const suffixed: Array<{ name: string; suffix: string; value: string }> = []
+  const suffixed: Array<{ name: string; id: string; value: string }> = []
   for (const [name, raw] of Object.entries(env)) {
     if (name !== ENV_PREFIX && !name.startsWith(`${ENV_PREFIX}_`)) continue
     const value = raw?.trim()
@@ -114,18 +124,18 @@ function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredGrokBuildKey[]): Gr
       plain = value
       continue
     }
-    const suffix = name.slice(ENV_PREFIX.length + 1)
-    if (slugify(suffix)) suffixed.push({ name, suffix, value })
+    const id = slugify(name.slice(ENV_PREFIX.length + 1))
+    if (id) suffixed.push({ name, id, value })
   }
   suffixed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   const seen = new Set<string>()
-  const kept: Array<{ id: string; value: string }> = []
+  const kept: typeof suffixed = []
   for (const row of suffixed) {
     if (seen.has(row.value)) continue
     seen.add(row.value)
-    kept.push({ id: slugify(row.suffix), value: row.value })
+    kept.push(row)
   }
-  if (plain && !seen.has(plain)) kept.unshift({ id: 'default', value: plain })
+  if (plain && !seen.has(plain)) kept.unshift({ name: ENV_PREFIX, id: 'default', value: plain })
 
   // An explicit env id wins over the same stored id. Generated suffixes must
   // leave every stored id and every retained env name available to its owner.
@@ -138,7 +148,10 @@ function envKeyEntries(env: NodeJS.ProcessEnv, stored: StoredGrokBuildKey[]): Gr
       do { id = `${row.id}-${n++}` } while (reserved.has(id) || assigned.has(id))
     }
     assigned.add(id)
-    return { id, label: titleCase(id), value: row.value, keyHash: hashKey(row.value), source: 'env' }
+    return {
+      id, reportId: envReportId(row.name, row.id), label: titleCase(id),
+      value: row.value, keyHash: hashKey(row.value), source: 'env',
+    }
   })
 }
 
@@ -297,7 +310,12 @@ export function getGrokBuildKeys(opts: GrokBuildKeyOptions): GrokBuildKey[] {
   const env = envKeyEntries(opts.env, stored)
   const byId = new Map<string, GrokBuildKey>()
   for (const key of stored) byId.set(key.id, { id: key.id, label: key.label, keyHash: key.keyHash, source: 'store' })
-  for (const key of env) byId.set(key.id, { id: key.id, label: key.label, keyHash: key.keyHash, source: 'env' })
+  for (const key of env) {
+    const metadata: GrokBuildKey = { id: key.id, label: key.label, keyHash: key.keyHash, source: 'env' }
+    // Keep the quota-only id out of `grok-key list --format json`.
+    if (key.reportId !== key.id) Object.defineProperty(metadata, 'reportId', { value: key.reportId })
+    byId.set(key.id, metadata)
+  }
   return orderKeys([...byId.values()])
 }
 

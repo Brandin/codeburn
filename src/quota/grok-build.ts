@@ -158,6 +158,14 @@ async function readPlan(fetchFn: typeof fetch, token: string, signal: AbortSigna
   }
 }
 
+function reportIdentity(key: GrokBuildKey) {
+  return { id: key.reportId ?? key.id, label: key.label }
+}
+
+function unavailable(key: GrokBuildKey, error: string): GrokBuildAccountReport {
+  return { ...reportIdentity(key), available: false, windows: [], error }
+}
+
 export async function fetchGrokBuildAccountQuota(
   key: GrokBuildKey,
   value: string,
@@ -168,39 +176,32 @@ export async function fetchGrokBuildAccountQuota(
   try {
     const token = await exchangeKey(deps.fetch, value, timeout)
     if (!token) {
-      return { id: key.id, label: key.label, available: false, windows: [], error: 'Grok Build refused this API key.' }
+      return unavailable(key, 'Grok Build refused this API key.')
     }
     const usage = await postJson(deps.fetch, USAGE_URL, token, timeout)
     if (usage.status === 401 || usage.status === 403) {
-      return { id: key.id, label: key.label, available: false, windows: [], error: 'Grok Build rejected the exchanged session.' }
+      return unavailable(key, 'Grok Build rejected the exchanged session.')
     }
     if (usage.status === 429) {
-      return { id: key.id, label: key.label, available: false, windows: [], error: 'Grok Build rate-limited the quota request.' }
+      return unavailable(key, 'Grok Build rate-limited the quota request.')
     }
     if (usage.status < 200 || usage.status >= 300) {
-      return { id: key.id, label: key.label, available: false, windows: [], error: `Grok Build answered with error ${usage.status}.` }
+      return unavailable(key, `Grok Build answered with error ${usage.status}.`)
     }
     const decoded = decodeGrokBuildUsage(usage.body)
     if (!decoded) {
-      return { id: key.id, label: key.label, available: false, windows: [], error: 'Grok Build returned an unrecognized quota response.' }
+      return unavailable(key, 'Grok Build returned an unrecognized quota response.')
     }
     const plan = await readPlan(deps.fetch, token, timeout)
     return {
-      id: key.id,
-      label: key.label,
+      ...reportIdentity(key),
       available: true,
       windows: [decoded.window],
       ...(plan ? { plan } : {}),
       notes: ['Source: Grok Build API key'],
     }
   } catch (error) {
-    return {
-      id: key.id,
-      label: key.label,
-      available: false,
-      windows: [],
-      error: sanitizeError(error) || 'Grok Build quota is temporarily unavailable.',
-    }
+    return unavailable(key, sanitizeError(error) || 'Grok Build quota is temporarily unavailable.')
   }
 }
 
@@ -217,7 +218,7 @@ export async function collectGrokBuildAccounts(
     return await Promise.all(keys.map(async key => {
       const value = values.get(key.id)
       if (!value) {
-        return { id: key.id, label: key.label, available: false, windows: [], error: 'The stored Grok Build key could not be read.' }
+        return unavailable(key, 'The stored Grok Build key could not be read.')
       }
       return fetchGrokBuildAccountQuota(key, value, deps, controller.signal)
     }))
