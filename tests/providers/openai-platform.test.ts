@@ -907,7 +907,7 @@ describe('openai-platform provider', () => {
     // A fake DPAPI (hex of the plaintext) that counts PowerShell decrypts.
     function fakeDpapi(): SecretRunner {
       const run = (cmd: SecretCommand): string => {
-        if (cmd.command !== 'powershell') throw new Error(`unexpected ${cmd.command}`)
+        if (cmd.command !== 'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe') throw new Error(`unexpected ${cmd.command}`)
         const script = cmd.args[cmd.args.length - 1]!
         if (script.includes('::Protect(')) return Buffer.from(cmd.input!, 'utf-8').toString('hex')
         decrypts++
@@ -921,6 +921,7 @@ describe('openai-platform provider', () => {
       home = mkdtempSync(join(tmpdir(), 'codeburn-platform-stored-'))
       setHome(home)
       decrypts = 0
+      vi.stubEnv('SystemRoot', 'D:\\Windows')
       const runner = fakeDpapi()
       useOpenAIPlatformSecretRunner(runner)
       for (const [label, value] of [['Personal', PERSONAL_KEY], ['Business', BUSINESS_KEY], ['Side', DEFAULT_KEY]] as const) {
@@ -931,6 +932,7 @@ describe('openai-platform provider', () => {
     })
 
     afterEach(() => {
+      vi.unstubAllEnvs()
       useOpenAIPlatformSecretRunner(null)
       rmSync(home, { recursive: true, force: true })
     })
