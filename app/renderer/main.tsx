@@ -1,7 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { App } from './App'
+import { App, prepareDesktopRestore } from './App'
 import { installPageHiddenClass } from './lib/pageVisibility'
 import { clearHeadlinesOnUpgrade } from './lib/overviewSnapshot'
 import { countLaunch } from './components/StarNudge'
@@ -32,8 +32,11 @@ countLaunch()
 document.documentElement.dataset.platform =
   (window as unknown as { codeburn?: { platform?: string } }).codeburn?.platform ?? ''
 
-createRoot(root).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+const desktop = createRoot(root)
+void prepareDesktopRestore().then(() => {
+  desktop.render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  )
+})

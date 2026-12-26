@@ -1800,6 +1800,26 @@ describe('pull request list requests', () => {
     })
   })
 
+  it('warns about stale Pull Requests rows even when the shell holds a complete Overview', async () => {
+    vi.useFakeTimers()
+    const lean = overviewPayload()
+    lean.periodTotals = { '30days': { cost: lean.current.cost, calls: lean.current.calls } }
+    mocks.getOverview.mockResolvedValueOnce(lean).mockResolvedValueOnce({ ...withRows(), stale: true })
+    render(<App />)
+    await settle()
+
+    fireEvent.keyDown(document, { key: '3', metaKey: true })
+    await settle()
+    expect(screen.getByRole('link', { name: 'o/r#1' })).toBeInTheDocument()
+    expect.soft(screen.queryByText(/Some sources could not be refreshed/)).toBeInTheDocument()
+    expect(screen.getByText('not refreshed yet')).toBeInTheDocument()
+
+    fireEvent.keyDown(document, { key: 'r', metaKey: true })
+    await settle()
+    expect(screen.queryByText(/Some sources could not be refreshed/)).toBeNull()
+    expect(screen.getByText(/^refreshed /)).toBeInTheDocument()
+  })
+
   it('keeps the shell on the lean payload while the list is pending, and never draws it as an empty list', async () => {
     vi.useFakeTimers()
     localStorage.setItem('codeburn.dailyBudget', JSON.stringify({ kind: 'usd', value: 14 }))
