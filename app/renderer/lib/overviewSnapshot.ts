@@ -75,7 +75,7 @@ export function writeOverviewHeadline(key: string, payload: MenubarPayload, capt
   // Resident serve may answer progressively while a large corpus is still
   // indexing. Those totals are useful live with an indexing banner, but they
   // are not a complete exact result and must never survive a restart as one.
-  if (payload.hydration?.complete === false) return null
+  if (payload.stale || payload.hydration?.complete === false) return null
   const store = storage()
   if (!store) return null
   const current = payload.current

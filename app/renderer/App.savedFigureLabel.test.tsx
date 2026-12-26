@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { App, overviewMemoKey } from './App'
+import { App, overviewMemoKey, prepareDesktopRestore } from './App'
 import { __resetPolledMemo, primePolledMemo } from './hooks/usePolled'
 import { __resetGeneration } from './lib/generation'
 import { readOverviewHeadline, writeOverviewHeadline } from './lib/overviewSnapshot'
@@ -25,6 +25,7 @@ vi.stubGlobal('localStorage', {
 const bridge = vi.hoisted(() => ({
   getOverview: vi.fn(),
   getActReport: vi.fn(),
+  getOptimizeSnapshot: vi.fn(),
   getYield: vi.fn(),
   getModels: vi.fn(),
   getSessions: vi.fn(),
@@ -91,6 +92,7 @@ beforeEach(() => {
     bridge[name].mockReturnValue(new Promise(() => {}))
   }
   bridge.setSelection.mockResolvedValue(undefined)
+  bridge.getOptimizeSnapshot.mockResolvedValue(null)
   bridge.getProjectFilter.mockResolvedValue({ project: [], exclude: [] })
   bridge.telemetryTrack.mockResolvedValue(true)
 })
@@ -100,6 +102,110 @@ afterEach(() => {
 })
 
 describe('footer label for a figure restored from storage', () => {
+  it('discards unscoped figures before starting a filtered desktop read', async () => {
+    saveReport(thirtyDays(), payload(800), SAVED)
+    writeOverviewHeadline(thirtyDays(), payload(800), SAVED.getTime())
+    bridge.getProjectFilter.mockResolvedValue({ project: [], exclude: ['hidden'] })
+    await prepareDesktopRestore()
+    render(<App />)
+    await settle()
+    expect(screen.queryByText('$800.00')).toBeNull()
+    expect(bridge.getOverview.mock.calls).toEqual([['30days', 'all']])
+  })
+
+  it('reveals saved totals without releasing scans or repeating the pending read on window show', async () => {
+    saveReport(thirtyDays(), payload(800), SAVED)
+    let finish!: (value: MenubarPayload) => void
+    bridge.getOverview.mockReturnValue(new Promise<MenubarPayload>(resolve => { finish = resolve }))
+    render(<App />)
+    await settle()
+    expect(document.querySelector('.splash')).toBeNull()
+    expect(document.querySelector('.ov-hero-num')).toHaveTextContent('$800.00')
+    expect(footerLabel()).toBe('as of 10:00 AM')
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(bridge.getOverview).toHaveBeenCalledTimes(1)
+    expect(bridge.getActReport).not.toHaveBeenCalled()
+    expect(bridge.getOptimizeSnapshot).not.toHaveBeenCalled()
+    expect(bridge.getModels).not.toHaveBeenCalled()
+    await act(async () => { finish(payload(910)) })
+    await settle()
+    expect(document.querySelector('.ov-hero-num')).toHaveTextContent('$910.00')
+    expect(bridge.getActReport).toHaveBeenCalledTimes(1)
+    expect(bridge.getOptimizeSnapshot).toHaveBeenCalledTimes(1)
+  })
+
+  it('forces the deferred Optimize scan when Ctrl+R arrives during startup', async () => {
+    saveReport(thirtyDays(), payload(800), SAVED)
+    let finish!: (value: MenubarPayload) => void
+    bridge.getOverview.mockReturnValue(new Promise<MenubarPayload>(resolve => { finish = resolve }))
+    render(<App />)
+    expect(document.querySelector('.ov-hero-num')).toHaveTextContent('$800.00')
+    fireEvent.keyDown(document, { key: 'r', ctrlKey: true })
+    await settle()
+    expect(footerLabel()).toBe('as of 10:00 AM')
+    expect(bridge.getOptimizeSnapshot).not.toHaveBeenCalled()
+
+    await act(async () => { finish(payload(910)) })
+    await waitFor(() => expect(bridge.getOptimizeSnapshot).toHaveBeenCalledTimes(1))
+    expect(bridge.getOptimizeSnapshot.mock.calls[0]![5]).toBe(0)
+  })
+
+  it('does not abandon Today for a week scan because a saved report had no sessions', async () => {
+    stored.delete('codeburn.defaultPeriod')
+    const empty = payload(0)
+    empty.current.sessions = 0
+    saveReport(overviewMemoKey('all', 'today', null, null), empty, SAVED)
+    render(<App />)
+    await settle()
+    expect(bridge.getOverview.mock.calls).toEqual([['today', 'all']])
+  })
+
+  it.each([false, true])('finishes a progressive launch once before other scans (saved = %s)', async saved => {
+    if (saved) saveReport(thirtyDays(), payload(800), SAVED)
+    const partial = payload(500, { hydration: { complete: false, indexedFiles: 900, totalFiles: 5400 } })
+    let finish!: (value: MenubarPayload) => void
+    bridge.getOverview.mockResolvedValueOnce(partial)
+      .mockReturnValueOnce(new Promise<MenubarPayload>(resolve => { finish = resolve }))
+    render(<App />)
+    await settle()
+    expect(bridge.getOverview.mock.calls).toEqual([['30days', 'all'], ['30days', 'all']])
+    expect(document.querySelector('.ov-hero-num')).toHaveTextContent(saved ? '$800.00' : '$500.00')
+    expect(footerLabel()).toBe(saved ? 'as of 10:00 AM' : 'refreshing…')
+    expect(bridge.getActReport).not.toHaveBeenCalled()
+    expect(bridge.getOptimizeSnapshot).not.toHaveBeenCalled()
+    await act(async () => { finish(payload(910)) })
+    await settle()
+    expect(footerLabel()).toBe('refreshed just now')
+    expect(document.querySelector('.ov-hero-num')).toHaveTextContent('$910.00')
+    expect(bridge.getActReport).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not treat an unavailable source as a progressive scan or an exact headline', async () => {
+    bridge.getOverview.mockResolvedValue(payload(500, { stale: true }))
+    render(<App />)
+    await settle()
+    expect(bridge.getOverview).toHaveBeenCalledTimes(1)
+    expect(footerLabel()).not.toMatch(/^refreshed/)
+    expect(readOverviewHeadline(thirtyDays())).toBeNull()
+  })
+
+  it('bounds the follow-up and keeps the selected source on a manual retry', async () => {
+    const source = 'claude-config:aaaa000011112222'
+    stored.set('codeburn.claudeConfigSource', source)
+    const partial = payload(500, { hydration: { complete: false, indexedFiles: 900, totalFiles: 5400 } })
+    bridge.getOverview.mockResolvedValueOnce(partial)
+      .mockRejectedValueOnce({ kind: 'nonzero', message: 'read failed' })
+      .mockResolvedValueOnce(payload(910))
+    render(<App />)
+    expect(await screen.findByText(/Refresh failed/)).toBeInTheDocument()
+    expect(bridge.getOverview).toHaveBeenCalledTimes(2)
+    expect(footerLabel()).not.toMatch(/^refreshed/)
+    fireEvent.keyDown(document, { key: 'r', ctrlKey: true })
+    await settle()
+    expect(bridge.getOverview.mock.calls).toEqual(Array(3).fill(['30days', 'all', undefined, source]))
+    expect(document.querySelector('.ov-hero-num')).toHaveTextContent('$910.00')
+  })
+
   it('makes no claim while nothing is saved and the first answer is pending', async () => {
     render(<App />)
     await settle()

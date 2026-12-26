@@ -332,6 +332,19 @@ impl CodeburnCli {
     /// the child, which is the only credential channel the CLI has. They are never put on a
     /// command line and never logged.
     pub async fn fetch_quota(&self, claude_profiles: bool) -> DockQuota {
+        let started = std::time::Instant::now();
+        crate::log_line!("quota poll started");
+        let answer = self.read_quota(claude_profiles).await;
+        let result = match &answer {
+            DockQuota::Ready { .. } => "response",
+            DockQuota::CliOutdated => "outdated",
+            DockQuota::Unavailable { .. } => "unavailable",
+        };
+        crate::log_line!("quota poll {result} after {} ms", started.elapsed().as_millis());
+        answer
+    }
+
+    async fn read_quota(&self, claude_profiles: bool) -> DockQuota {
         let mut args: Vec<&str> = vec!["quota", "--format", "json"];
         if claude_profiles {
             args.push("--claude-profiles");
@@ -489,12 +502,20 @@ impl CodeburnCli {
         // byte either pipe produces restarts the clock, which is the whole point: what is
         // bounded is silence, not work.
         let activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
-        let stdout_task = tokio::spawn(drain(stdout, MAX_PAYLOAD_BYTES, activity.clone()));
-        let stderr_task = tokio::spawn(drain(stderr, MAX_STDERR_BYTES, activity.clone()));
+        // Keep both reads scoped to this request, even on cancellation or a watchdog stop.
+        let pipes = async {
+            tokio::join!(
+                drain(stdout, MAX_PAYLOAD_BYTES, activity.clone()),
+                drain(stderr, MAX_STDERR_BYTES, activity.clone())
+            )
+        };
+        tokio::pin!(pipes);
+        let mut output = None;
 
         let started = std::time::Instant::now();
         let status = loop {
             tokio::select! {
+                bytes = &mut pipes, if output.is_none() => output = Some(bytes),
                 finished = child.wait() => break finished?,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {
                     let quiet = activity
@@ -522,8 +543,14 @@ impl CodeburnCli {
             }
         };
 
-        let stdout_bytes = stdout_task.await.unwrap_or_default();
-        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        // A descendant may still hold a write handle after the CLI exits. Bound the
+        // final drain so the next poll can run, and never parse a partial response.
+        let (stdout_bytes, stderr_bytes) = match output {
+            Some(bytes) => bytes,
+            None => timeout(Duration::from_secs(2), pipes)
+                .await
+                .context("codeburn CLI output remained open after exit")?,
+        };
 
         if !status.success() {
             let msg = without_progress_lines(&String::from_utf8_lossy(&stderr_bytes));
@@ -1306,6 +1333,44 @@ mod which {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Use the test binary as a shim so this exercises the real Windows pipe handles.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn inherited_output_cannot_block_the_next_poll() {
+        const MODE: &str = "CODEBURN_TEST_PIPE_MODE";
+        let exe = std::env::current_exe().unwrap();
+        let args = ["--exact", "cli::tests::inherited_output_cannot_block_the_next_poll"];
+        match std::env::var(MODE).as_deref() {
+            Ok("shim") => {
+                // The shim exits first. The holder keeps both pipes open until its sleep ends.
+                let mut holder = Command::new(exe)
+                    .args(args)
+                    .env(MODE, "holder")
+                    .kill_on_drop(false)
+                    .spawn()
+                    .unwrap();
+                assert!(holder.try_wait().unwrap().is_none(), "pipe holder exited early");
+                return;
+            }
+            Ok("holder") => return std::thread::sleep(Duration::from_secs(6)),
+            Ok("retry") => return,
+            _ => {}
+        }
+
+        let cli = CodeburnCli::at(exe.to_string_lossy().into_owned());
+        let run = |mode: &str| {
+            let vars = [(MODE.to_owned(), mode.to_owned())];
+            let cli = &cli;
+            async move { cli.run_capture_with_env(&args, 10, &vars).await }
+        };
+        let error = timeout(Duration::from_secs(5), run("shim"))
+            .await
+            .expect("a finished CLI must release the refresh gate")
+            .unwrap_err();
+        assert!(error.to_string().contains("output remained open"));
+        assert!(run("retry").await.unwrap().contains("1 passed"));
+    }
 
     #[test]
     fn dock_quota_ready_serializes_claude_profiles_as_camel_case() {

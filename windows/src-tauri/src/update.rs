@@ -619,7 +619,9 @@ pub fn install(app: &AppHandle) -> Result<()> {
         .take()
         .context("No downloaded update to install.")?;
     set_pending_update(Some((&update.current_version, &update.version)));
+    crate::log_line!("tray update requested");
     if let Err(err) = update.install(bytes) {
+        crate::log_line!("tray update failed");
         set_pending_update(None);
         track_update_result(&update.current_version, &update.version, "install_fail");
         return Err(err.into());

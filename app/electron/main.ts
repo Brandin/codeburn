@@ -386,6 +386,7 @@ function bootstrap(): void {
       platform: process.platform,
       env: process.env,
     })
+    app.on('before-quit', () => companion?.cancelRecovery())
     const trayBootstrapped = companion.bootstrap().catch(err => console.error('menubar bootstrap failed:', err))
     // No bootstrap: nothing is installed, moved or launched until the card asks.
     macMenubar = new MacMenubar({

@@ -131,6 +131,24 @@ function unreadableFilter(error: unknown): CliError {
   return new CliError('nonzero', `Could not read the project filter${code ? ` (${code})` : ''}. Showing nothing rather than the projects it hides.`)
 }
 
+// Windows may return ENOENT for a file in the middle of the path. Check
+// the nearest existing ancestor before treating a missing filter as empty.
+function checkFilterParent(file: string): void {
+  let dir = path.dirname(file)
+  for (;;) {
+    let entry
+    try {
+      entry = fs.statSync(dir, { throwIfNoEntry: false })
+    } catch (error) {
+      throw unreadableFilter(error)
+    }
+    if (entry?.isDirectory()) return
+    const parent = path.dirname(dir)
+    if (entry || dir === parent) throw unreadableFilter({ code: 'ENOTDIR' })
+    dir = parent
+  }
+}
+
 export function readProjectFilter(): ProjectFilter {
   const filterPath = appFilterPath()
   if (filterPath === null) return EMPTY_PROJECT_FILTER
@@ -144,6 +162,7 @@ export function readProjectFilter(): ProjectFilter {
     // (EACCES on the directory, EIO) is a read that failed, and statSync rejects
     // them all the same way.
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw unreadableFilter(error)
+    if (process.platform === 'win32') checkFilterParent(filterPath)
     appFilterCache = null
     return EMPTY_PROJECT_FILTER
   }

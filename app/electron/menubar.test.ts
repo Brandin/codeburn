@@ -390,6 +390,92 @@ describe('MenubarCompanion', () => {
     expect(readCompanionSettings(stateDir)).toMatchObject({ trayExePath: TRAY_EXE, seeded: true })
   })
 
+  function monitorLaunches() {
+    stageMsi()
+    const exits: Array<(code: number | null) => void> = []
+    const original = deps()
+    const companion = new MenubarCompanion({
+      ...original,
+      launch: (exe, args, env, onExit) => {
+        original.launch(exe, args, env)
+        if (onExit) exits.push(onExit)
+      },
+    })
+    return { companion, exits }
+  }
+
+  it('recovers once from a Windows tray crash and ignores ordinary exits', async () => {
+    const { companion, exits } = monitorLaunches()
+    await companion.bootstrap()
+    exits[0]!(0) // Single-instance handoff.
+    await companion.open()
+    exits[1]!(1) // Forced close, not proof of a crash.
+    await companion.open()
+    exits[2]!(-1073741819) // Windows access violation.
+    expect(launches.map(l => l.args)).toEqual([
+      ['--reload-settings'], [], [], ['--reload-settings', '--recovered'],
+    ])
+    expect(exits).toHaveLength(3)
+    expect(cliCalls).toHaveLength(1)
+  })
+
+  it.each(['quit', 'disable', 'uninstall', 'install'] as const)(
+    'ignores a delayed tray crash after %s',
+    async action => {
+      const { companion, exits } = monitorLaunches()
+      await companion.bootstrap()
+      if (action === 'disable') await companion.setMenuBarEnabled(false)
+      else await companion[action]()
+      const count = launches.length
+      exits[0]!(0xc0000409)
+      expect(launches).toHaveLength(count)
+    },
+  )
+
+  it.each(['quit', 'disable'])('cancels pending startup on %s before changing sign-in or launching', async action => {
+    stageMsi()
+    let release!: (key: string | null) => void
+    let started!: () => void
+    const reading = new Promise<void>(resolve => { started = resolve })
+    const key = new Promise<string | null>(resolve => { release = resolve })
+    const companion = new MenubarCompanion(deps({
+      readRunKey: () => { started(); return key },
+    }))
+    const boot = companion.bootstrap()
+    await reading
+    if (action === 'quit') await companion.quit()
+    else await companion.setMenuBarEnabled(false)
+    const already = regCalls.length
+    release(null)
+    await boot
+    expect(regCalls).toHaveLength(already)
+    expect(launches.every(l => l.args[0] === '--quit')).toBe(true)
+  })
+
+  it('lets disable win if startup is already writing the sign-in entry', async () => {
+    stageMsi()
+    let release!: () => void
+    let started!: () => void
+    const adding = new Promise<void>(resolve => { started = resolve })
+    const write = new Promise<void>(resolve => { release = resolve })
+    const companion = new MenubarCompanion(deps({
+      async runReg(args: string[]) {
+        if (args[0] === runKeyArgs(true, TRAY_EXE)[0]) {
+          started()
+          await write
+        }
+        regCalls.push(args)
+      },
+    }))
+    const boot = companion.bootstrap()
+    await adding
+    const disabling = companion.setMenuBarEnabled(false)
+    release()
+    await Promise.all([boot, disabling])
+    expect(regCalls).toEqual([runKeyArgs(true, TRAY_EXE), runKeyArgs(false, TRAY_EXE)])
+    expect(launches.map(l => l.args)).toEqual([['--quit']])
+  })
+
   it('seeds the Capacity Dock on first run only', async () => {
     stageMsi()
     await new MenubarCompanion(deps()).bootstrap()
