@@ -1,5 +1,6 @@
 import type { SavedTotal } from './claude-background.js'
 import type { BillingMode } from './models.js'
+import type { PlatformCharge } from './providers/openai-platform-pricing.js'
 
 export const SPEEDS = ['standard', 'fast', 'flex', 'ultrafast'] as const
 export type Speed = typeof SPEEDS[number]
@@ -228,7 +229,9 @@ export type ParsedApiCall = {
   /// See the Platform billing fields on ParsedProviderCall.
   platformAliases?: string[]
   platformCostsOnly?: true
-  platformPartialBill?: 'token' | 'other'
+  platformCharges?: PlatformCharge[]
+  /// What the usage would cost without its current partial bill.
+  platformUsageEstimate?: number
   /// Reasoning effort the provider recorded for this call (see
   /// ParsedProviderCall.effort). Display metadata only; absent means the
   /// log recorded no usable level for this call.

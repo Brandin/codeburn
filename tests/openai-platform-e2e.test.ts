@@ -383,6 +383,88 @@ describe('openai-platform end to end', () => {
     expect(result.current.topModels).toMatchObject([{ name: 'GPT-4.1', cost: 9, calls: 100 }])
   })
 
+  it.each([false, true])('rematches original Costs lines when Usage adds an exact model (two lines: %s)', async twoLines => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const dated = 'gpt-4.1-2025-04-14'
+    const bill = [{ line_item: 'gpt-4.1, input', amount: { value: 3 } }]
+    if (twoLines) bill.push({ line_item: `${dated}, output`, amount: { value: 4 } })
+    const usage = [{ model: dated, num_model_requests: 20, input_tokens: 1_000_000 }]
+    let outage = false
+    stubHistoricalDay(`rematch-${twoLines}`, (_, costs) => costs ? outage ? null : bill : usage, 1)
+    expect((await report('all')).current.cost).toBe(twoLines ? 7 : 3)
+
+    usage.push({ model: 'gpt-4.1', num_model_requests: 80, input_tokens: 10_000_000 })
+    refresh()
+    const fresh = (await report('all')).current
+    expect(fresh).toMatchObject({ cost: twoLines ? 7 : 5, calls: 100, inputTokens: 11_000_000 })
+    outage = true
+    refresh()
+    const partial = (await report('all')).current
+    expect(partial.cost).toBe(fresh.cost)
+    expect(partial.topModels).toEqual(fresh.topModels)
+    expect(partial.estimatedCostUSD).toBe(twoLines ? 0 : 2)
+    expect(partial.costBasis).toEqual(fresh.costBasis)
+  })
+
+  it('restores the estimate for previously billed Usage when Costs replaces its token line with storage', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let bill = [{ line_item: 'gpt-4.1, input', amount: { value: 3 } }]
+    let usage: unknown[] | null = [{ model: 'gpt-4.1', num_model_requests: 20, input_tokens: 1_000_000 }]
+    stubHistoricalDay('replaced-token-line', (_, costs) => costs ? bill : usage, 1)
+    expect((await report('all')).current.cost).toBe(3)
+
+    bill = [{ line_item: 'File storage', amount: { value: 7 } }]
+    refresh()
+    const fresh = (await report('all')).current
+    expect(fresh).toMatchObject({ cost: 9, calls: 20, inputTokens: 1_000_000 })
+    usage = null
+    refresh()
+    const partial = (await report('all')).current
+    expect(partial.cost).toBe(fresh.cost)
+    expect(partial.topModels).toEqual(fresh.topModels)
+    expect(partial.estimatedCostUSD).toBe(2)
+    expect(partial.costBasis).toEqual(fresh.costBasis)
+  })
+
+  it('keeps the last Costs and Usage inputs through alternating outages and reseals', async () => {
+    const dated = { model: 'gpt-4.1-2025-04-14', num_model_requests: 20, input_tokens: 1_000_000 }
+    let usage: typeof dated[] | null = [dated]
+    // The undated name on this first bill is a cost-only row. It cannot
+    // compete with the dated Usage row when a token charge arrives.
+    let bill: { line_item: string; amount: { value: number } }[] | null = [{ line_item: 'gpt-4.1', amount: { value: 5 } }]
+    stubHistoricalDay('alternating', (key, costs) => {
+      if (key === BUSINESS_KEY) return costs ? [{ line_item: 'File storage', amount: { value: 1 } }] : []
+      return costs ? bill : usage
+    }, 1)
+    expect((await report('all')).current.cost).toBe(8)
+
+    async function reseal(cost: number, estimated: number, calls: number) {
+      // Force another hydration without advancing past the settlement cutoff.
+      await saveDailyCache({ ...await loadDailyCache(), complete: false })
+      refresh()
+      const { current } = await report('all')
+      expect(current).toMatchObject({ cost: cost + 1, estimatedCostUSD: estimated, calls })
+      const provider = current.providerDetails.find(p => p.id === 'openai-platform')!
+      expect(provider.estimatedCostUSD ?? 0).toBe(estimated)
+      expect(provider.accounts?.find(a => a.id === 'personal')?.estimatedCostUSD ?? 0).toBe(estimated)
+      const day = (await loadDailyCache()).days.find(d => d.date === '2026-10-27')!
+      expect(day.providers['openai-platform']!.accounts!.personal).toMatchObject({ cost, calls })
+    }
+
+    usage = null
+    bill = [{ line_item: 'evals | gpt-4.1, input', amount: { value: 3 } }]
+    await reseal(3, 0, 20)
+    bill = null
+    usage = [dated, { model: 'gpt-4.1', num_model_requests: 80, input_tokens: 10_000_000 }]
+    await reseal(5, 2, 100)
+    usage = null
+    bill = [{ line_item: 'File storage', amount: { value: 7 } }]
+    await reseal(29, 22, 100)
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    bill = [{ line_item: 'gpt-4.1, input', amount: { value: 15 } }]
+    await reseal(15, 0, 100)
+  })
+
   it('matches a partial token charge to cached dated usage without treating a tool as a token charge', async () => {
     delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
     let costsOnly = false

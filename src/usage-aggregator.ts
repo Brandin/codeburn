@@ -23,7 +23,7 @@ import { callBillableOutputTokens, costBasisShares, countsAsSession, sessionBill
 import { readersOf, toolOf } from './tools.js'
 import { getDateRange } from './cli-date.js'
 import { activityStreak } from './streak.js'
-import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, hasSliceData, subtractDayCost, withProviderSlice, reconcilePlatformSlice, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, hasSliceData, subtractDayCost, withProviderSlice, reconcilePlatformSlice, platformPeriodPrices, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import { buildGranularHistory, extendGranularHistory } from './granular-history.js'
 import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
@@ -1298,10 +1298,7 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   ).map(dayByTool)
   const data = buildPeriodDataFromDays(days, periodInfo.label)
 
-  // Enrich the cache-authoritative headline with fields DailyEntry cannot carry.
-  // These are all derivable only from surviving sessions (estimated-cost markers,
-  // unpriced-model detection, per-turn workflow intelligence), so they describe
-  // the live population, a subset of the carried headline.
+  // Most detail fields are only available from surviving sessions.
   const scanData = buildPeriodData(periodInfo.label, liveProjects)
   data.estimatedCostUSD = scanData.estimatedCostUSD
   data.costBasis = scanData.costBasis
@@ -1340,6 +1337,21 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   const estimatedByModel = new Map(
     scanData.models.filter(m => m.estimatedCostUSD != null).map(m => [m.name, m.estimatedCostUSD!]),
   )
+  // Platform can recover a bill or usage that the live scan missed. Replace
+  // only its share, even when another provider uses the same model name.
+  const platform = excludedAggregateOnlyProviders(pf).includes('openai-platform') ? [] : platformPeriodPrices(days)
+  if (platform.length) {
+    const adjust = (row: string, cost: number) => {
+      estimatedByModel.set(row, (estimatedByModel.get(row) ?? 0) + cost)
+      data.estimatedCostUSD = (data.estimatedCostUSD ?? 0) + cost
+    }
+    const calls = liveProjects.flatMap(p => p.sessions.flatMap(s => s.turns.flatMap(t => t.assistantCalls)))
+    for (const call of calls) {
+      if (call.provider === 'openai-platform' && call.isEstimated) adjust(modelRowKey(call.model, call.route), -call.costUSD)
+    }
+    for (const price of platform) if (price.costBasis === 'estimated') adjust(price.row, price.costUSD)
+    data.costBasis = costBasisShares([...calls.filter(c => c.provider !== 'openai-platform'), ...platform])
+  }
   if (estimatedByModel.size > 0) {
     data.models = data.models.map(m =>
       estimatedByModel.has(m.name) ? { ...m, estimatedCostUSD: estimatedByModel.get(m.name) } : m,
@@ -1542,6 +1554,7 @@ export function providerAccountsForPeriod(
   days: DailyEntry[],
   liveProjects: ProjectSummary[],
   sessionCountCacheDays: DailyEntry[],
+  platform = platformPeriodPrices(days),
 ): Record<string, ProviderAccountRow[]> | undefined {
   const sums = sumProviderAccountDays(days)
   if (sums.size === 0) return undefined
@@ -1565,11 +1578,19 @@ export function providerAccountsForPeriod(
             anonymous.set(account, (anonymous.get(account) ?? 0) + 1)
           }
         }
+        if (provider === 'openai-platform' && platform.length) continue
         for (const call of calls) {
           if (!call.isEstimated) continue
           const id = resolveProviderAccount(provider, call.account).id
           estimatedCostUSD.set(id, (estimatedCostUSD.get(id) ?? 0) + call.costUSD)
         }
+      }
+    }
+    if (provider === 'openai-platform') {
+      for (const price of platform) {
+        if (price.costBasis !== 'estimated') continue
+        const id = resolveProviderAccount(provider, price.account).id
+        estimatedCostUSD.set(id, (estimatedCostUSD.get(id) ?? 0) + price.costUSD)
       }
     }
     const sessions = new Map<string, number>()
@@ -2197,10 +2218,13 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
         && (sessionCountCacheDays ?? []).some(dayLacksSessionIdentities),
     )
   }
-  // Day slices carry no estimated split, so it comes from the live parse, the
-  // same overlay the per-model rows get in buildDurablePeriod.
+  // Platform carries its own estimate split, including on an excluded row.
   const estimatedByProvider = new Map<string, number>()
   for (const r of modelRows) estimatedByProvider.set(r.provider, (estimatedByProvider.get(r.provider) ?? 0) + r.estimatedCostUSD)
+  const platform = platformPeriodPrices(cacheDaysForPeriod ?? [])
+  if (platform.length) estimatedByProvider.set('openai-platform', platform.reduce(
+    (sum, p) => sum + (p.costBasis === 'estimated' ? p.costUSD : 0), 0,
+  ))
   for (const p of providers) {
     const estimated = estimatedByProvider.get(p.name)
     if (estimated) p.estimatedCostUSD = estimated
@@ -2209,7 +2233,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // accounts sum to it. The Claude-config scope has no day set and no accounts,
   // and an account scope is already one of the rows.
   const accountRows = cacheDaysForPeriod && !accountMatches
-    ? providerAccountsForPeriod(cacheDaysForPeriod, scanProjects, sessionCountCacheDays ?? [])
+    ? providerAccountsForPeriod(cacheDaysForPeriod, scanProjects, sessionCountCacheDays ?? [], platform)
     : undefined
   for (const p of providers) {
     if (accountRows && Object.hasOwn(accountRows, p.name)) p.accounts = accountRows[p.name]

@@ -11,6 +11,7 @@ import { parseBillingMode, type BillingMode } from './models.js'
 import { readersOf } from './tools.js'
 import { callAccountKey } from './providers/types.js'
 import { openAIPlatformEnvFingerprint } from './providers/openai-platform-keys.js'
+import type { PlatformCharge } from './providers/openai-platform-pricing.js'
 import { isGrokbotMirrorPath } from './providers/grokbot.js'
 import { grokHelperUpdates } from './providers/grok-session-dir.js'
 import { COMMIT_ID, MAX_CALL_COMMITS, MAX_CALL_PRINTED, PRINTED_ID, SPEEDS, type Speed, TOOL_STEP_CAUSES, CALL_FAILURES, type CallFailure, type ToolCall, type ToolStep } from './types.js'
@@ -124,7 +125,7 @@ export type CachedCall = {
   // See the Platform billing fields on ParsedProviderCall.
   platformAliases?: string[]
   platformCostsOnly?: true
-  platformPartialBill?: 'token' | 'other'
+  platformCharges?: PlatformCharge[]
   // Reasoning effort the provider recorded for this call (see
   // ParsedProviderCall.effort). Persisted so a warm read shows the same
   // label a cold parse would; omitted when unrecorded.
@@ -1545,7 +1546,8 @@ function validateCall(c: unknown): c is CachedCall {
     && (o['account'] === undefined || callAccountKey(o['account']) !== undefined)
     && (o['platformAliases'] === undefined || (Array.isArray(o['platformAliases']) && o['platformAliases'].every(id => callAccountKey(id) !== undefined)))
     && (o['platformCostsOnly'] === undefined || o['platformCostsOnly'] === true)
-    && (o['platformPartialBill'] === undefined || o['platformPartialBill'] === 'token' || o['platformPartialBill'] === 'other')
+    && (o['platformCharges'] === undefined || (Array.isArray(o['platformCharges']) && o['platformCharges'].every(c =>
+      c && typeof c.model === 'string' && isNum(c.cost) && (c.source === 'token' || c.source === 'other'))))
     && isOptionalString(o['effort'])
     && validateUsage(o['usage'])
 }

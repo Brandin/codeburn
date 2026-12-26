@@ -8,7 +8,7 @@ import { sweepSupersededCacheFiles } from './cache-sweep.js'
 import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.js'
 import { projectOriginKey } from './git-origin.js'
 import type { ProjectFilterTarget } from './parser.js'
-import { mergePlatformPrices, type PlatformPrice } from './providers/openai-platform-pricing.js'
+import { platformRowCosts, type PlatformPrice } from './providers/openai-platform-pricing.js'
 import { callAccountKey } from './providers/types.js'
 import type { DateRange, ProjectSummary } from './types.js'
 
@@ -716,8 +716,8 @@ export type AccountDaySlice = {
   cacheWriteTokens: number
   /// Platform usage answered for this key, but no billed row did.
   estimateOnly?: true
-  /// Until a token bill settles, preserve each price before display names
-  /// fold distinct models together. Older caches lack this evidence.
+  /// Until a token bill settles, store original charges and all Usage
+  /// estimates independently. Only uncovered estimates count toward cost.
   platformPrices?: PlatformPrice[]
   /// Evidence from the current Platform fetch only. Reloading a daily
   /// cache must not treat a past alias match as proof on a later refresh.
@@ -1856,13 +1856,31 @@ function withBilledCosts<T extends { cost: number }>(
 }
 
 function platformUsagePrices(usage: AccountDaySlice): PlatformPrice[] {
-  if (usage.platformPrices) return usage.platformPrices
+  if (usage.platformPrices) return usage.platformPrices.filter(p => p.source === 'estimated')
   // Only an explicit estimate-only marker lets us recover prices from an
   // older cache. Its model rows no longer carry the original model ids.
   if (!usage.estimateOnly) return []
   return Object.entries(usage.models ?? {}).map(([row, m]) => ({
     model: null, row, cost: m.cost, source: 'estimated',
   }))
+}
+
+// Price metadata must describe the same rows as the reconciled total. The
+// live parse alone can be missing either the bill or the usage behind it.
+export function platformPeriodPrices(days: DailyEntry[]) {
+  const prices: { account: string; row: string; costUSD: number; costBasis: 'estimated' | 'recorded' }[] = []
+  for (const day of days) {
+    const slice = day.providers['openai-platform']
+    if (!slice) continue
+    for (const [account, share] of platformShares(slice)) {
+      const costs = share.platformPrices ? platformRowCosts(share.platformPrices)
+        : Object.entries(share.models ?? {}).map(([row, m]) => ({ row, cost: m.cost, estimated: !!share.estimateOnly }))
+      for (const { row, cost, estimated } of costs) {
+        prices.push({ account, row, costUSD: cost, costBasis: estimated ? 'estimated' : 'recorded' })
+      }
+    }
+  }
+  return prices
 }
 
 function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice): AccountDaySlice {
@@ -1876,10 +1894,10 @@ function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice)
   let charges = bill.models
   const confirmed = bill.platformPrices?.filter(p => p.source !== 'estimated')
   if (confirmed?.length) {
-    merged.platformPrices = mergePlatformPrices(confirmed, platformUsagePrices(usage))
+    merged.platformPrices = [...confirmed, ...platformUsagePrices(usage)]
     merged.cost = 0
     charges = {}
-    for (const { row, cost } of merged.platformPrices) {
+    for (const { row, cost } of platformRowCosts(merged.platformPrices)) {
       const stats = Object.hasOwn(charges, row) ? charges[row]! : emptyModelStats()
       stats.cost += cost
       setOwn(charges, row, stats)

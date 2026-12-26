@@ -3226,7 +3226,7 @@ function providerCallToCachedCall(call: ParsedProviderCall): CachedCall {
     ...(call.requestCount != null ? { requestCount: call.requestCount } : {}),
     ...(call.platformAliases ? { platformAliases: call.platformAliases } : {}),
     ...(call.platformCostsOnly ? { platformCostsOnly: true } : {}),
-    ...(call.platformPartialBill ? { platformPartialBill: call.platformPartialBill } : {}),
+    ...(call.platformCharges ? { platformCharges: call.platformCharges } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
     ...(call.account ? { account: call.account } : {}),
@@ -3457,7 +3457,6 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
     ...(call.nanoAiu != null ? { nanoAiu: call.nanoAiu } : {}),
     ...(call.requestCount != null ? { requestCount: call.requestCount } : {}),
     ...(call.platformCostsOnly ? { platformCostsOnly: true } : {}),
-    ...(call.platformPartialBill ? { platformPartialBill: call.platformPartialBill } : {}),
     ...(call.route ? { route: call.route } : {}),
     ...(call.billing ? { billing: call.billing } : {}),
     ...(call.account ? { account: call.account } : {}),
@@ -3469,6 +3468,15 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
   // Alias ids belong to local reconciliation. Keep them out of serialized
   // calls, including the shallow copies passed to sync plugins.
   if (call.platformAliases) Object.defineProperty(apiCall, 'platformAliases', { value: call.platformAliases })
+  if (call.platformCharges) {
+    Object.defineProperty(apiCall, 'platformCharges', { value: call.platformCharges })
+    // A replacement bill may uncover this usage. Never turn a cost-only
+    // row into a Usage match candidate.
+    if (!call.supplementaryAccounting || u.inputTokens || u.outputTokens || u.cacheCreationInputTokens || u.cacheReadInputTokens) {
+      const estimate = apiCall.isLocalSavings ? 0 : hasPriceDiscounts() ? priceAt(true) : listCostUSD
+      Object.defineProperty(apiCall, 'platformUsageEstimate', { value: estimate })
+    }
+  }
   // Devin keeps its parse-time price because its cached model may differ from the pricing ID.
   apiCall.costBasis = call.billing === 'subscription' && storedCostUSD === 0 ? 'included'
     : apiCall.isEstimated ? 'estimated'

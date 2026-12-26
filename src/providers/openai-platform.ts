@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { calculateCost, getShortModelName, pricingModelAt } from '../models.js'
 import type { DateRange } from '../types.js'
 import { callAccountKey, type Provider, type SessionSource, type SessionParser, type ParsedProviderCall } from './types.js'
-import { matchUsageModel } from './openai-platform-pricing.js'
+import { joinPlatformPrices, type PlatformCharge } from './openai-platform-pricing.js'
 import { fetchWithTimeout } from '../fetch-utils.js'
 import { sanitizeError } from '../quota/security.js'
 import {
@@ -105,8 +105,8 @@ export type OpenAIPlatformRow = {
   // token bill landed without a line for it). 'estimated': the bill has not
   // reached this day, so the usage tokens were priced locally.
   costSource: 'billed' | 'estimated'
-  /** This charge covers its model only. Other usage still prices locally. */
-  partialBill?: 'token' | 'other'
+  /** Original lines for this row until the day's token bill settles. */
+  charges?: PlatformCharge[]
   /** Costs answered for this day, but Usage supplied no rows for it. */
   costsOnly?: true
 }
@@ -549,16 +549,12 @@ function* bucketResults<R>(pages: OpenAIPlatformPage<R>[]): Generator<{ day: str
 // (`web search tool calls | gpt-4o`, `assistants api | file search`) is a
 // tool or storage charge and keeps its whole text as its row's model. An
 // ungrouped (null) line could hold anything, tokens included.
-function costLineModel(
-  lineItem: string | null | undefined,
-  dayUsage: Map<string, UsageTotals> | undefined,
-): { model: string; tokenLine: boolean } {
+function costLine(lineItem: string | null | undefined, cost: number): PlatformCharge {
   const text = typeof lineItem === 'string' ? lineItem.trim() : ''
-  if (!text) return { model: 'unknown', tokenLine: true }
+  if (!text) return { model: 'unknown', cost, source: 'token' }
   const comma = text.indexOf(', ')
-  if (comma < 0) return { model: text, tokenLine: false }
-  const name = text.slice(0, comma).trim() || text
-  return { model: matchUsageModel(name, dayUsage) ?? name, tokenLine: true }
+  if (comma < 0) return { model: text, cost, source: 'other' }
+  return { model: text.slice(0, comma).trim() || text, cost, source: 'token' }
 }
 
 function estimateCost(model: string, day: string, usage: UsageTotals): number {
@@ -622,13 +618,7 @@ export function buildOpenAIPlatformRows(
     dayUsage.set(model, totals)
   }
 
-  const costByDay = new Map<string, Map<string, { cost: number; tokenLine: boolean }>>()
-  // Days whose token bill has landed. Costs lag usage by hours, so a day
-  // without one prices its usage locally; a settled day with one is priced by
-  // the bill alone, so a model whose line names it differently is never
-  // billed twice (once billed, once estimated). A day still settling has only
-  // part of its bill, so its unbilled models are estimated (billSettled).
-  const billedDays = new Set<string>()
+  const costByDay = new Map<string, PlatformCharge[]>()
   const skippedCurrencies = new Set<string>()
   for (const { day, result } of bucketResults(costPages ?? [])) {
     const value = result.amount?.value
@@ -641,32 +631,28 @@ export function buildOpenAIPlatformRows(
       }
       continue
     }
-    const { model, tokenLine } = costLineModel(result.line_item, usageByDay.get(day))
-    if (tokenLine) billedDays.add(day)
     let dayCosts = costByDay.get(day)
-    if (!dayCosts) costByDay.set(day, dayCosts = new Map())
-    const previous = dayCosts.get(model)
-    dayCosts.set(model, { cost: (previous?.cost ?? 0) + value, tokenLine: tokenLine || !!previous?.tokenLine })
+    if (!dayCosts) costByDay.set(day, dayCosts = [])
+    dayCosts.push(costLine(result.line_item, value))
   }
 
   const rows: OpenAIPlatformRow[] = []
   const days = [...new Set([...usageByDay.keys(), ...costByDay.keys()])].sort()
   for (const day of days) {
     const dayUsage = usageByDay.get(day)
-    const dayCosts = costByDay.get(day)
-    const settled = billedDays.has(day) && billSettled(day, nowMs)
-    const models = [...new Set([...(dayUsage?.keys() ?? []), ...(dayCosts?.keys() ?? [])])].sort()
-    for (const model of models) {
+    const dayCosts = costByDay.get(day) ?? []
+    const settled = billSettled(day, nowMs) && dayCosts.some(c => c.source === 'token')
+    const prices = joinPlatformPrices(dayCosts, dayUsage ?? new Map<string, UsageTotals>(),
+      (model, usage) => settled ? 0 : estimateCost(model, day, usage))
+    for (const model of [...prices.keys()].sort()) {
       const usage = dayUsage?.get(model)
-      const billed = dayCosts?.get(model)
-      const costSource = billed !== undefined || settled ? 'billed' : 'estimated'
-      const costUSD = billed?.cost ?? (costSource === 'estimated' && usage ? estimateCost(model, day, usage) : 0)
+      const { charges, cost } = prices.get(model)!
       const tokens = usage
         ? usage.inputTokens + usage.outputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens
         : 0
       // A zero line or offsetting charges can reverse a previously sealed
       // bill. Only an empty Usage row without a Costs line is disposable.
-      if (billed === undefined && tokens === 0 && !usage?.requestCount) continue
+      if (!charges.length && tokens === 0 && !usage?.requestCount) continue
       rows.push({
         day,
         model,
@@ -675,9 +661,9 @@ export function buildOpenAIPlatformRows(
         cacheReadInputTokens: usage?.cacheReadInputTokens ?? 0,
         cacheCreationInputTokens: usage?.cacheCreationInputTokens ?? 0,
         requestCount: usage?.requestCount ?? 0,
-        costUSD,
-        costSource,
-        ...(billed && !settled ? { partialBill: billed.tokenLine ? 'token' as const : 'other' as const } : {}),
+        costUSD: cost,
+        costSource: charges.length || settled ? 'billed' : 'estimated',
+        ...(charges.length && !settled ? { charges } : {}),
         ...(!dayUsage ? { costsOnly: true as const } : {}),
       })
     }
@@ -740,7 +726,7 @@ function createParser(
           ...(account ? { account } : {}),
           ...(read.aliases?.length ? { platformAliases: read.aliases } : {}),
           ...(row.costsOnly ? { platformCostsOnly: true } : {}),
-          ...(row.partialBill ? { platformPartialBill: row.partialBill } : {}),
+          ...(row.charges ? { platformCharges: row.charges } : {}),
           ...(row.requestCount > 1 ? { requestCount: row.requestCount } : {}),
           ...(row.requestCount === 0 ? { supplementaryAccounting: true } : {}),
           inputTokens: row.inputTokens,

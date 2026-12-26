@@ -286,10 +286,14 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           if (call.platformCostsOnly) sliceAccount.platformCostsOnly = true
           if (call.provider === 'openai-platform') {
             if (!call.isEstimated) billedPlatformSlices.add(slice)
-            const source = call.isEstimated ? 'estimated' : call.platformPartialBill
-            if (source) {
+            for (const charge of call.platformCharges ?? []) {
               const prices = sliceAccount.platformPrices ??= []
-              prices.push({ model: call.model, row: dayModelKey, cost: call.costUSD, source })
+              prices.push({ ...charge, row: modelRowKey(charge.model) })
+            }
+            const estimate = call.isEstimated ? call.costUSD : call.platformUsageEstimate
+            if (estimate !== undefined) {
+              const prices = sliceAccount.platformPrices ??= []
+              prices.push({ model: call.model, row: dayModelKey, cost: estimate, source: 'estimated' })
             }
           }
           sliceAccount.calls += callWeight
