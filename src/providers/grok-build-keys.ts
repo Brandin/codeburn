@@ -59,6 +59,10 @@ function hashKey(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 12)
 }
 
+export function matchesGrokBuildKey(key: Pick<GrokBuildKey, 'keyHash'>, value: string): boolean {
+  return hashKey(value) === key.keyHash
+}
+
 function slugify(suffix: string): string {
   return suffix.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 }
@@ -331,7 +335,18 @@ export async function readGrokBuildKeyValues(
   const out = new Map<string, string>()
   for (const key of env) out.set(key.id, key.value)
 
-  const missing = stored.filter(key => !out.has(key.id) && !valueMemo.has(key.id))
+  // Another process can rotate a stored key without clearing this process's memo.
+  const missing: StoredGrokBuildKey[] = []
+  for (const key of stored) {
+    if (out.has(key.id)) continue
+    const cached = valueMemo.get(key.id)
+    if (cached && matchesGrokBuildKey(key, cached)) {
+      out.set(key.id, cached)
+    } else {
+      valueMemo.delete(key.id)
+      missing.push(key)
+    }
+  }
   if (missing.length > 0) {
     const refs: SecretRef[] = missing.map(key => ({ spec: grokBuildSecretSpec(key.id, metadataPath), method: key.storage }))
     const values = opts.openStore
@@ -339,13 +354,10 @@ export async function readGrokBuildKeyValues(
       : await retrieveSecrets(refs, runner)
     missing.forEach((key, index) => {
       const value = values[index]
-      if (value) valueMemo.set(key.id, value)
+      if (!value || !matchesGrokBuildKey(key, value)) return
+      valueMemo.set(key.id, value)
+      out.set(key.id, value)
     })
-  }
-  for (const key of stored) {
-    if (out.has(key.id)) continue
-    const value = valueMemo.get(key.id)
-    if (value) out.set(key.id, value)
   }
   return out
 }

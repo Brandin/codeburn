@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
 import { collectGrokBuildAccounts, decodeGrokBuildUsage, grokBuildUsedPct, type GrokBuildQuotaDeps } from '../src/quota/grok-build.js'
@@ -38,20 +38,23 @@ describe('Grok Build environment keys', () => {
   const first = 'crsr_test_grok_build_first'
   const second = 'crsr_test_grok_build_second'
   const numbered = 'crsr_test_grok_build_numbered'
+  const priority = 'crsr_test_grok_build_priority'
+
+  const quotaFetch: typeof fetch = async (url, init) => {
+    // Distinct readings let us follow each key independently of its label or id.
+    const token = new Headers(init?.headers).get('Authorization')?.slice('Bearer '.length)
+    if (String(url).endsWith('/exchange_user_api_key')) {
+      const index = [first, second, numbered, priority].findIndex(key => key === token)
+      return Response.json({ accessToken: String(index + 1) })
+    }
+    return Response.json({ planUsage: { totalPercentUsed: Number(token) } })
+  }
 
   function reports(env: NodeJS.ProcessEnv, overrides: Partial<GrokBuildQuotaDeps> = {}) {
     return collectGrokBuildAccounts({ deps: {
       keys: () => getGrokBuildKeys({ env }),
       values: () => readGrokBuildKeyValues({ env }),
-      fetch: async (url, init) => {
-        // Distinct readings let us follow each key independently of its label or id.
-        const token = new Headers(init?.headers).get('Authorization')?.slice('Bearer '.length)
-        if (String(url).endsWith('/exchange_user_api_key')) {
-          const index = [first, second, numbered].findIndex(key => key === token)
-          return Response.json({ accessToken: String(index + 1) })
-        }
-        return Response.json({ planUsage: { totalPercentUsed: Number(token) } })
-      },
+      fetch: quotaFetch,
       ...overrides,
     } })
   }
@@ -137,7 +140,7 @@ describe('Grok Build environment keys', () => {
     ]))
   })
 
-  it('only shadows a stored Default 2 when the environment explicitly names it', async ({ onTestFinished }) => {
+  function mockKeyStore(env: NodeJS.ProcessEnv) {
     const dir = mkdtempSync(join(tmpdir(), 'codeburn-grok-keys-'))
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
     let value: string | null = null
@@ -149,8 +152,68 @@ describe('Grok Build environment keys', () => {
       delete: () => { value = null },
       method: () => 'keychain',
     }
-    const env = { CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT: second }
     const opts = { env, metadataPath: join(dir, 'keys.json'), createStore: () => store, openStore: () => store }
+    return { opts, store, retrieveAsync }
+  }
+
+  it('keeps a newly stored Default 2 off the discovered DEFAULT ring and recovers on refresh', async () => {
+    const env = { CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT: second, CURSOR_API_KEY_P2: priority }
+    const { opts, retrieveAsync } = mockKeyStore(env)
+    const keys = () => getGrokBuildKeys(opts)
+    const duplicate = keys().find(key => key.id === 'default-2')!
+    const fetch = vi.fn(quotaFetch)
+    const raced = await reports(env, {
+      keys,
+      fetch,
+      values: async () => {
+        await saveGrokBuildKey('Default 2', numbered, opts)
+        return readGrokBuildKeyValues(opts)
+      },
+    })
+    const unaffected = [
+      { id: 'p2', windows: [{ usedPct: 4 }] },
+      { id: 'default', windows: [{ usedPct: 1 }] },
+    ]
+    expect(raced).toMatchObject([
+      ...unaffected,
+      { id: duplicate.reportId, label: 'Default 2', available: false, windows: [] },
+    ])
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/exchange_user_api_key'))).toHaveLength(2)
+    expect(JSON.stringify(raced)).not.toContain(numbered)
+    expect(JSON.stringify(raced)).not.toContain(duplicate.keyHash)
+    expect(await reports(env, { keys, values: () => readGrokBuildKeyValues(opts) })).toMatchObject([
+      ...unaffected,
+      { id: 'default-2', label: 'Default 2', windows: [{ usedPct: 3 }] },
+      { id: duplicate.reportId, label: 'Default 3', windows: [{ usedPct: 2 }] },
+    ])
+    expect(retrieveAsync).toHaveBeenCalledTimes(2) // Save verification and one stored lookup.
+  })
+
+  it('refreshes a memoized value when another process rotates the same stored id', async () => {
+    const { opts, store } = mockKeyStore({})
+    const replacement = `${opts.metadataPath}.next`
+    await saveGrokBuildKey('P1', second, { ...opts, metadataPath: replacement })
+    await saveGrokBuildKey('P1', first, opts)
+    const read = () => reports(opts.env, { keys: () => getGrokBuildKeys(opts), values: () => readGrokBuildKeyValues(opts) })
+    expect(await read()).toMatchObject([{ id: 'p1', windows: [{ usedPct: 1 }] }])
+
+    // Publish without invoking this process's save-time cache eviction.
+    store.store(second)
+    renameSync(replacement, opts.metadataPath)
+    expect(await read()).toMatchObject([{ id: 'p1', windows: [{ usedPct: 2 }] }])
+  })
+
+  it('retries a store read that disagrees with the published metadata', async () => {
+    const { opts, retrieveAsync } = mockKeyStore({})
+    await saveGrokBuildKey('P2', second, opts)
+    retrieveAsync.mockResolvedValueOnce(numbered)
+    expect(await readGrokBuildKeyValues(opts)).toEqual(new Map())
+    expect(await readGrokBuildKeyValues(opts)).toEqual(new Map([['p2', second]]))
+  })
+
+  it('only shadows a stored Default 2 when the environment explicitly names it', async () => {
+    const env = { CURSOR_API_KEY: first, CURSOR_API_KEY_DEFAULT: second }
+    const { opts, retrieveAsync } = mockKeyStore(env)
     const saved = await saveGrokBuildKey('Default 2', numbered, opts)
     expect.soft(saved.shadowedByEnv).toBeUndefined()
     const keys = getGrokBuildKeys(opts)

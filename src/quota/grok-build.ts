@@ -8,7 +8,7 @@
 // One report per configured key. The Grok CLI login stays a separate fallback
 // when no key is configured.
 
-import { getGrokBuildKeys, readGrokBuildKeyValues, type GrokBuildKey } from '../providers/grok-build-keys.js'
+import { getGrokBuildKeys, matchesGrokBuildKey, readGrokBuildKeyValues, type GrokBuildKey } from '../providers/grok-build-keys.js'
 import { quotaRequestSignal, sanitizeError } from './security.js'
 import type { QuotaCommandWindow } from './index.js'
 
@@ -217,7 +217,8 @@ export async function collectGrokBuildAccounts(
   try {
     return await Promise.all(keys.map(async key => {
       const value = values.get(key.id)
-      if (!value) {
+      // A new stored key can take an env lookup id between discovery and the value read.
+      if (!value || !matchesGrokBuildKey(key, value)) {
         return unavailable(key, 'The stored Grok Build key could not be read.')
       }
       return fetchGrokBuildAccountQuota(key, value, deps, controller.signal)
