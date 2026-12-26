@@ -435,11 +435,11 @@ export function sanitizeDockPatch(patch: unknown): Record<string, unknown> {
 }
 
 /**
- * The rail can only rest on a provider it is showing, so a resting provider that has left the
- * set gives way to the first one still in it. CapacityDockPreferences.normalizedPreferred.
+ * The tray can save an account ring such as grok:login:cli. The switches select providers,
+ * so compare only the provider but keep the whole ring ID until its provider leaves the set.
  */
 export function normalizedPreferred(preferred: string | null, selected: string[]): string | null {
-  if (preferred !== null && selected.includes(preferred)) return preferred
+  if (preferred !== null && selected.includes(preferred.split(':', 1)[0])) return preferred
   return selected[0] ?? null
 }
 

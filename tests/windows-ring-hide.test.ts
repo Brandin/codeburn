@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
 
+import { autoSeed, keyRing, normalizedPreferred, parseDockPrefs, restingProvider } from '../windows/src/lib/dockPrefs'
 import type { QuotaWindow } from '../windows/src/lib/quota'
 import {
   activeHiddenRings,
@@ -56,6 +57,35 @@ describe('hide deadlines', () => {
     expect(hideChoiceLabel('reset', windows, NOW)).toBe('Until reset · 4h 0m')
     expect(hideChoiceLabel('expected-reset', windows, NOW)).toBe('Until expected reset · 4d 0h')
     expect(hideChoiceLabel('reset', [], NOW)).toBe('Until reset')
+  })
+})
+
+describe.each(['openai-platform', 'grok'] as const)('%s account preferences', provider => {
+  it('keeps a hide and a resting choice on the same key when the first key changes', () => {
+    const business = keyRing(provider, 'business')
+    const personal = keyRing(provider, 'personal')
+    const stored = parseDockPrefs({
+      providers: ['claude', provider],
+      preferred: business.id,
+      hiddenRings: withHiddenRing([], { id: business.id, until: null, label: 'Business' }),
+    })
+    const reordered = ['claude', personal.id, business.id]
+    const shown = [...ringsOnRail(reordered, stored.hiddenRings, NOW)]
+    expect(shown).toEqual(['claude', personal.id])
+    expect(normalizedPreferred(provider, shown)).toBe(personal.id)
+    expect(normalizedPreferred(stored.preferred, reordered)).toBe(`${provider}:business`)
+    expect(normalizedPreferred(stored.preferred, ['claude', business.id])).toBe(business.id)
+    expect(restingProvider(stored.preferred)).toBe(provider)
+    expect(autoSeed(stored, ['cursor'])).toEqual({ providers: ['claude', provider, 'cursor'] })
+  })
+
+  it('keeps an old provider choice usable without moving an ambiguous hide to a key', () => {
+    const legacy = parseDockPrefs({ preferred: provider, hiddenRings: [{ id: provider, label: 'Unspecified', until: null }] })
+    const ids = ['claude', keyRing(provider, 'business').id, keyRing(provider, 'personal').id]
+    const shown = [...ringsOnRail(ids, legacy.hiddenRings, NOW)]
+    expect(shown).toEqual(ids)
+    expect(normalizedPreferred(legacy.preferred, shown)).toBe(`${provider}:business`)
+    expect(normalizedPreferred(legacy.preferred, ['claude'])).toBe('claude')
   })
 })
 

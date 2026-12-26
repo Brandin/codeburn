@@ -16,7 +16,7 @@ import { windowSecondsForLabel } from '../lib/plan'
 import {
   DEFAULT_DOCK_PREFS, DOCK_CLAUDE_PROFILES, DOCK_DETAIL_THEMES, DOCK_GAUGE_SHAPES, DOCK_RESET_TIME_MIN_PERCENT, DOCK_SCALE_MAX, DOCK_SCALE_MIN, DOCK_SCALE_STEP,
   DOCK_THEMES, canDeselect, dockProviderAccounts, dockProviderAvailable, dockWindowMode, loadDockPrefs,
-  manageableProviders, onDockPrefsChanged, writeDockPrefs, type DockPrefs, type DockWindowMode,
+  manageableProviders, onDockPrefsChanged, restingProvider, writeDockPrefs, type DockPrefs, type DockWindowMode,
 } from '../lib/dockPrefs'
 import {
   addClaudeAccount, cliMessage, loadClaudeAccounts, renameClaudeAccount, subscribeClaudeAccounts, type ClaudeAccount,
@@ -354,8 +354,9 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
   // provider stays in the menu while its quota read is missing, so the control does not
   // present whoever else answered as if the user had picked them.
   const candidates = prefs.providers.length > 0 ? prefs.providers : all
-  const restable = candidates.filter(id => isConnected(id) || id === prefs.preferred)
-  const resting = restable.includes(prefs.preferred ?? '') ? prefs.preferred! : restable[0] ?? ''
+  const provider = restingProvider(prefs.preferred)
+  const restable = candidates.filter(id => isConnected(id) || id === provider)
+  const resting = provider && restable.includes(provider) ? provider : restable[0] ?? ''
 
   const toggleProvider = (id: string, on: boolean) => {
     const base = prefs.providers.length > 0 ? prefs.providers : all.filter(isConnected)

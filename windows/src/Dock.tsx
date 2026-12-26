@@ -50,6 +50,7 @@ import {
   dockProviderAvailable,
   dockWindowMode,
   hasResetLine,
+  keyRing,
   type DockPercentMode,
   type DockWindowMode,
   loadDockPrefs,
@@ -1247,38 +1248,31 @@ export function Dock() {
         badge: codexBadges[account.id],
       }))
     : []
-  // One ring per OpenAI Platform admin key, the first (Personal, or the unnamed key) keeping
-  // the provider's own id so a saved resting choice still lands on it. Each key is its own
-  // organization's spend, so like two Codex logins the rail always splits them, and a key
-  // OpenAI refused stays on as a dashed ring with its reason.
+  // Hides and resting choices follow the key even when a new key sorts ahead of it.
   const platformSplit = quota.platformAccounts.length > 1
   const platformBadges = accountBadges(quota.platformAccounts)
   const grokBuildSplit = quota.grokBuildAccounts.length > 1
   const grokBuildBadges = accountBadges(quota.grokBuildAccounts)
-  const grokBuildRows: Provider[] = quota.grokBuildAccounts.map((account, index) => ({
-    id: index === 0 ? 'grok' : `grok:${account.id}`,
-    baseId: 'grok',
+  const grokBuildRows: Provider[] = quota.grokBuildAccounts.map((account) => ({
+    ...keyRing('grok', account.id),
     name: `Grok ${account.label}`,
     available: account.available,
     ...(account.plan ? { plan: account.plan } : {}),
     windows: account.windows ?? [],
     ...(account.error ? { error: account.error } : {}),
     caption: account.label,
-    accountId: account.id,
     ...(grokBuildSplit ? { badge: grokBuildBadges[account.id] } : {}),
   }))
-  const platformRows: Provider[] = quota.platformAccounts.map((account, index) => {
+  const platformRows: Provider[] = quota.platformAccounts.map((account) => {
     const problem = accountProblem(account)
     const caption = ringCaption(account) ?? (account.available && account.spend ? 'This month' : null)
     return {
-      id: index === 0 ? OPENAI_PLATFORM_ID : `${OPENAI_PLATFORM_ID}:${account.id}`,
-      baseId: OPENAI_PLATFORM_ID,
+      ...keyRing(OPENAI_PLATFORM_ID, account.id),
       name: platformSplit ? `${OPENAI_PLATFORM_NAME} ${account.label}` : OPENAI_PLATFORM_NAME,
       available: account.available,
       windows: platformWindows(account),
       ...(problem ? { error: problem } : {}),
       ...(caption ? { caption } : {}),
-      accountId: account.id,
       ...(platformSplit ? { badge: platformBadges[account.id] } : {}),
       platform: account,
     }
@@ -1301,12 +1295,11 @@ export function Dock() {
     if (separateProfiles && p.id === 'claude') return profileRows
     if (p.id === 'codex' && codexRows.length > 1) return codexRows
     if (p.id === OPENAI_PLATFORM_ID && platformRows.length > 0) return platformRows
-    if (p.id === 'grok' && grokBuildRows.length > 0) {
-      // The CLI login is separate from the configured keys. Keep the old key
-      // IDs so saved preferences and temporary hides continue to follow them.
-      return p.available
-        ? [...grokBuildRows, { ...p, id: 'grok:login:cli', baseId: 'grok', caption: 'CLI' }]
-        : grokBuildRows
+    if (p.id === 'grok') {
+      // The CLI login keeps its own identity with or without configured keys.
+      if (!p.available && grokBuildRows.length > 0) return grokBuildRows
+      const login = { ...p, id: 'grok:login:cli', baseId: 'grok' }
+      return grokBuildRows.length > 0 ? [...grokBuildRows, { ...login, caption: 'CLI' }] : [login]
     }
     return [p]
   })
@@ -1656,7 +1649,7 @@ export function Dock() {
     if (!hideTarget || !prefs.enabled) setHideMenu(null)
   }, [hideTarget, prefs.enabled])
   const hideRing = (provider: Provider, until: string | null) => {
-    const label = provider.name
+    const label = provider.platform ? `${OPENAI_PLATFORM_NAME} ${provider.platform.label}` : provider.name
     const hiddenRings = withHiddenRing(prefs.hiddenRings, { id: provider.id, until, label })
     setPrefs((current) => ({ ...current, hiddenRings }))
     void writeDockPrefs({ hiddenRings }).then(setPrefs)
@@ -1667,12 +1660,16 @@ export function Dock() {
     if (interactionRef.current.dragging) return
     cancel('expand')
     cancel('collapse')
-    if (provider.id !== resolvedPreferredId) {
-      track('dock_provider_switch', { provider: provider.id })
-      // A click is the same choice as the settings menu. Latch it, or the next quota
-      // refresh's auto-seed still treats the rail as unowned and can move it back.
+    const switching = provider.id !== resolvedPreferredId
+    // Pinning an already visible provider choice also selects this particular account.
+    const pinAccount = (provider.baseId === 'grok' || provider.baseId === OPENAI_PLATFORM_ID)
+      && (prefs.preferred === null || prefs.preferred === provider.baseId)
+    if (switching || pinAccount) {
       setPrefs((current) => ({ ...current, preferred: provider.id, manualSelection: true }))
       void writeDockPrefs({ preferred: provider.id, manualSelection: true }).then(setPrefs)
+    }
+    if (switching) {
+      track('dock_provider_switch', { provider: rowBase(provider) })
       setInteraction((i) => (i.pinned ? i : { ...i, pinned: true }))
     } else {
       setInteraction((i) => ({ ...i, pinned: !i.pinned }))

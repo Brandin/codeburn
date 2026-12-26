@@ -184,11 +184,24 @@ export function onDockPrefsChanged(listener: (prefs: DockPrefs) => void): () => 
   }
 }
 
-/// CapacityDockPreferences.normalizedPreferred: the rail can only rest on a provider it is
-/// actually showing, so a resting provider that has left the set gives way to the first one
-/// still in it.
+/// An account keeps the same ring when it becomes the first or only key.
+export function keyRing(provider: 'grok' | typeof OPENAI_PLATFORM_ID, accountId: string) {
+  return { id: `${provider}:${accountId}`, baseId: provider, accountId }
+}
+
+/// Settings and auto-seeding work with providers. Only the dock selects a specific ring.
+export function restingProvider(preferred: string | null): string | null {
+  if (!preferred) return preferred
+  const provider = preferred.split(':', 1)[0]
+  return provider === OPENAI_PLATFORM_ID || provider === 'grok' || provider === 'codex' ? provider : preferred
+}
+
 export function normalizedPreferred(preferred: string | null, selected: string[]): string | null {
   if (preferred !== null && selected.includes(preferred)) return preferred
+  // Older preferences and the provider menu pick the first visible ring for that provider.
+  if (preferred === OPENAI_PLATFORM_ID || preferred === 'grok') {
+    return selected.find(id => restingProvider(id) === preferred) ?? selected[0] ?? null
+  }
   return selected[0] ?? null
 }
 
@@ -218,17 +231,18 @@ export function autoSeed(prefs: DockPrefs, connected: string[], known?: string[]
   // candidates so the cap cannot drop it to make room for whoever did answer. Only one the
   // CLI reads: a rail of separate Claude rings also saves its profile row id as the resting
   // choice, and that id is not a provider.
-  const pinned = prefs.preferred !== null
-    && !prefs.providers.includes(prefs.preferred)
-    && (known?.includes(prefs.preferred) ?? true)
-    ? [prefs.preferred]
+  const provider = restingProvider(prefs.preferred)
+  const pinned = provider !== null
+    && !prefs.providers.includes(provider)
+    && (known?.includes(provider) ?? true)
+    ? [provider]
     : []
   const desired = cappedIds([...pinned, ...prefs.providers, ...connected])
   if (desired.length === 0) return null
   if (desired.length === prefs.providers.length && desired.every((id, i) => prefs.providers[i] === id)) {
     return null
   }
-  const preferred = normalizedPreferred(prefs.preferred, desired)
+  const preferred = provider && desired.includes(provider) ? prefs.preferred : desired[0]
   // Leave a saved resting provider out of the patch when it did not change. The file is
   // shared with the desktop app, and a key this write does not mean to change stays as it was.
   if (preferred === prefs.preferred) return { providers: desired }
