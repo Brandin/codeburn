@@ -1343,12 +1343,14 @@ mod tests {
         let args = ["--exact", "cli::tests::inherited_output_cannot_block_the_next_poll"];
         match std::env::var(MODE).as_deref() {
             Ok("shim") => {
-                // The grandchild outlives the shim and holds both inherited pipes.
-                let _holder = std::process::Command::new(exe)
+                // The shim exits first. The holder keeps both pipes open until its sleep ends.
+                let mut holder = Command::new(exe)
                     .args(args)
                     .env(MODE, "holder")
+                    .kill_on_drop(false)
                     .spawn()
                     .unwrap();
+                assert!(holder.try_wait().unwrap().is_none(), "pipe holder exited early");
                 return;
             }
             Ok("holder") => return std::thread::sleep(Duration::from_secs(6)),
