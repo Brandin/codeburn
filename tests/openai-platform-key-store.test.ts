@@ -5,6 +5,7 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { GrokBuildKeyError, readStoredGrokBuildKeys, removeGrokBuildKey, saveGrokBuildKey } from '../src/providers/grok-build-keys.js'
 import {
   OPENAI_PLATFORM_ACCESS_DENIED,
   OPENAI_PLATFORM_FETCH_TTL_MS,
@@ -73,6 +74,84 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+describe.each([
+  { provider: 'OpenAI Platform', save: saveOpenAIPlatformKey, remove: removeOpenAIPlatformKey, read: readStoredOpenAIPlatformKeys, error: OpenAIPlatformKeyError },
+  { provider: 'Grok Build', save: saveGrokBuildKey, remove: removeGrokBuildKey, read: readStoredGrokBuildKeys, error: GrokBuildKeyError },
+])('$provider key mutations', ({ save, remove, read, error }) => {
+  it('keeps the second secret and its metadata when the first verification yields', async () => {
+    const vault = memoryVault()
+    const opts = { metadataPath, ...vault.opts, env: {} }
+    const first = save('My Org', PERSONAL, {
+      ...opts,
+      createStore: spec => {
+        const store = vault.opts.createStore(spec)
+        // Without serialization the second save commits before this one
+        // checks its result and deletes what it believes is a bad write.
+        return { ...store, retrieveAsync: async () => { await Promise.resolve(); return store.retrieve() } }
+      },
+    })
+    const results = await Promise.allSettled([first, save('my_org', BUSINESS, opts)])
+    expect([...vault.secrets.values()]).toEqual([BUSINESS])
+    expect(read(metadataPath)).toMatchObject([{ id: 'my-org', keyHash: hash12(BUSINESS) }])
+    expect(results.map(r => r.status)).toEqual(['fulfilled', 'fulfilled'])
+    expect(existsSync(`${metadataPath}.lock`)).toBe(false)
+  })
+
+  it('does not republish a removed row when an overlapping replacement finishes', async () => {
+    const vault = memoryVault()
+    const opts = { metadataPath, ...vault.opts, env: {} }
+    await save('Personal', PERSONAL, opts)
+    const [, removed] = await Promise.all([save('Personal', BUSINESS, opts), remove('Personal', opts)])
+    expect(removed).toEqual({ id: 'personal', removed: true })
+    expect(vault.secrets.size).toBe(0)
+    expect(read(metadataPath)).toEqual([])
+  })
+
+  it('leaves a successor’s lock, key and metadata alone if ownership changes during verification', async () => {
+    const vault = memoryVault()
+    const opts = { metadataPath, ...vault.opts, env: {} }
+    const original = await save('Personal', BUSINESS, opts)
+    const successor = JSON.stringify({ pid: process.pid, token: 'successor', at: Date.now() })
+    const replaced = save('Personal', PERSONAL, {
+      ...opts,
+      createStore: spec => {
+        const store = vault.opts.createStore(spec)
+        return {
+          ...store,
+          retrieveAsync: async () => {
+            // Simulate takeover by a CLI restoring the original value.
+            writeFileSync(`${metadataPath}.lock`, successor)
+            store.store(BUSINESS)
+            return store.retrieve()
+          },
+        }
+      },
+    })
+    await expect(replaced).rejects.toThrow(/Another CodeBurn process/)
+    expect(readFileSync(`${metadataPath}.lock`, 'utf-8')).toBe(successor)
+    expect([...vault.secrets.values()]).toEqual([BUSINESS])
+    expect(read(metadataPath)).toEqual([original])
+  })
+
+  it('cleans up a rejected read-back without exposing the secret or losing another account', async () => {
+    const vault = memoryVault()
+    const opts = { metadataPath, ...vault.opts, env: {} }
+    await save('Business', BUSINESS, opts)
+    await save('Personal', PERSONAL, opts)
+    const failed = save('Personal', PROJECT, {
+      ...opts,
+      createStore: spec => ({ ...vault.opts.createStore(spec), retrieveAsync: async () => { throw new Error(PROJECT) } }),
+    })
+    await expect(failed).rejects.toBeInstanceOf(error)
+    await expect(failed).rejects.toThrow(/^The dpapi secret store did not return the key it was given; nothing was saved\.$/)
+    expect([...vault.secrets.values()]).toEqual([BUSINESS])
+    expect(read(metadataPath)).toMatchObject([{ id: 'business', keyHash: hash12(BUSINESS) }])
+    expect(existsSync(`${metadataPath}.lock`)).toBe(false)
+    await save('Personal', PERSONAL, opts)
+    expect(read(metadataPath)).toHaveLength(2)
+  })
+})
+
 describe('openai-platform key store', () => {
   it('saves the secret in the store and only its id, label, kind and hash in the metadata file', async () => {
     const vault = memoryVault('dpapi')
@@ -116,7 +195,7 @@ describe('openai-platform key store', () => {
     expect((await saveOpenAIPlatformKey('Org 2', PERSONAL, { metadataPath, ...vault.opts, env: {} })).id).toBe('org-2')
   })
 
-  it('two saves at once both land: the metadata is re-read after the slow store, not written back stale', async () => {
+  it('keeps both accounts when different labels are saved concurrently', async () => {
     const vault = memoryVault()
     // Each read-back waits, so both saves are in flight together, the way two
     // processes (tray and desktop app) or two quick clicks are.
@@ -136,9 +215,9 @@ describe('openai-platform key store', () => {
     const vault = memoryVault()
     await saveOpenAIPlatformKey('Personal', PERSONAL, { metadataPath, ...vault.opts, env: {} })
     const stuck = (spec: SecretStoreSpec, m: SecretStorageMethod): SecretStore => ({ ...vault.opts.openStore(spec, m), delete: () => {} })
-    expect(() => removeOpenAIPlatformKey('Personal', { metadataPath, createStore: vault.opts.createStore, openStore: stuck })).toThrow(/still holds the key "Personal"/)
+    await expect(removeOpenAIPlatformKey('Personal', { metadataPath, createStore: vault.opts.createStore, openStore: stuck })).rejects.toThrow(/still holds the key "Personal"/)
     expect(readStoredOpenAIPlatformKeys(metadataPath).map(k => k.id)).toEqual(['personal'])
-    expect(removeOpenAIPlatformKey('Personal', { metadataPath, ...vault.opts })).toEqual({ id: 'personal', removed: true })
+    expect(await removeOpenAIPlatformKey('Personal', { metadataPath, ...vault.opts })).toEqual({ id: 'personal', removed: true })
   })
 
   it('reads every configured DPAPI key in ONE PowerShell on the first read, then from memory', async () => {
@@ -245,8 +324,8 @@ describe('openai-platform key store', () => {
     const vault = memoryVault()
     await saveOpenAIPlatformKey('personal', PERSONAL, { metadataPath, ...vault.opts })
     await saveOpenAIPlatformKey('business', BUSINESS, { metadataPath, ...vault.opts })
-    expect(removeOpenAIPlatformKey('Personal', { metadataPath, ...vault.opts })).toEqual({ id: 'personal', removed: true })
-    expect(removeOpenAIPlatformKey('personal', { metadataPath, ...vault.opts })).toEqual({ id: 'personal', removed: false })
+    expect(await removeOpenAIPlatformKey('Personal', { metadataPath, ...vault.opts })).toEqual({ id: 'personal', removed: true })
+    expect(await removeOpenAIPlatformKey('personal', { metadataPath, ...vault.opts })).toEqual({ id: 'personal', removed: false })
     expect([...vault.secrets.values()]).toEqual([BUSINESS])
     expect(readStoredOpenAIPlatformKeys(metadataPath).map(k => k.id)).toEqual(['business'])
   })
@@ -278,7 +357,7 @@ describe('openai-platform fingerprint with stored keys', () => {
     const replaced = fp()
     expect(replaced).not.toBe(one)
 
-    removeOpenAIPlatformKey('personal', opts)
+    await removeOpenAIPlatformKey('personal', opts)
     expect(fp()).toBe(none)
     // The file backend from the test setup (CODEBURN_SECRET_STORE=file), under the temp home.
     expect(existsSync(join(dir, '.config', 'codeburn', 'openai-platform-keys', 'personal.key'))).toBe(false)

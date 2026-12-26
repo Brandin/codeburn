@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { getConfigDir } from '../config.js'
@@ -15,6 +15,7 @@ import {
   type SecretStore,
   type SecretStoreSpec,
 } from '../secret-store.js'
+import { withKeyStoreLock, type KeyStoreMutation } from './key-store-lock.js'
 
 // Grok Build user API keys for quota. Same store shape as OpenAI Platform keys:
 // ciphertext in the OS secret store, metadata only on disk. Values are decrypted
@@ -176,38 +177,12 @@ function writeStoredKeys(metadataPath: string, keys: StoredGrokBuildKey[]): void
 
 export class GrokBuildKeyError extends Error {}
 
-const LOCK_WAIT_MS = 10_000
-const LOCK_STALE_MS = 30_000
-const LOCK_POLL_MS = 50
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-}
-
-function withMetadataLock<T>(metadataPath: string, fn: () => T): T {
-  mkdirSync(dirname(metadataPath), { recursive: true })
-  const lockPath = `${metadataPath}.lock`
-  const deadline = Date.now() + LOCK_WAIT_MS
-  let fd: number | null = null
-  while (fd === null) {
-    try {
-      fd = openSync(lockPath, 'wx', 0o600)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) { unlinkSync(lockPath); continue }
-      } catch { continue }
-      if (Date.now() > deadline) throw new GrokBuildKeyError('Another CodeBurn process is changing the Grok Build keys; try again in a moment.')
-      sleepSync(LOCK_POLL_MS)
-    }
-  }
-  try {
+function withMetadataLock<T>(metadataPath: string, change: KeyStoreMutation<T>): Promise<T> {
+  const busy = new GrokBuildKeyError('Another CodeBurn process is changing the Grok Build keys; try again in a moment.')
+  return withKeyStoreLock(metadataPath, busy, assertOwner => {
     metadataMemo = null
-    return fn()
-  } finally {
-    closeSync(fd)
-    try { unlinkSync(lockPath) } catch { /* already gone */ }
-  }
+    return change(assertOwner)
+  })
 }
 
 // Only the quota and key commands supply their environment. The session
@@ -247,43 +222,48 @@ export async function saveGrokBuildKey(
 
   const spec = grokBuildSecretSpec(id, metadataPath)
   const store = createStore(spec)
-  store.store(secret)
-  if ((await store.retrieveAsync()) !== secret) {
-    store.delete()
-    withMetadataLock(metadataPath, () => {
-      const existing = readStoredGrokBuildKeys(metadataPath)
-      if (existing.find(k => k.id === id)?.storage === store.method()) writeStoredKeys(metadataPath, existing.filter(k => k.id !== id))
-    })
-    valueMemo.delete(id)
-    throw new GrokBuildKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
-  }
-
-  const saved: StoredGrokBuildKey = { id, label: displayLabel, keyHash: hashKey(secret), storage: store.method() }
-  withMetadataLock(metadataPath, () => {
+  const saved = await withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredGrokBuildKeys(metadataPath)
     const previous = existing.find(k => k.id === id)
-    if (previous && previous.storage !== store.method()) openStore(spec, previous.storage).delete()
-    writeStoredKeys(metadataPath, [...existing.filter(k => k.id !== id), saved])
+    const others = existing.filter(k => k.id !== id)
+    store.store(secret)
+    try {
+      const readBack = await store.retrieveAsync().catch(() => null)
+      // A displaced writer must neither publish nor delete a successor's key.
+      await assertOwner()
+      if (readBack !== secret) {
+        store.delete()
+        // Only a previous key in this backend was overwritten.
+        if (previous?.storage === store.method()) writeStoredKeys(metadataPath, others)
+        throw new GrokBuildKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
+      }
+      const row: StoredGrokBuildKey = { id, label: displayLabel, keyHash: hashKey(secret), storage: store.method() }
+      writeStoredKeys(metadataPath, [...others, row])
+      if (previous && previous.storage !== row.storage) openStore(spec, previous.storage).delete()
+      return row
+    } finally {
+      valueMemo.delete(id)
+    }
   })
-  valueMemo.delete(id)
   const shadowed = envKeyEntries(opts.env).some(k => k.id === id)
   return { ...saved, ...(shadowed ? { shadowedByEnv: true as const } : {}) }
 }
 
-export function removeGrokBuildKey(label: string, opts: GrokBuildKeyStoreOptions = {}): { id: string; removed: boolean } {
+export async function removeGrokBuildKey(label: string, opts: GrokBuildKeyStoreOptions = {}): Promise<{ id: string; removed: boolean }> {
   const { metadataPath, openStore } = storeOptions(opts)
   const id = grokBuildKeyId(label)
   if (!id) return { id, removed: false }
-  return withMetadataLock(metadataPath, () => {
+  return withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredGrokBuildKeys(metadataPath)
     const entry = existing.find(k => k.id === id)
     if (!entry) return { id, removed: false }
     const store = openStore(grokBuildSecretSpec(id, metadataPath), entry.storage)
     store.delete()
     valueMemo.delete(id)
-    if (store.retrieve() !== null) {
+    if (await store.retrieveAsync() !== null) {
       throw new GrokBuildKeyError(`The ${entry.storage} secret store still holds the key "${entry.label}" after deleting it, so it stays listed.`)
     }
+    await assertOwner()
     writeStoredKeys(metadataPath, existing.filter(k => k.id !== id))
     return { id, removed: true }
   })

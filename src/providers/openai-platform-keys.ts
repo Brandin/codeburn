@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -15,6 +15,7 @@ import {
   type SecretStore,
   type SecretStoreSpec,
 } from '../secret-store.js'
+import { withKeyStoreLock, type KeyStoreMutation } from './key-store-lock.js'
 
 // Admin-key discovery for the OpenAI Platform provider (openai-platform.ts),
 // kept apart from its fetch code so the session-cache fingerprint, doctor and
@@ -263,43 +264,12 @@ function writeStoredKeys(metadataPath: string, keys: StoredOpenAIPlatformKey[]):
 
 export class OpenAIPlatformKeyError extends Error {}
 
-const LOCK_WAIT_MS = 10_000
-const LOCK_STALE_MS = 30_000
-const LOCK_POLL_MS = 50
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-}
-
-/** Run one read-modify-write of the metadata file under an exclusive lock
- *  file beside it, so two processes saving or removing keys at once (the tray
- *  and the desktop app, two terminals) never write back a stale list. The
- *  caller re-reads the metadata inside `fn`. A lock left by a dead process
- *  is taken over once it is LOCK_STALE_MS old. */
-function withMetadataLock<T>(metadataPath: string, fn: () => T): T {
-  mkdirSync(dirname(metadataPath), { recursive: true })
-  const lockPath = `${metadataPath}.lock`
-  const deadline = Date.now() + LOCK_WAIT_MS
-  let fd: number | null = null
-  while (fd === null) {
-    try {
-      fd = openSync(lockPath, 'wx', 0o600)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) { unlinkSync(lockPath); continue }
-      } catch { continue }
-      if (Date.now() > deadline) throw new OpenAIPlatformKeyError('Another CodeBurn process is changing the OpenAI Platform keys; try again in a moment.')
-      sleepSync(LOCK_POLL_MS)
-    }
-  }
-  try {
+function withMetadataLock<T>(metadataPath: string, change: KeyStoreMutation<T>): Promise<T> {
+  const busy = new OpenAIPlatformKeyError('Another CodeBurn process is changing the OpenAI Platform keys; try again in a moment.')
+  return withKeyStoreLock(metadataPath, busy, assertOwner => {
     metadataMemo = null
-    return fn()
-  } finally {
-    closeSync(fd)
-    try { unlinkSync(lockPath) } catch { /* already gone */ }
-  }
+    return change(assertOwner)
+  })
 }
 
 export type SavedOpenAIPlatformKey = StoredOpenAIPlatformKey & {
@@ -324,31 +294,31 @@ export async function saveOpenAIPlatformKey(
   const secret = value.trim()
   if (!secret.startsWith('sk-')) throw new OpenAIPlatformKeyError('That is not an OpenAI key: every OpenAI key starts with "sk-".')
 
-  // The slow part (a DPAPI encrypt and the read-back) runs outside the lock;
-  // the metadata is re-read under it, so a key another process saved or
-  // removed meanwhile is neither lost nor brought back.
   const spec = openAIPlatformSecretSpec(id, metadataPath)
   const store = createStore(spec)
-  store.store(secret)
-  if ((await store.retrieveAsync()) !== secret) {
-    store.delete()
-    // The write replaced any earlier key in this backend, so its row goes too.
-    withMetadataLock(metadataPath, () => {
-      const existing = readStoredOpenAIPlatformKeys(metadataPath)
-      if (existing.find(k => k.id === id)?.storage === store.method()) writeStoredKeys(metadataPath, existing.filter(k => k.id !== id))
-    })
-    forgetKeyValues(id)
-    throw new OpenAIPlatformKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
-  }
-
-  const saved: StoredOpenAIPlatformKey = { id, label: displayLabel, keyHash: hashKey(secret), kind: openAIPlatformKeyKind(secret), storage: store.method() }
-  withMetadataLock(metadataPath, () => {
+  const saved = await withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredOpenAIPlatformKeys(metadataPath)
     const previous = existing.find(k => k.id === id)
-    if (previous && previous.storage !== store.method()) openStore(spec, previous.storage).delete()
-    writeStoredKeys(metadataPath, [...existing.filter(k => k.id !== id), saved])
+    const others = existing.filter(k => k.id !== id)
+    store.store(secret)
+    try {
+      const readBack = await store.retrieveAsync().catch(() => null)
+      // A displaced writer must neither publish nor delete a successor's key.
+      await assertOwner()
+      if (readBack !== secret) {
+        store.delete()
+        // Only a previous key in this backend was overwritten.
+        if (previous?.storage === store.method()) writeStoredKeys(metadataPath, others)
+        throw new OpenAIPlatformKeyError(`The ${store.method()} secret store did not return the key it was given; nothing was saved.`)
+      }
+      const row: StoredOpenAIPlatformKey = { id, label: displayLabel, keyHash: hashKey(secret), kind: openAIPlatformKeyKind(secret), storage: store.method() }
+      writeStoredKeys(metadataPath, [...others, row])
+      if (previous && previous.storage !== row.storage) openStore(spec, previous.storage).delete()
+      return row
+    } finally {
+      forgetKeyValues(id)
+    }
   })
-  forgetKeyValues(id)
   const shadowed = envKeyEntries(opts.env ?? process.env).some(k => k.id === id)
   return { ...saved, ...(shadowed ? { shadowedByEnv: true as const } : {}) }
 }
@@ -357,20 +327,21 @@ export async function saveOpenAIPlatformKey(
  *  A secret the store still returns after its delete keeps its metadata row
  *  (so it can still be found and removed) and throws: a key is never reported
  *  removed while it is still on the machine. */
-export function removeOpenAIPlatformKey(label: string, opts: OpenAIPlatformKeyStoreOptions = {}): { id: string; removed: boolean } {
+export async function removeOpenAIPlatformKey(label: string, opts: OpenAIPlatformKeyStoreOptions = {}): Promise<{ id: string; removed: boolean }> {
   const { metadataPath, openStore } = storeOptions(opts)
   const id = openAIPlatformKeyId(label)
   if (!id) return { id, removed: false }
-  return withMetadataLock(metadataPath, () => {
+  return withMetadataLock(metadataPath, async assertOwner => {
     const existing = readStoredOpenAIPlatformKeys(metadataPath)
     const entry = existing.find(k => k.id === id)
     if (!entry) return { id, removed: false }
     const store = openStore(openAIPlatformSecretSpec(id, metadataPath), entry.storage)
     store.delete()
     forgetKeyValues(id)
-    if (store.retrieve() !== null) {
+    if (await store.retrieveAsync() !== null) {
       throw new OpenAIPlatformKeyError(`The ${entry.storage} secret store still holds the key "${entry.label}" after deleting it, so it stays listed. Try again, or delete it from the OS secret store by hand.`)
     }
+    await assertOwner()
     writeStoredKeys(metadataPath, existing.filter(k => k.id !== id))
     return { id, removed: true }
   })

@@ -188,10 +188,10 @@ export function registerGrokBuildKeyCommands(program: Command): void {
   keys
     .command('remove <label>')
     .description('Delete the stored key <label>. Env keys are untouched.')
-    .action((label: string) => {
+    .action(async (label: string) => {
       let result: { id: string; removed: boolean }
       try {
-        result = removeGrokBuildKey(label)
+        result = await removeGrokBuildKey(label)
       } catch (err) {
         fail(`grok-key remove: ${err instanceof GrokBuildKeyError ? err.message : 'the OS secret store could not delete the key; it is still listed.'}`)
         return

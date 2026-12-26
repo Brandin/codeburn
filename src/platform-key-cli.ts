@@ -199,10 +199,10 @@ export function registerOpenAIPlatformCommands(program: Command): void {
   keys
     .command('remove <label>')
     .description('Delete the stored key <label> (its secret and metadata). Env keys are untouched.')
-    .action((label: string) => {
+    .action(async (label: string) => {
       let result: { id: string; removed: boolean }
       try {
-        result = removeOpenAIPlatformKey(label)
+        result = await removeOpenAIPlatformKey(label)
       } catch (err) {
         fail(`platform-key remove: ${err instanceof OpenAIPlatformKeyError ? err.message : 'the OS secret store could not delete the key; it is still listed.'}`)
         return
