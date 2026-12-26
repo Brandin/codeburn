@@ -16,13 +16,24 @@ const TOP_N = 6
 
 type Series = { key: string; label: string; color: string }
 
-function makeTooltip(labels: Record<string, string>, fmt: (n: number) => string, formatPeriod = fmtDay) {
+function hasValue(value: number, includeCredits: boolean) {
+  return value > 0 || (includeCredits && value < 0)
+}
+
+function makeTooltip(
+  labels: Record<string, string>,
+  fmt: (n: number) => string,
+  formatPeriod = fmtDay,
+  includeCredits = false,
+) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return function ChartTooltip({ active, payload, label: lbl }: any) {
     if (!active || !payload?.length) return null
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const items = payload.filter((p: any) => p.value > 0).sort((a: any, b: any) => b.value - a.value)
+    const items = payload.filter((p: any) => hasValue(p.value, includeCredits)).sort((a: any, b: any) => b.value - a.value)
     if (!items.length) return null
+    // A credit sorts last, so keep the seventh row when it explains the net total.
+    const visibleItems = items[TOP_N]?.value < 0 ? items : items.slice(0, TOP_N)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const total = items.reduce((s: number, p: any) => s + p.value, 0)
     return (
@@ -30,7 +41,7 @@ function makeTooltip(labels: Record<string, string>, fmt: (n: number) => string,
         <div className="mb-1.5 font-medium text-foreground">{formatPeriod(String(lbl))}</div>
         <div className="flex flex-col gap-1">
           {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-          {items.slice(0, 6).map((p: any) => (
+          {visibleItems.map((p: any) => (
             <div key={p.dataKey} className="flex items-center gap-2">
               <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ background: p.color }} />
               <span
@@ -108,7 +119,9 @@ function GranularLines({
     for (const point of timeline.points) {
       const values = breakdown === 'sessions' ? point.sessions : point.models
       for (const value of values) {
-        const amount = unit === 'tokens' ? value.tokens : value.cost
+        // Rank by magnitude so a later credit cannot erase an earlier charge.
+        // The plotted rows below keep the original signs.
+        const amount = unit === 'tokens' ? value.tokens : Math.abs(value.cost)
         totals.set(value.seriesId, (totals.get(value.seriesId) ?? 0) + amount)
       }
     }
@@ -153,7 +166,7 @@ function GranularLines({
     // trims to nothing, landing in the established empty state. Idle buckets
     // after the first real value stay: those zeros are true.
     const firstValueIdx = rowData.findIndex(row =>
-      chartSeries.some(item => Number(row[item.key] ?? 0) > 0),
+      chartSeries.some(item => hasValue(Number(row[item.key] ?? 0), unit === 'cost')),
     )
     const rows = firstValueIdx > 0 ? rowData.slice(firstValueIdx) : firstValueIdx === 0 ? rowData : []
     return {
@@ -169,7 +182,7 @@ function GranularLines({
 
   const fmt = unit === 'tokens' ? fmtTokens : usd
   const axisFmt = (value: number | string) => (unit === 'tokens' ? fmtTokens(Number(value)) : fmtTimelineUsd(value))
-  const Tip = makeTooltip(labels, fmt, value => fmtTimelineTooltip(value, timeline.bucketMinutes))
+  const Tip = makeTooltip(labels, fmt, value => fmtTimelineTooltip(value, timeline.bucketMinutes), unit === 'cost')
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
