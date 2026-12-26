@@ -11,11 +11,12 @@ import {
 } from '../lib/appSettings'
 import { applyTheme } from '../lib/settings'
 import { TRAY_BADGE_SUPPORTED, homePath } from '../lib/platform'
-import { summaryFor, type QuotaState } from '../lib/quota'
+import { dockPeriods, summaryFor, type QuotaState } from '../lib/quota'
+import { windowSecondsForLabel } from '../lib/plan'
 import {
   DEFAULT_DOCK_PREFS, DOCK_CLAUDE_PROFILES, DOCK_DETAIL_THEMES, DOCK_GAUGE_SHAPES, DOCK_RESET_TIME_MIN_PERCENT, DOCK_SCALE_MAX, DOCK_SCALE_MIN, DOCK_SCALE_STEP,
-  DOCK_THEMES, canDeselect, loadDockPrefs, manageableProviders, onDockPrefsChanged,
-  writeDockPrefs, type DockPrefs,
+  DOCK_THEMES, canDeselect, dockWindowMode, loadDockPrefs, manageableProviders, onDockPrefsChanged,
+  writeDockPrefs, type DockPrefs, type DockWindowMode,
 } from '../lib/dockPrefs'
 import {
   addClaudeAccount, cliMessage, loadClaudeAccounts, renameClaudeAccount, subscribeClaudeAccounts, type ClaudeAccount,
@@ -302,6 +303,20 @@ function TelemetrySection() {
   )
 }
 
+// Show the duration without a model name or a changing credit balance in the menu.
+function periodLabel(label: string): string {
+  const seconds = windowSecondsForLabel(label)
+  if (!seconds) return label
+  if (seconds === 7 * 86400) return 'Weekly'
+  if (seconds === 30 * 86400 && /month/i.test(label)) return 'Monthly'
+  if (seconds === 86400) return 'Daily'
+  if (seconds % 86400 === 0) return `${seconds / 86400} days`
+  if (seconds === 3600) return '1 hour'
+  if (seconds % 3600 === 0) return `${seconds / 3600} hours`
+  if (seconds % 60 === 0) return `${seconds / 60} min`
+  return `${seconds} sec`
+}
+
 /// The mac's CapacityDockSettingsSection. These preferences live in windows-dock.json beside
 /// the rail's placement, because the dock reads that file from Rust before its page exists.
 function CapacityDockSection({ quota }: { quota: QuotaState }) {
@@ -323,6 +338,16 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
     return summary !== null && (summary.connection === 'connected' || summary.connection === 'stale')
   }
   const nameOf = (id: string) => quota.providers.find(p => p.id === id)?.name ?? id
+
+  const periodsFor = (id: string) => {
+    const pair = dockPeriods(quota.providers.find(p => p.id === id)?.windows ?? [])
+    if (pair || id !== 'claude') return pair
+    for (const profile of quota.claudeProfiles) {
+      const periods = dockPeriods(profile.windows ?? [])
+      if (periods) return periods
+    }
+    return null
+  }
 
   const all = quota.providers.map(p => p.id)
   const manageable = manageableProviders(all, prefs.providers, isConnected)
@@ -346,7 +371,7 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
     <Group
       id="stg-dock"
       title="Capacity Dock"
-      footer="Connected providers, and anything already in the dock, appear here, so a provider can always be removed even after its connection fails."
+      footer="Choose Both to show the shorter period on the outer ring and the longer period inside. You can remove a provider even if its connection fails."
     >
       <Row
         label="Show Capacity Dock"
@@ -435,6 +460,26 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
         }
       />
       <Row
+        label="Quota percentages"
+        hint="Applies to rings and hover cards. Colors always reflect usage."
+        control={
+          <div className="period-tabs stg-quota-mode" role="radiogroup" aria-label="Quota percentages">
+            {(['used', 'remaining'] as const).map(mode => (
+              <label key={mode} className={`period${prefs.percentMode === mode ? ' period-active' : ''}`}>
+                <input
+                  type="radio"
+                  name="dock-percent-mode"
+                  value={mode}
+                  checked={prefs.percentMode === mode}
+                  onChange={() => apply({ percentMode: mode })}
+                />
+                {mode === 'used' ? 'Used' : 'Remaining'}
+              </label>
+            ))}
+          </div>
+        }
+      />
+      <Row
         label="Show reset time"
         hint={`Shown under each gauge at a size of ${DOCK_RESET_TIME_MIN_PERCENT}% or larger. A gauge with a Claude profile name keeps the name.`}
         control={
@@ -465,6 +510,8 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
       ) : (
         manageable.map(id => {
           const on = prefs.providers.length > 0 ? prefs.providers.includes(id) : isConnected(id)
+          const periods = periodsFor(id)
+          const mode = dockWindowMode(prefs, id)
           return (
             <Row
               key={id}
@@ -476,12 +523,26 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
                 </span>
               }
               control={
-                <Switch
-                  ariaLabel={nameOf(id)}
-                  on={on}
-                  disabled={on && !canDeselect(id, prefs.providers.length > 0 ? prefs.providers : all.filter(isConnected), isConnected)}
-                  onToggle={() => toggleProvider(id, !on)}
-                />
+                <>
+                  {(periods || mode !== 'both') && (
+                    <Select<DockWindowMode>
+                      ariaLabel={`${nameOf(id)} quota period`}
+                      value={mode}
+                      options={[
+                        { id: 'billing', label: periods ? periodLabel(periods[1].label) : 'Longer period' },
+                        { id: 'burst', label: periods ? periodLabel(periods[0].label) : 'Shorter period' },
+                        { id: 'both', label: 'Both' },
+                      ]}
+                      onChange={value => apply({ glanceWindows: { ...prefs.glanceWindows, [id]: value } })}
+                    />
+                  )}
+                  <Switch
+                    ariaLabel={nameOf(id)}
+                    on={on}
+                    disabled={on && !canDeselect(id, prefs.providers.length > 0 ? prefs.providers : all.filter(isConnected), isConnected)}
+                    onToggle={() => toggleProvider(id, !on)}
+                  />
+                </>
               }
             />
           )

@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 
-import { hasResetLine, parseDockPrefs } from '../windows/src/lib/dockPrefs'
-import { dockWindowPair, gaugeFor, gaugeLabel, pairResetLine, resetLine, type QuotaWindow } from '../windows/src/lib/quota'
+import { dockWindowMode, hasResetLine, parseDockPrefs } from '../windows/src/lib/dockPrefs'
+import { dockGauge, dockPercent, gaugeFor, gaugeLabel, pairResetLine, resetLine, type QuotaWindow } from '../windows/src/lib/quota'
 
 const NOW = Date.parse('2027-01-15T08:00:00Z')
 const at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString()
@@ -113,8 +113,83 @@ describe('the reset line of the Windows dock', () => {
   })
 })
 
+describe('Capacity Dock display choices', () => {
+  const week = row('Weekly', 91, 4320)
+  const short = row('5-hour', 24, 45)
+  const windows = [short, week]
+
+  it('keeps the existing compact display until a provider is configured', () => {
+    const saved = parseDockPrefs({ enabled: true, showResetTime: true })
+    expect(saved.percentMode).toBe('used')
+    const mode = dockWindowMode(saved, 'codex')
+    expect(dockGauge(windows, mode, NOW, NOW).pair).toEqual(windows)
+    expect(hasResetLine(saved, 1)).toBe(true)
+  })
+
+  it('keeps provider choices independent and ignores bad entries in a saved map', () => {
+    const saved = parseDockPrefs({
+      glanceWindows: { codex: 'burst', claude: 'billing', copilot: 'wrong', other: null, '': 'both' },
+      percentMode: 'remaining',
+    })
+    expect(saved.glanceWindows).toEqual({ codex: 'burst', claude: 'billing' })
+    expect(saved.percentMode).toBe('remaining')
+    expect(dockWindowMode(saved, 'copilot')).toBe('both')
+    expect(parseDockPrefs({ glanceWindows: ['billing'], percentMode: 'invalid' }).glanceWindows).toEqual({})
+    expect(parseDockPrefs({ percentMode: 'invalid' }).percentMode).toBe('used')
+  })
+
+  it('chooses one period without including an extra monthly credit cap in the weekly ring', () => {
+    const rows = [week, row('Monthly usage limit · 2 / 5 credits', 40), short]
+    for (const [mode, window] of [['burst', short], ['billing', week]] as const) {
+      const { gauge, pair } = dockGauge(rows, mode, NOW, NOW)
+      expect(pair).toBeNull()
+      expect(gauge).toEqual({ kind: 'window', window })
+      expect(resetLine(gauge, NOW)?.text).toBe(window === short ? '45m' : '3d 0h')
+    }
+    expect(dockGauge(rows, 'both', NOW, NOW).pair).toEqual(windows)
+  })
+
+  it('keeps a real monthly limit and its forecast when a provider also has a weekly limit', () => {
+    const monthly = { ...row('Monthly', 85, 20000), runsOutAt: at(30) }
+    const rows = [short, week, monthly]
+    const { pair } = dockGauge(rows, 'both', NOW, NOW)
+    expect(pair).toEqual([short, monthly])
+    expect(pairResetLine(pair!, NOW)?.runsOut).toBe(true)
+    expect(dockGauge(rows, 'billing', NOW, NOW).gauge).toEqual({ kind: 'window', window: monthly })
+  })
+
+  it('keeps a selected live short period after the other period resets', () => {
+    const rows = [short, row('Weekly', 91, -1)]
+    const { gauge, pair } = dockGauge(rows, 'burst', NOW - 120_000, NOW)
+    expect(pair).toBeNull()
+    expect(gauge).toEqual({ kind: 'window', window: short })
+    expect(dockGauge(rows, 'billing', NOW - 120_000, NOW).gauge).toEqual(gauge)
+    expect(dockGauge(rows, 'both', NOW, NOW + 46 * 60_000).gauge).toEqual({ kind: 'unknown' })
+  })
+
+  it('falls back to the headline when a short reading disappears or belongs to another model', () => {
+    for (const rows of [[week], [week, row('5-hour · Opus', 20)], [week, row('5-hour', 74, -1)]]) {
+      expect(dockGauge(rows, 'burst', NOW, NOW).gauge).toEqual({ kind: 'window', window: week })
+    }
+  })
+
+  it('never lets a period choice hide a blocking limit or its expired reading', () => {
+    const full = row('Weekly', 100, 25)
+    const blocked = dockGauge([short, full], 'burst', NOW, NOW)
+    expect(gaugeLabel(blocked.gauge, NOW)).toBe('25m')
+    expect(dockGauge([short, full], 'burst', NOW, NOW + 26 * 60_000).gauge).toEqual({ kind: 'unknown' })
+    expect(gaugeLabel(dockGauge([row('5-hour', 100), week], 'billing', NOW, NOW).gauge)).toBe('Full')
+  })
+
+  it('converts before rounding and never invents remaining capacity from an invalid reading', () => {
+    expect(dockPercent(24.5, 'remaining')).toBe(76)
+    expect(dockPercent(103, 'remaining')).toBe(0)
+    expect(dockPercent(NaN, 'remaining')).toBeNull()
+  })
+})
+
 describe('compact quota rings', () => {
-  const pair = (windows: QuotaWindow[]) => dockWindowPair(windows, gaugeFor(windows, NOW, NOW), NOW)
+  const pair = (windows: QuotaWindow[]) => dockGauge(windows, 'both', NOW, NOW).pair
 
   it('puts the shortest window outside and the longest inside regardless of order', () => {
     const week = row('Weekly', 42, 4000)

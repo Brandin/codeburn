@@ -9,6 +9,8 @@ import { listen } from '@tauri-apps/api/event'
 
 export type DockTheme = 'graphite' | 'glass'
 export type DockGaugeShape = 'circle' | 'squircle'
+export type DockWindowMode = 'billing' | 'burst' | 'both'
+export type DockPercentMode = 'used' | 'remaining'
 /// How the rail draws Claude with more than one config directory.
 export type DockClaudeProfiles = 'combined' | 'separate'
 
@@ -68,6 +70,9 @@ export type DockPrefs = {
   claudeProfiles: DockClaudeProfiles
   /// A line under each number with the time until the reset, from DOCK_RESET_TIME_MIN_PERCENT up.
   showResetTime: boolean
+  /// Periods are shared by all profiles of a provider.
+  glanceWindows: Partial<Record<string, DockWindowMode>>
+  percentMode: DockPercentMode
 }
 
 export const DEFAULT_DOCK_PREFS: DockPrefs = {
@@ -82,6 +87,20 @@ export const DEFAULT_DOCK_PREFS: DockPrefs = {
   keepExpanded: false,
   claudeProfiles: 'combined',
   showResetTime: false,
+  glanceWindows: {},
+  percentMode: 'used',
+}
+
+// Preserve the compact dual rings when upgrading from a build without period controls.
+export function dockWindowMode(prefs: DockPrefs, id: string): DockWindowMode {
+  return Object.hasOwn(prefs.glanceWindows, id) ? prefs.glanceWindows[id] ?? 'both' : 'both'
+}
+
+function parsePeriods(raw: unknown): DockPrefs['glanceWindows'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return Object.fromEntries(Object.entries(raw).filter(([id, mode]) =>
+    id.trim() && (mode === 'billing' || mode === 'burst' || mode === 'both'),
+  ))
 }
 
 export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
@@ -98,6 +117,8 @@ export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
     keepExpanded: raw.keepExpanded === true,
     claudeProfiles: raw.claudeProfiles === 'separate' ? 'separate' : 'combined',
     showResetTime: raw.showResetTime === true,
+    glanceWindows: parsePeriods(raw.glanceWindows),
+    percentMode: raw.percentMode === 'remaining' ? 'remaining' : 'used',
   }
 }
 
