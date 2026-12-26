@@ -273,7 +273,6 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           callDay.models[dayModelKey] = model
 
           const slice = ensureSlice(callDay, call.provider, call.account)
-          if (call.provider === 'openai-platform' && !call.isEstimated) billedPlatformSlices.add(slice)
           slice.calls += callWeight
           slice.cost += call.costUSD
           slice.savingsUSD += callSavings
@@ -285,6 +284,14 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           const sliceAccount = ensureAccount(slice, call.account ?? NO_ACCOUNT_KEY)
           if (call.platformAliases) sliceAccount.platformAliases = call.platformAliases
           if (call.platformCostsOnly) sliceAccount.platformCostsOnly = true
+          if (call.provider === 'openai-platform') {
+            if (!call.isEstimated) billedPlatformSlices.add(slice)
+            const source = call.isEstimated ? 'estimated' : call.platformPartialBill
+            if (source) {
+              const prices = sliceAccount.platformPrices ??= []
+              prices.push({ model: call.model, row: dayModelKey, cost: call.costUSD, source })
+            }
+          }
           sliceAccount.calls += callWeight
           sliceAccount.cost += call.costUSD
           sliceAccount.savingsUSD += callSavings
@@ -327,6 +334,7 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
       const source = part.accounts?.[key]
       if (source?.platformAliases) share.platformAliases = source.platformAliases
       if (source?.platformCostsOnly) share.platformCostsOnly = true
+      if (source?.platformPrices) share.platformPrices = source.platformPrices
       if (!billedPlatformSlices.has(part)) share.estimateOnly = true
       // Single-key days already carry these maps on the provider itself.
       if (parts.size > 1) {

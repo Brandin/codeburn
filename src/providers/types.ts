@@ -188,6 +188,9 @@ export type ParsedProviderCall = {
   // during this fetch, and whether Costs answered without Usage for this day.
   platformAliases?: string[]
   platformCostsOnly?: true
+  // Only this model's cost is confirmed. There is no settled token bill
+  // covering other models on this key's UTC day.
+  platformPartialBill?: 'token' | 'other'
   // Reasoning effort the provider recorded for this call, validated against
   // the provider's own level vocabulary at parse time. Display metadata
   // only: never inferred from current config or token counts, and absent

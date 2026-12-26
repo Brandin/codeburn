@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { getDateRange } from '../src/cli-date.js'
 import { setIncludeOpenAIPlatformInTotals } from '../src/config.js'
-import { loadDailyCache } from '../src/daily-cache.js'
+import { loadDailyCache, saveDailyCache } from '../src/daily-cache.js'
 import { loadPricing } from '../src/models.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
 import { clearOpenAIPlatformState } from '../src/providers/openai-platform.js'
@@ -113,11 +113,11 @@ const report = (provider: string, account?: string) =>
 
 // All refreshes refer to the same closed bucket, even after the clock
 // advances far enough to trigger a cache write. A null result means HTTP 403.
-function stubHistoricalDay(cache: string, results: (key: string, costs: boolean) => unknown[] | null) {
+function stubHistoricalDay(cache: string, results: (key: string, costs: boolean) => unknown[] | null, daysAgo = 2) {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-10-28T15:00:00Z'))
   process.env['CODEBURN_CACHE_DIR'] = join(home, cache)
-  const day = utcMidnightDaysAgo(2)
+  const day = utcMidnightDaysAgo(daysAgo)
   globalThis.fetch = async (input, init) => {
     const key = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? ''
     const rows = results(key, new URL(String(input)).pathname.endsWith('/costs'))
@@ -273,6 +273,172 @@ describe('openai-platform end to end', () => {
     refresh()
     expect((await report('all')).current).toMatchObject({ cost: 14, ...counters })
     expect((await report('openai-platform', 'personal')).current).toMatchObject({ cost: 9, ...counters })
+  })
+
+  it.each([
+    { charge: 2, other: 0 },
+    { charge: 0, other: 5 },
+    { charge: -1, other: 5 },
+  ])('refreshes estimates alongside a confirmed $charge USD charge through reseals', async ({ charge, other }) => {
+    const date = '2026-10-26'
+    if (!other) delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let requests = 100
+    let corrected = false
+    stubHistoricalDay(`mixed-${charge}`, (key, costs) => {
+      if (key === BUSINESS_KEY) {
+        if (requests > 100) return null
+        return costs ? [{ line_item: 'File storage', amount: { value: other } }] : []
+      }
+      if (costs) {
+        if (corrected) return [{ line_item: 'gpt-4.1, input', amount: { value: 7 } }]
+        return requests === 100 ? [{ line_item: 'File storage', amount: { value: charge } }] : null
+      }
+      return requests > 200
+        ? [{ model: 'gpt-4o', num_model_requests: requests, input_tokens: 4_000_000 }]
+        : [{ model: 'gpt-4.1', num_model_requests: requests, input_tokens: requests === 100 ? 1_000_000 : 10_000_000 }]
+    })
+    expect((await report('all')).current).toMatchObject({ calls: 100, cost: other + charge + 2 })
+
+    requests = 200
+    refresh()
+    const cost = charge + 20
+    const counters = { calls: 200, inputTokens: 10_000_000 }
+    const combined = await report('all')
+    expect(combined.current).toMatchObject({ cost: other + cost, ...counters })
+    expect(combined.periodTotals?.week).toMatchObject({ cost: other + cost, ...counters })
+    expect(combined.history.daily.find(d => d.date === date)).toMatchObject({ cost: other + cost, ...counters })
+    const personal = await report('openai-platform', 'personal')
+    expect(personal.current).toMatchObject({ cost, ...counters })
+    expect(personal.current.topModels).toMatchObject([
+      { name: 'GPT-4.1', cost: 20, ...counters }, { name: 'File storage', cost: charge, calls: 0 },
+    ])
+    expect(personal.current.topProjects).toMatchObject([{ cost, sessions: 1 }])
+    expect(personal.current.topActivities).toMatchObject([{ cost, turns: 1 }])
+
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    refresh()
+    await report('all')
+    const sealed = (await loadDailyCache()).days.find(d => d.date === date)!
+    expect(sealed).toMatchObject({ cost: other + cost, ...counters })
+    expect(sealed.providers['openai-platform']!.accounts!.personal).toMatchObject({ cost, ...counters })
+    expect(sealed.models['GPT-4.1']).toMatchObject({ cost: 20, ...counters })
+    expect(sealed.models['File storage']).toMatchObject({ cost: other + charge, calls: 0 })
+
+    // The new Usage replaces the old estimate, even when the model changes.
+    requests = 201
+    refresh()
+    setIncludeOpenAIPlatformInTotals(false)
+    const excluded = await report('all')
+    expect(excluded.current.cost).toBe(0)
+    expect(excluded.current.providerDetails.find(p => p.id === 'openai-platform')).toMatchObject({
+      cost: other + charge + 10, calls: 201, excludedFromTotal: true,
+    })
+    const changed = await report('openai-platform', 'personal')
+    expect(changed.current.topModels).toMatchObject([
+      { name: 'GPT-4o', cost: 10, calls: 201 }, { name: 'File storage', cost: charge, calls: 0 },
+    ])
+    corrected = true
+    refresh()
+    expect((await report('openai-platform')).current).toMatchObject({ cost: other + 7, calls: 201 })
+  })
+
+  it('adds first usage to a storage-only day only when the cached bill has coverage evidence', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let costsOnly = true
+    stubHistoricalDay('first-usage', (_, costs) => {
+      if (costs !== costsOnly) return null
+      return costs ? [{ line_item: 'File storage', amount: { value: 2 } }]
+        : [{ model: 'gpt-4.1', num_model_requests: 100, input_tokens: 1_000_000 }]
+    })
+    expect((await report('all')).current).toMatchObject({ calls: 0, cost: 2 })
+    const cache = await loadDailyCache()
+    costsOnly = false
+    refresh()
+    expect((await report('all')).current).toMatchObject({ calls: 100, cost: 4 })
+
+    // A previous release stored no way to distinguish a settled token bill
+    // from a storage-only response. Never guess based on its display name.
+    const day = cache.days.find(d => d.date === '2026-10-26')!
+    delete day.providers['openai-platform']!.accounts!.personal!.platformPrices
+    await saveDailyCache(cache)
+    refresh()
+    expect((await report('all')).current).toMatchObject({ calls: 100, cost: 2 })
+  })
+
+  it('updates estimates separately from a confirmed credit on a model with the same display name', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let outage = false
+    stubHistoricalDay('partial-token-bill', (_, costs) => {
+      if (costs) return outage ? null : [{ line_item: 'gpt-4.1-2025-04-14, input', amount: { value: -1 } }]
+      return [
+        { model: 'gpt-4.1-2025-04-14', num_model_requests: 20, input_tokens: 1_000_000 },
+        { model: 'gpt-4.1', num_model_requests: 80, input_tokens: outage ? 5_000_000 : 1_000_000 },
+      ]
+    }, 1)
+    expect((await report('all')).current).toMatchObject({ cost: 1, calls: 100 })
+    outage = true
+    refresh()
+    const result = await report('openai-platform', 'personal')
+    expect(result.current).toMatchObject({ cost: 9, calls: 100, inputTokens: 6_000_000 })
+    expect(result.current.topModels).toMatchObject([{ name: 'GPT-4.1', cost: 9, calls: 100 }])
+  })
+
+  it('matches a partial token charge to cached dated usage without treating a tool as a token charge', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let costsOnly = false
+    stubHistoricalDay('partial-costs-only', (_, costs) => {
+      if (costs !== costsOnly) return null
+      return costs ? [
+        { line_item: 'evals | gpt-4.1, input', amount: { value: 0 } },
+        { line_item: 'web search tool calls | gpt-4o', amount: { value: 3 } },
+      ] : [
+        { model: 'gpt-4.1-2025-04-14', num_model_requests: 20, input_tokens: 1_000_000 },
+        { model: 'gpt-4o', num_model_requests: 80, input_tokens: 400_000 },
+      ]
+    }, 1)
+    expect((await report('all')).current).toMatchObject({ cost: 3, calls: 100 })
+    costsOnly = true
+    refresh()
+    const result = await report('openai-platform')
+    expect(result.current).toMatchObject({ cost: 4, calls: 100 })
+    expect(result.current.topModels).toMatchObject([
+      { name: 'web search tool calls | gpt-4o', cost: 3, calls: 0 },
+      { name: 'GPT-4o', cost: 1, calls: 80 },
+      { name: 'GPT-4.1', cost: 0, calls: 20 },
+    ])
+  })
+
+  it.each([false, true])('keeps estimates when Costs alone reports storage until the settled token bill arrives (legacy: %s)', async legacy => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let line: string | null = null
+    stubHistoricalDay(`storage-after-usage-${legacy}`, (_, costs) => {
+      if (costs) return line ? [{ line_item: line, amount: { value: 2 } }] : null
+      return line ? null : [{ model: 'gpt-4.1', num_model_requests: 100, input_tokens: 1_000_000 }]
+    })
+    const usage = { calls: 100, inputTokens: 1_000_000 }
+    expect((await report('all')).current).toMatchObject({ cost: 2, ...usage })
+    if (legacy) {
+      // Older caches still identify a key with no billed rows at all.
+      const cache = await loadDailyCache()
+      const day = cache.days.find(d => d.date === '2026-10-26')!
+      delete day.providers['openai-platform']!.accounts!.personal!.platformPrices
+      await saveDailyCache(cache)
+    }
+    line = 'File storage'
+    vi.setSystemTime(new Date('2026-10-29T15:00:00Z'))
+    refresh()
+    const mixed = await report('all')
+    expect(mixed.current).toMatchObject({ cost: 4, ...usage })
+    expect(mixed.current.topActivities).toMatchObject([{ cost: 4, turns: 1 }])
+    expect(mixed.current.topProjects).toMatchObject([{ cost: 4, sessions: 1 }])
+    expect((await loadDailyCache()).days.find(d => d.date === '2026-10-26')).toMatchObject({ cost: 4, ...usage })
+    line = 'gpt-4o, input'
+    refresh()
+    const settled = await report('openai-platform', 'personal')
+    expect(settled.current).toMatchObject({ cost: 2, ...usage })
+    expect(settled.current.topModels).toMatchObject([
+      { name: 'GPT-4o', cost: 2, calls: 0 }, { name: 'GPT-4.1', cost: 0, ...usage },
+    ])
   })
 
   it('updates a sealed estimate from Costs alone without losing Usage, including on a later reseal', async () => {

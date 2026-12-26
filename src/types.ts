@@ -225,9 +225,10 @@ export type ParsedApiCall = {
   /// Opaque login/key the call was billed to (see ParsedProviderCall.account).
   /// Resolved to a label at report time; the raw key never leaves local caches.
   account?: string
-  /// See ParsedProviderCall.platformAliases and platformCostsOnly.
+  /// See the Platform billing fields on ParsedProviderCall.
   platformAliases?: string[]
   platformCostsOnly?: true
+  platformPartialBill?: 'token' | 'other'
   /// Reasoning effort the provider recorded for this call (see
   /// ParsedProviderCall.effort). Display metadata only; absent means the
   /// log recorded no usable level for this call.

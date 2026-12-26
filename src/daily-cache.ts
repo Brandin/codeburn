@@ -8,6 +8,7 @@ import { sweepSupersededCacheFiles } from './cache-sweep.js'
 import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.js'
 import { projectOriginKey } from './git-origin.js'
 import type { ProjectFilterTarget } from './parser.js'
+import { mergePlatformPrices, type PlatformPrice } from './providers/openai-platform-pricing.js'
 import { callAccountKey } from './providers/types.js'
 import type { DateRange, ProjectSummary } from './types.js'
 
@@ -715,6 +716,9 @@ export type AccountDaySlice = {
   cacheWriteTokens: number
   /// Platform usage answered for this key, but no billed row did.
   estimateOnly?: true
+  /// Until a token bill settles, preserve each price before display names
+  /// fold distinct models together. Older caches lack this evidence.
+  platformPrices?: PlatformPrice[]
   /// Evidence from the current Platform fetch only. Reloading a daily
   /// cache must not treat a past alias match as proof on a later refresh.
   platformAliases?: string[]
@@ -905,6 +909,12 @@ function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undef
     const clean = emptyAccountDaySlice()
     for (const field of ACCOUNT_NUMERICS) clean[field] = num(a[field])
     if (a.estimateOnly === true) clean.estimateOnly = true
+    if (Array.isArray(a.platformPrices) && a.platformPrices.length && a.platformPrices.every(p =>
+      isRecord(p) && typeof p.row === 'string' && Number.isFinite(p.cost)
+      && (p.source === 'token' || p.source === 'other' || p.source === 'estimated')
+      && (typeof p.model === 'string' || (p.model === null && p.source === 'estimated')))) {
+      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source }) => ({ model, row, cost, source }))
+    }
     if (isRecord(a.models)) clean.models = sanitizeModels(a.models)
     if (isRecord(a.categories)) clean.categories = sanitizeCategories(a.categories)
     if (isRecord(a.projects)) clean.projects = sanitizeProjects(a.projects).projects
@@ -1845,21 +1855,55 @@ function withBilledCosts<T extends { cost: number }>(
   return rows
 }
 
+function platformUsagePrices(usage: AccountDaySlice): PlatformPrice[] {
+  if (usage.platformPrices) return usage.platformPrices
+  // Only an explicit estimate-only marker lets us recover prices from an
+  // older cache. Its model rows no longer carry the original model ids.
+  if (!usage.estimateOnly) return []
+  return Object.entries(usage.models ?? {}).map(([row, m]) => ({
+    model: null, row, cost: m.cost, source: 'estimated',
+  }))
+}
+
 function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice): AccountDaySlice {
   const [usage, bill] = current.estimateOnly ? [current, prior] : [prior, current]
   const merged = { ...usage, cost: bill.cost, platformAliases: current.platformAliases }
   delete merged.estimateOnly
-  merged.models = withBilledCosts(usage.models, bill.models, emptyModelStats())
+  delete merged.platformPrices
+  // A settled token bill covers even renamed models. Keep that conservative
+  // behavior for old bills too. Only an explicitly partial bill can be
+  // combined with estimates, and only from the chosen Usage response.
+  let charges = bill.models
+  const confirmed = bill.platformPrices?.filter(p => p.source !== 'estimated')
+  if (confirmed?.length) {
+    merged.platformPrices = mergePlatformPrices(confirmed, platformUsagePrices(usage))
+    merged.cost = 0
+    charges = {}
+    for (const { row, cost } of merged.platformPrices) {
+      const stats = Object.hasOwn(charges, row) ? charges[row]! : emptyModelStats()
+      stats.cost += cost
+      setOwn(charges, row, stats)
+      merged.cost += cost
+    }
+  }
+  // An older Usage snapshot can also contain superseded cost-only rows.
+  // A row with no counters survives only if the chosen bill includes it.
+  const usageModels = Object.fromEntries(Object.entries(usage.models ?? {}).filter(([, m]) =>
+    m.calls > 0 || TOKEN_KEYS.some(k => m[k] > 0)))
+  merged.models = withBilledCosts(usageModels, charges, emptyModelStats())
   creditCarriedRemainder(merged, merged.models)
   merged.categories = withBilledCosts(usage.categories, bill.categories, {
     turns: 0, cost: 0, savingsUSD: 0, editTurns: 0, oneShotTurns: 0,
   })
+  // All Platform rows for a key share one activity.
+  const categories = Object.values(merged.categories)
+  if (categories.length === 1) categories[0]!.cost = merged.cost
   // Each key has one project. Its label can change when a key is added
   // or another key starts representing the same organization.
   const projects = Object.entries(current.projects ?? {})
   if (projects.length === 1) {
     const [name, project] = projects[0]!
-    merged.projects = { [name]: { ...project, cost: bill.cost, calls: usage.calls, sessions: usage.sessions, savingsUSD: usage.savingsUSD } }
+    merged.projects = { [name]: { ...project, cost: merged.cost, calls: usage.calls, sessions: usage.sessions, savingsUSD: usage.savingsUSD } }
   } else {
     merged.projects = withBilledCosts(usage.projects, bill.projects, { calls: 0, cost: 0, savingsUSD: 0, sessions: 0 })
   }
@@ -1902,7 +1946,10 @@ export function reconcilePlatformSlice(cached: ProviderDaySlice, fresh: Provider
     const costsOnly = current?.platformCostsOnly && !current.estimateOnly && current.calls === 0
       && (prior.calls > 0 || TOKEN_KEYS.some(k => prior[k] > 0))
     const lostBill = current?.estimateOnly && !prior.estimateOnly
-    if (costsOnly || (lostBill && current.calls > prior.calls)) {
+    // Tokens can change at the same request count on a still-unbilled model.
+    const refreshUsage = lostBill && (current.calls > prior.calls
+      || (current.calls === prior.calls && prior.platformPrices !== undefined))
+    if (costsOnly || refreshUsage) {
       selected.set(key, platformBillWithUsage(prior, current))
       repriced = true
       continue

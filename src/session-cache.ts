@@ -121,9 +121,10 @@ export type CachedCall = {
   // split call by call, so no call may depend on an earlier one (which a merge
   // by dedup key can replace) to know its account. Never exported.
   account?: string
-  // See ParsedProviderCall.platformAliases and platformCostsOnly.
+  // See the Platform billing fields on ParsedProviderCall.
   platformAliases?: string[]
   platformCostsOnly?: true
+  platformPartialBill?: 'token' | 'other'
   // Reasoning effort the provider recorded for this call (see
   // ParsedProviderCall.effort). Persisted so a warm read shows the same
   // label a cold parse would; omitted when unrecorded.
@@ -1544,6 +1545,7 @@ function validateCall(c: unknown): c is CachedCall {
     && (o['account'] === undefined || callAccountKey(o['account']) !== undefined)
     && (o['platformAliases'] === undefined || (Array.isArray(o['platformAliases']) && o['platformAliases'].every(id => callAccountKey(id) !== undefined)))
     && (o['platformCostsOnly'] === undefined || o['platformCostsOnly'] === true)
+    && (o['platformPartialBill'] === undefined || o['platformPartialBill'] === 'token' || o['platformPartialBill'] === 'other')
     && isOptionalString(o['effort'])
     && validateUsage(o['usage'])
 }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { calculateCost, getShortModelName, pricingModelAt } from '../models.js'
 import type { DateRange } from '../types.js'
 import { callAccountKey, type Provider, type SessionSource, type SessionParser, type ParsedProviderCall } from './types.js'
+import { matchUsageModel } from './openai-platform-pricing.js'
 import { fetchWithTimeout } from '../fetch-utils.js'
 import { sanitizeError } from '../quota/security.js'
 import {
@@ -104,6 +105,8 @@ export type OpenAIPlatformRow = {
   // token bill landed without a line for it). 'estimated': the bill has not
   // reached this day, so the usage tokens were priced locally.
   costSource: 'billed' | 'estimated'
+  /** This charge covers its model only. Other usage still prices locally. */
+  partialBill?: 'token' | 'other'
   /** Costs answered for this day, but Usage supplied no rows for it. */
   costsOnly?: true
 }
@@ -542,27 +545,6 @@ function* bucketResults<R>(pages: OpenAIPlatformPage<R>[]): Generator<{ day: str
   }
 }
 
-function normalizedModelId(model: string): string {
-  return model.toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/-\d{8}$/, '')
-}
-
-// The usage model a cost line's model text names, if that day has one. Line
-// items name models as usage does (`gpt-4o-2024-08-06, input`), but may lead
-// with a product (`evals | gpt-4o-mini-2024-07-18, input`) or drop the date.
-function matchUsageModel(name: string, dayUsage: Map<string, UsageTotals> | undefined): string | undefined {
-  if (!dayUsage) return undefined
-  const candidates = [name]
-  const bar = name.lastIndexOf(' | ')
-  if (bar >= 0) candidates.push(name.slice(bar + 3).trim())
-  for (const candidate of candidates) {
-    if (dayUsage.has(candidate)) return candidate
-    const wanted = normalizedModelId(candidate)
-    const matches = [...dayUsage.keys()].filter(model => normalizedModelId(model) === wanted)
-    if (matches.length === 1) return matches[0]
-  }
-  return undefined
-}
-
 // `<model>, <token kind>` is a token line item; one without the comma
 // (`web search tool calls | gpt-4o`, `assistants api | file search`) is a
 // tool or storage charge and keeps its whole text as its row's model. An
@@ -640,7 +622,7 @@ export function buildOpenAIPlatformRows(
     dayUsage.set(model, totals)
   }
 
-  const costByDay = new Map<string, Map<string, number>>()
+  const costByDay = new Map<string, Map<string, { cost: number; tokenLine: boolean }>>()
   // Days whose token bill has landed. Costs lag usage by hours, so a day
   // without one prices its usage locally; a settled day with one is priced by
   // the bill alone, so a model whose line names it differently is never
@@ -663,7 +645,8 @@ export function buildOpenAIPlatformRows(
     if (tokenLine) billedDays.add(day)
     let dayCosts = costByDay.get(day)
     if (!dayCosts) costByDay.set(day, dayCosts = new Map())
-    dayCosts.set(model, (dayCosts.get(model) ?? 0) + value)
+    const previous = dayCosts.get(model)
+    dayCosts.set(model, { cost: (previous?.cost ?? 0) + value, tokenLine: tokenLine || !!previous?.tokenLine })
   }
 
   const rows: OpenAIPlatformRow[] = []
@@ -671,12 +654,13 @@ export function buildOpenAIPlatformRows(
   for (const day of days) {
     const dayUsage = usageByDay.get(day)
     const dayCosts = costByDay.get(day)
+    const settled = billedDays.has(day) && billSettled(day, nowMs)
     const models = [...new Set([...(dayUsage?.keys() ?? []), ...(dayCosts?.keys() ?? [])])].sort()
     for (const model of models) {
       const usage = dayUsage?.get(model)
       const billed = dayCosts?.get(model)
-      const costSource = billed !== undefined || (billedDays.has(day) && billSettled(day, nowMs)) ? 'billed' : 'estimated'
-      const costUSD = billed ?? (costSource === 'estimated' && usage ? estimateCost(model, day, usage) : 0)
+      const costSource = billed !== undefined || settled ? 'billed' : 'estimated'
+      const costUSD = billed?.cost ?? (costSource === 'estimated' && usage ? estimateCost(model, day, usage) : 0)
       const tokens = usage
         ? usage.inputTokens + usage.outputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens
         : 0
@@ -693,6 +677,7 @@ export function buildOpenAIPlatformRows(
         requestCount: usage?.requestCount ?? 0,
         costUSD,
         costSource,
+        ...(billed && !settled ? { partialBill: billed.tokenLine ? 'token' as const : 'other' as const } : {}),
         ...(!dayUsage ? { costsOnly: true as const } : {}),
       })
     }
@@ -755,6 +740,7 @@ function createParser(
           ...(account ? { account } : {}),
           ...(read.aliases?.length ? { platformAliases: read.aliases } : {}),
           ...(row.costsOnly ? { platformCostsOnly: true } : {}),
+          ...(row.partialBill ? { platformPartialBill: row.partialBill } : {}),
           ...(row.requestCount > 1 ? { requestCount: row.requestCount } : {}),
           ...(row.requestCount === 0 ? { supplementaryAccounting: true } : {}),
           inputTokens: row.inputTokens,
