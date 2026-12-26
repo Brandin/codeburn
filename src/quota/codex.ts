@@ -4,6 +4,7 @@ import path from 'node:path'
 import { atomicWriteSecureFileSync, fraction, quotaRequestSignal, readKeychainPassword, readSecureFile, readSecureFileSync, sanitizeError, trackCredentialWrite } from './security.js'
 import type { KeychainOutcome } from './security.js'
 import type { QuotaProvider, QuotaWindow } from './types.js'
+import { noteWindows } from './mission-windows.js'
 
 const USAGE_ENDPOINT = 'https://chatgpt.com/backend-api/wham/usage'
 const TOKEN_ENDPOINT = 'https://auth.openai.com/oauth/token'
@@ -350,12 +351,12 @@ export function decodeCodexUsage(body: unknown, now: number = Date.now()): Quota
   // prints; the footer keeps the desktop surfaces in step.
   const resets = resetCreditsLine(decodeResetCredits(data.rate_limit_reset_credits, now), now)
   if (resets) footerLines.push(resets)
-  return {
+  return noteWindows<QuotaProvider>({
     provider: 'codex', connection: 'connected', primary: primary ?? credits, details,
     planLabel: planLabel(data.plan_type),
     footerLines,
     ...(resets ? { notes: [resets] } : {}),
-  }
+  }, data.rate_limit)
 }
 
 function str(value: unknown): string | null {
