@@ -61,6 +61,28 @@ describe('Plans: OpenAI Platform cards', () => {
     expect(within(personal).getByText('OpenAI Platform', { exact: false })).toBeInTheDocument()
   })
 
+  it('updates every key on refresh even when the first becomes unreachable', async () => {
+    const personal = account('personal', 'Personal', {})
+    const business = account('business', 'Business', {})
+    const team = account('team', 'Team', {})
+    getQuota.mockResolvedValueOnce([platformRow([personal, business, team])]).mockResolvedValue([{
+      ...platformRow([
+        { ...personal, connection: 'unreachable', available: false, spend: null, error: 'Timed out.' },
+        { ...business, windows: [{ label: 'Monthly hard limit', usedPct: 60 }], ringKind: 'spend-limit',
+          limit: { thresholdUsd: 200, enforcing: true }, spend: { monthToDateUsd: 120, todayUsd: 5 } },
+        { ...team, connection: 'accessDenied', available: false, spend: null },
+      ]),
+      connection: 'transientFailure',
+    }])
+    const { rerender } = render(<Plans period="month" />)
+    expect(await screen.findAllByText('connected')).toHaveLength(3)
+    rerender(<Plans period="month" userRefreshToken={1} />)
+    expect(await within(await cardFor('Personal')).findByText(/Timed out/)).toBeInTheDocument()
+    expect(within(await cardFor('Business')).getByText('$120.00 of $200.00 this month')).toBeInTheDocument()
+    expect(within(await cardFor('Team')).getByText('access denied')).toBeInTheDocument()
+    expect(screen.queryByText(/\$0\.00/)).toBeNull()
+  })
+
   it('fills the ring from the monthly limit and says what it is in USD', async () => {
     // A display currency never converts OpenAI's own figures: they must match the billing page.
     setActiveCurrency({ code: 'EUR', symbol: '€', rate: 0.5 })
@@ -141,6 +163,43 @@ describe('Plans: OpenAI Platform cards', () => {
     expect(within(card).getByText(/No monthly spend limit is set/)).toBeInTheDocument()
     fireEvent.click(within(card).getByRole('button', { name: 'Enter balance' }))
     expect(onNavigate).toHaveBeenCalledWith('settings', 'openai-platform')
+  })
+
+  it.each([
+    { limitUnread: true as const },
+    { notes: ["This key cannot read the organization's spend limit (HTTP 403), so no limit ring is shown."] },
+    { notes: ['Today: $1.00', "Could not read the organization's spend limit (network error); no limit ring this time."] },
+  ])('keeps spend and distinguishes an unread limit from an unset one with %o', async failure => {
+    getQuota.mockResolvedValue([platformRow([account('business', 'Business', {
+      spend: { monthToDateUsd: 20, todayUsd: 1 }, ...failure,
+    })])])
+    render(<Plans period="month" />)
+    const card = await cardFor('Business')
+    expect(within(card).getByText('This month $20.00 · Today $1.00')).toBeInTheDocument()
+    expect(card).toHaveTextContent('Could not read the monthly spend limit.')
+    expect(card).not.toHaveTextContent(/No monthly spend limit is set|\$0\.00/)
+    expect(card.querySelector('.quota-windows')).toBeNull()
+  })
+
+  it('keeps the credits estimate visible alongside an unread limit', async () => {
+    getQuota.mockResolvedValue([platformRow([account('business', 'Business', {
+      notes: ["Could not read the organization's spend limit (HTTP 429); no limit ring this time."],
+      windows: [{ label: 'Credits (est.)', usedPct: 30 }], ringKind: 'credits-estimate',
+      credits: { anchorUsd: 100, asOf: '2026-10-25', spentSinceUsd: 30, remainingUsd: 70 },
+      spend: { monthToDateUsd: 25, todayUsd: 2 },
+    })])])
+    render(<Plans period="month" />)
+    const card = await cardFor('Business')
+    expect(card).toHaveTextContent('≈ $70.00 left of $100.00')
+    expect(card).toHaveTextContent('Could not read the monthly spend limit.')
+  })
+
+  it('does not infer an unset limit or zero spend from an incomplete report', async () => {
+    getQuota.mockResolvedValue([platformRow([account('business', 'Business', { spend: null })])])
+    render(<Plans period="month" />)
+    const card = await cardFor('Business')
+    expect(card).toHaveTextContent('Usage not read')
+    expect(card).not.toHaveTextContent(/No monthly spend limit is set|\$0\.00/)
   })
 
   it('says a refused key needs an admin key and sends the user to Settings', async () => {

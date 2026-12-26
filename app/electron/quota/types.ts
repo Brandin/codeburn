@@ -22,6 +22,7 @@ export type PlatformAccountReport = {
   ringKind?: 'spend-limit' | 'credits-estimate'
   spend: { monthToDateUsd: number; todayUsd: number } | null
   limit?: { thresholdUsd: number; enforcing: boolean }
+  limitUnread?: true
   credits?: { anchorUsd: number; asOf: string; spentSinceUsd: number; remainingUsd: number; expiresAt?: string }
   error?: string
   notes?: string[]

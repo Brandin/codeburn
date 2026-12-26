@@ -4,6 +4,7 @@ import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 import { claudeKeychainService } from './claude'
+import { fetchCodexQuota } from './codex'
 import { getQuota, QuotaService, quotaService } from './index'
 import { forgetKeychainRefusals, readKeychainPassword } from './security'
 import type { ProviderName, QuotaProvider } from './types'
@@ -49,6 +50,11 @@ const noopFetchers = () => ({
   zcode: vi.fn(async () => ({ quota: quota('zcode') })),
   grokbot: vi.fn(async () => ({ quota: quota('grokbot') })),
 })
+
+const codexHomes = [
+  { id: 'personal', label: 'Personal', path: '/h/.codex', authPath: '/h/.codex/auth.json', primary: true },
+  { id: 'business', label: 'Business', path: '/h/.codex_business', authPath: '/h/.codex_business/auth.json', primary: false },
+]
 
 describe('QuotaService', () => {
   it('fetches and returns every registered provider', async () => {
@@ -311,10 +317,52 @@ describe('QuotaService', () => {
     expect(fetchers.codex).toHaveBeenCalledTimes(2)
   })
 
+  it('labels each Codex home from its own login when the menubar uses Business', async () => {
+    const platform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+    try {
+      const personal = codexHomes[0]!.authPath
+      const keychain = vi.fn(async () => ({ status: 'found' as const, value: JSON.stringify({ accessToken: 'stub', accountId: 'business' }) }))
+      const read = (authPath: string, signal: AbortSignal, allowKeychain = false) => fetchCodexQuota({
+        authPath, signal, allowKeychain, keychain,
+        readFile: async file => JSON.stringify({
+          auth_mode: 'chatgpt', tokens: { access_token: 'stub', account_id: file === personal ? 'personal' : 'business' },
+        }),
+        fetch: async (_url, init) => {
+          const isPersonal = new Headers(init?.headers).get('ChatGPT-Account-Id') === 'personal'
+          return Response.json({
+            plan_type: isPersonal ? 'plus' : 'team',
+            rate_limit: { primary_window: { used_percent: isPersonal ? 25 : 70, limit_window_seconds: 18_000 } },
+          })
+        },
+      })
+      const service = new QuotaService({
+        ...noopFetchers(), grokbotInstalled: () => false,
+        readFile: async () => null, writeFile: async () => {},
+        codex: ({ signal, allowKeychain }) => read(personal, signal, allowKeychain),
+        codexAccountHomes: vi.fn().mockResolvedValueOnce(codexHomes).mockResolvedValue([]),
+        readCodexAccount: read,
+      })
+      const rows = await service.getQuota({ force: true, allowKeychain: true })
+      const codex = rows.find(row => row.provider === 'codex')
+      expect(codex?.details.map(row => [row.label, row.percent])).toEqual([
+        ['Personal · 5-hour', 0.25], ['Business · 5-hour', 0.7],
+      ])
+      expect(codex?.planLabel).toBe('Personal Plus, Business Team')
+      expect(keychain).not.toHaveBeenCalled()
+      // Without a multi-home card the menubar still takes precedence.
+      const single = await service.getQuota({ force: true, allowKeychain: true })
+      expect(single.find(row => row.provider === 'codex')?.planLabel).toBe('Team')
+      expect(keychain).toHaveBeenCalledTimes(1)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true })
+    }
+  })
+
   it('keeps reading the other Codex login while the app login is in backoff', async () => {
     const writes: string[] = []
     const fetchers = noopFetchers()
-    fetchers.codex.mockImplementation(async () => ({
+    const readPersonal = vi.fn(async () => ({
       quota: {
         ...quota('codex'),
         planLabel: 'Plus',
@@ -322,7 +370,7 @@ describe('QuotaService', () => {
       },
       retryAfterSeconds: 60,
     }))
-    const readCodexAccount = vi.fn(async () => ({
+    const readBusiness = vi.fn(async () => ({
       quota: {
         ...quota('codex'),
         planLabel: 'Business',
@@ -334,11 +382,8 @@ describe('QuotaService', () => {
       readFile: vi.fn(async () => writes.at(-1) ?? null),
       writeFile: vi.fn(async (_path, value) => { writes.push(value) }),
       statePath: '/mock/backoff.json',
-      codexAccountHomes: async () => [
-        { id: 'personal', label: 'Personal', path: '/h/.codex', authPath: '/h/.codex/auth.json', primary: true },
-        { id: 'business', label: 'Business', path: '/h/.codex_business', authPath: '/h/.codex_business/auth.json', primary: false },
-      ],
-      readCodexAccount,
+      codexAccountHomes: async () => codexHomes,
+      readCodexAccount: authPath => authPath === codexHomes[0]!.authPath ? readPersonal() : readBusiness(),
     })
     const first = await service.getQuota({ force: true })
     expect(first.find(row => row.provider === 'codex')?.details.map(window => window.label)).toEqual([
@@ -347,8 +392,9 @@ describe('QuotaService', () => {
     ])
     const second = await service.getQuota({ force: true })
     const codex = second.find(row => row.provider === 'codex')
-    expect(fetchers.codex).toHaveBeenCalledTimes(1)
-    expect(readCodexAccount).toHaveBeenCalledTimes(2)
+    expect(fetchers.codex).not.toHaveBeenCalled()
+    expect(readPersonal).toHaveBeenCalledTimes(1)
+    expect(readBusiness).toHaveBeenCalledTimes(2)
     expect(codex?.connection).toBe('connected')
     expect(codex?.details.map(window => window.label)).toEqual(['Business · Monthly usage limit'])
     expect(codex?.footerLines).toContain('Personal: rate limited, retrying')

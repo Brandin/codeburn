@@ -228,7 +228,8 @@ export class QuotaService {
         const controller = new AbortController()
         this.controllers[provider] = controller
         try {
-          const quota = await this.withCodexAccounts(held, controller.signal)
+          const homes = await this.deps.codexAccountHomes().catch(() => [])
+          const quota = await this.withCodexAccounts(held, homes, controller.signal)
           if (controller.signal.aborted) return unavailable(provider, 'disconnected')
           return retainOnFailure(provider, quota)
         } finally {
@@ -238,7 +239,16 @@ export class QuotaService {
       const generation = this.generations[provider]
       const controller = new AbortController()
       this.controllers[provider] = controller
-      const result = await this.deps[provider]({ signal: controller.signal, allowKeychain })
+      const homes = provider === 'codex' && codexQuotaSupported() ? await this.deps.codexAccountHomes().catch(() => []) : []
+      if (controller.signal.aborted) return unavailable(provider, 'disconnected')
+      // On macOS the menubar login can differ from ~/.codex. For a labeled
+      // card read each home directly, including ~/.codex if it survived deduplication.
+      const primary = homes.find(home => home.primary)
+      const result: FetchResult = homes.length < 2
+        ? await this.deps[provider]({ signal: controller.signal, allowKeychain })
+        : primary
+          ? await this.deps.readCodexAccount(primary.authPath, controller.signal)
+          : { quota: unavailable('codex', 'transientFailure') }
       if (generation !== this.generations[provider] || controller.signal.aborted) return unavailable(provider, 'disconnected')
       let quota = result.quota
       if (result.retryAfterSeconds !== undefined) {
@@ -250,8 +260,8 @@ export class QuotaService {
         delete blocked[provider]
         await this.writeBlocked(blocked)
       }
-      if (provider === 'codex' && codexQuotaSupported()) {
-        quota = await this.withCodexAccounts(quota, controller.signal)
+      if (homes.length >= 2) {
+        quota = await this.withCodexAccounts(quota, homes, controller.signal)
         if (generation !== this.generations[provider] || controller.signal.aborted) return unavailable(provider, 'disconnected')
       }
       if (this.controllers[provider] === controller) this.controllers[provider] = undefined
@@ -348,9 +358,8 @@ export class QuotaService {
   }
 
   /** Labels each extra Codex login's windows onto the one Codex card. */
-  private async withCodexAccounts(primary: QuotaProvider, signal: AbortSignal): Promise<QuotaProvider> {
-    const homes = await this.deps.codexAccountHomes().catch(() => [])
-    if (homes.length < 2) return primary
+  private async withCodexAccounts(primary: QuotaProvider, homes: CodexAccountHome[], signal: AbortSignal): Promise<QuotaProvider> {
+    if (homes.length < 2 || signal.aborted) return primary
     const extras = new Map<string, QuotaProvider>()
     await Promise.all(homes.filter(home => !home.primary).map(async home => {
       try {

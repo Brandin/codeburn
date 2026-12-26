@@ -78,6 +78,7 @@ export function parsePlatformAccounts(value: unknown): PlatformAccountReport[] {
       ...(raw.ringKind === 'spend-limit' || raw.ringKind === 'credits-estimate' ? { ringKind: raw.ringKind } : {}),
       spend: spend && finite(spend.monthToDateUsd) && finite(spend.todayUsd) ? { monthToDateUsd: spend.monthToDateUsd, todayUsd: spend.todayUsd } : null,
       ...(limit && finite(limit.thresholdUsd) ? { limit: { thresholdUsd: limit.thresholdUsd, enforcing: limit.enforcing === true } } : {}),
+      ...(raw.limitUnread === true ? { limitUnread: true } : {}),
       ...(credits && finite(credits.anchorUsd) && text(credits.asOf) && finite(credits.spentSinceUsd) && finite(credits.remainingUsd)
         ? { credits: { anchorUsd: credits.anchorUsd, asOf: credits.asOf, spentSinceUsd: credits.spentSinceUsd, remainingUsd: credits.remainingUsd, ...(text(credits.expiresAt) ? { expiresAt: credits.expiresAt } : {}) } }
         : {}),

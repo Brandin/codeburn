@@ -97,6 +97,13 @@ describe('fetchOpenAIPlatformQuota', () => {
 })
 
 describe('parsePlatformAccounts', () => {
+  it('passes through an explicit unread limit alongside successful costs', () => {
+    const row = { ...limited, windows: [], limit: undefined, ringKind: undefined, notes: [] }
+    const [unread, unset] = parsePlatformAccounts([{ ...row, limitUnread: true }, { ...row, limitUnread: 'false' }])
+    expect(unread).toMatchObject({ limitUnread: true, spend: limited.spend })
+    expect(unset).not.toHaveProperty('limitUnread')
+  })
+
   it('keeps well-formed rows and drops what the renderer cannot draw', () => {
     const rows = parsePlatformAccounts([
       limited,

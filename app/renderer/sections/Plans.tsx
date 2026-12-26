@@ -102,13 +102,19 @@ function isWaiting(quota: QuotaProvider): boolean {
   return (quota.connection === 'transientFailure' || quota.connection === 'stale') && !quota.rateLimited
 }
 
+// The Platform row summarizes only the first key. Each returned card has
+// its own result, even if the first key timed out or every key failed.
+function hasReading(quota: QuotaProvider): boolean {
+  return quota.connection === 'connected' || (quota.provider === 'openai-platform' && !!quota.platformAccounts?.length)
+}
+
 export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['provider'], QuotaKnown>, now: number): QuotaProvider[] {
   const out: QuotaProvider[] = []
   const seen = new Set<QuotaProvider['provider']>()
   for (const provider of raw) {
     seen.add(provider.provider)
     const prev = known.get(provider.provider)
-    if (provider.connection === 'connected') {
+    if (hasReading(provider)) {
       known.set(provider.provider, { last: provider, strikes: 0 })
       out.push(provider)
       continue
@@ -127,7 +133,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
       // A provider that has already shown real numbers keeps them through a
       // transient miss (e.g. a manual Refresh where the serve was busy bringing
       // another provider online): never blank connected bars back to "Waiting…".
-      if (prev?.last.connection === 'connected') {
+      if (prev && hasReading(prev.last)) {
         known.set(provider.provider, { last: prev.last, strikes: 0 })
         out.push(prev.last)
         continue
@@ -416,6 +422,9 @@ function PlatformAccountContent({ account, onNavigate }: { account: PlatformAcco
   const ring = account.windows[0]
   const usedPct = ringUsedPct(account)
   const { spend, limit, credits } = account
+  // Older CLIs and stored snapshots only carry the failure in the notes.
+  const limitUnread = account.limitUnread || account.notes?.some(note =>
+    /^(?:This key cannot|Could not) read the organization's spend limit\b/.test(note))
   return (
     <>
       {ring && usedPct !== null ? (
@@ -433,9 +442,10 @@ function PlatformAccountContent({ account, onNavigate }: { account: PlatformAcco
             <span>{t('platform.credits.estimate')}</span>
           </>
         ) : null}
-        {spend ? <span>{t('platform.spend.line', { month: platformUsd(spend.monthToDateUsd), today: platformUsd(spend.todayUsd) })}</span> : null}
-        {!ring && !credits ? <span>{t('platform.noRing')}</span> : null}
-        <span>{t('platform.spend.utc')}</span>
+        <span>{spend ? t('platform.spend.line', { month: platformUsd(spend.monthToDateUsd), today: platformUsd(spend.todayUsd) }) : t('platform.issue.unread')}</span>
+        {limitUnread ? <span className="platform-warn">{t('platform.limit.unread')}</span>
+          : account.available && spend && !limit && !ring && !credits ? <span>{t('platform.noRing')}</span> : null}
+        {spend ? <span>{t('platform.spend.utc')}</span> : null}
       </div>
       <div className="platform-actions">
         {!ring ? <button type="button" className="set-text-button" onClick={openSettings}>{t('platform.action.setBalance')}</button> : null}
