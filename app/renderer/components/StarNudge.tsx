@@ -32,11 +32,13 @@ export function StarNudge() {
 }
 
 export function SplashThenNudge({ hasData, hasError }: { hasData: boolean; hasError: boolean }) {
-  const [splashDone, setSplashDone] = useState(false)
+  // A restored desktop report is already visible on the first render.
+  // Never cover it with a minimum-duration splash or mount the flame shader.
+  const [splashDone, setSplashDone] = useState(hasData && !isIdeHost())
   const onDone = useCallback(() => setSplashDone(true), [])
   return (
     <>
-      <Splash hasData={hasData} hasError={hasError} onDone={onDone} />
+      {!splashDone && <Splash hasData={hasData} hasError={hasError} onDone={onDone} />}
       {splashDone ? <StarNudge /> : null}
     </>
   )

@@ -12,7 +12,7 @@ import { UpdateBanner } from './components/UpdateBanner'
 import { rangeLabel, TopBar } from './components/TopBar'
 import { Window } from './components/Window'
 import { stopYield } from './hooks/useYieldOnRequest'
-import { clearPolledMemo, hasPolledMemo, pausePolledPersistence, polledMemoSavedAt, polledMemoTimestamp, primePolledMemo, readPolledMemo, usePolled, usePolledInFlight } from './hooks/usePolled'
+import { clearPolledMemo, hasPolledMemo, isCompleteReport, pausePolledPersistence, polledMemoSavedAt, polledMemoTimestamp, primePolledMemo, readPolledMemo, usePolled, usePolledInFlight } from './hooks/usePolled'
 import { readDailyBudget } from './lib/budget'
 import { asOfLabel, formatCompact, formatUsd, setActiveCurrency, shortenProjectPath } from './lib/format'
 import {
@@ -251,13 +251,29 @@ function persistScope(scope: Scope): void {
   try { globalThis.localStorage?.setItem('codeburn.scope', scope) } catch { /* storage can be unavailable */ }
 }
 
-/// Boot mirror of the main-process filter, which arrives after the first poll.
+/// Boot mirror of the main-process filter.
 function initialProjectFiltered(): boolean {
   try { return globalThis.localStorage?.getItem('codeburn.projectFiltered') === '1' } catch { return false }
 }
 
 function persistProjectFiltered(active: boolean): void {
   try { globalThis.localStorage?.setItem('codeburn.projectFiltered', active ? '1' : '0') } catch { /* storage can be unavailable */ }
+}
+
+/** Before revealing a saved desktop figure, check the local filter file. The
+ * report keys don't identify its patterns, so even two active filters need
+ * not match. Invalidate before the opening read starts, never mid-flight. */
+export async function prepareDesktopRestore(): Promise<void> {
+  if (!codeburn?.getProjectFilter) return
+  try {
+    const filter = await codeburn.getProjectFilter()
+    const active = filter.project.length > 0 || filter.exclude.length > 0
+    const wasFiltered = initialProjectFiltered()
+    persistProjectFiltered(active)
+    if (!active && !wasFiltered) return
+  } catch { /* The overview read will surface an unreadable filter. */ }
+  clearPolledMemo()
+  clearOverviewHeadlines()
 }
 
 export function refreshedLabel(lastSuccessAt: number | null, loading: boolean, now: number): string {
@@ -493,7 +509,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       ? codeburn.getOverview(period, provider, customRange)
       : codeburn.getOverview(period, provider),
     [period, provider, customRange?.from, customRange?.to, claudeConfigSource, scope],
-    { memoKey: overviewPollKey },
+    { memoKey: overviewPollKey, coalescePolls: !isIdeHost() },
   )
   // Until the list arrives, the shell keeps showing this selection's lean
   // payload; only the page's rows wait for the full one.
@@ -534,32 +550,39 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     setCurrencyTick(tick => tick + 1)
   }, [headlineSnapshot?.currency, overview.data])
 
-  // Boot readiness: the overview poll is the single cold-cache warmer (long
-  // timeout + progress). Other sections gate their first CLI spawn on this so a
-  // cold first run hydrates ONCE here instead of fanning out into a parallel
-  // full-history parse per section. Flips true the moment overview first has data
-  // OR a (resolved) error; LATCHED, so a later uncached switch (which clears
-  // overview.data to paint a skeleton) can never re-gate the sections.
-  // A cold-hydration failure is NOT a resolution: flipping ready on it released
-  // every section to spawn its own read behind the still-running parse, and each
-  // one then died on its own timeout. Stay gated (and keep the splash) until the
-  // hydration actually settles.
   // #1111: with no persisted default the app opens on Today and falls back to 7
-  // days once, when the first payload shows today has no sessions yet. Disarmed
-  // by the period picker, so it can never move a period the user chose.
+  // days once. A saved or partial zero says nothing about today's new sessions.
   const autoPeriod = useRef(savedPeriod() === null)
   useEffect(() => {
     const sessions = overview.data?.current.sessions
-    if (!autoPeriod.current || sessions === undefined) return
+    if (!autoPeriod.current || sessions === undefined || overview.lastSuccessAt == null || !isCompleteReport(overview.data)) return
     autoPeriod.current = false
     if (period === 'today' && sessions === 0) commitNav({ period: 'week', visibleCount: INITIAL_VISIBLE })
-  }, [overview.data, period])
+  }, [overview.data, overview.lastSuccessAt, period])
 
+  // Saved figures can paint immediately. Only the opening read can release
+  // secondary scans, otherwise act and optimize compete with cold hydration.
+  // Latch once so later navigation never closes the gate again.
   const overviewCold = isColdHydrating(overview.error)
   const [ready, setReady] = useState(false)
+  const requestedFill = useRef(false)
   useEffect(() => {
-    if (overview.data != null || (overview.error != null && !overviewCold)) setReady(true)
-  }, [overview.data, overview.error, overviewCold])
+    if (ready || overviewCold) return
+    if (polledOverview.error) { setReady(true); return }
+    if (!polledOverview.data || polledOverview.loading) return
+    // The resident child floors only its first status. Ask for the same
+    // selection now so its full pass runs before speculative reports and
+    // satisfies the scheduled background fill. Never loop on a partial reply
+    // or repeat a paired-device pull, a stale source read or an IDE request.
+    const result = polledOverview.degraded ?? polledOverview.data
+    if (!requestedFill.current && !isIdeHost() && scope === 'local' && !customRange
+      && !result.stale && result.hydration?.complete === false) {
+      requestedFill.current = true
+      refreshOverview()
+      return
+    }
+    setReady(true)
+  }, [ready, overviewCold, polledOverview.data, polledOverview.degraded, polledOverview.error, polledOverview.loading, refreshOverview, scope, customRange])
 
   // Telemetry onboarding page is hidden for now (component kept for later). On
   // first launch, silently complete onboarding with the default (on); users
@@ -585,7 +608,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   // and still emits without it if that fetch fails.
   const snapshotDayRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!overview.data || provider !== 'all' || customRange || claudeConfigSource || scope !== 'local' || transientProject) return
+    if (!overview.data || overview.lastSuccessAt == null || !isCompleteReport(overview.data) || provider !== 'all' || customRange || claudeConfigSource || scope !== 'local' || transientProject) return
     const today = localDateKey(new Date())
     if (snapshotDayRef.current === today) return
     snapshotDayRef.current = today
@@ -609,7 +632,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       }
       trackEvent('usage_snapshot', usageSnapshotProps(payload, modelCategories))
     })()
-  }, [overview.data, provider, customRange, claudeConfigSource, scope, period, transientProject])
+  }, [overview.data, overview.lastSuccessAt, provider, customRange, claudeConfigSource, scope, period, transientProject])
 
   useEffect(() => {
     let saved: string | null = null
@@ -1028,7 +1051,9 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     && !projectFiltered
     && !transientProject
     && !!overview.data?.periodTotals
-  const generationClock = headlineFromGeneration ? generationAt() : null
+  // Pull Requests rows have their own refresh time, even when the shell
+  // falls back to a complete Overview with newer period totals.
+  const generationClock = headlineFromGeneration && !withPullRequests ? generationAt() : null
   const selectedLastSuccessAt = generationClock != null && (reportLastSuccessAt == null || generationClock > reportLastSuccessAt)
     ? generationClock
     : reportLastSuccessAt
@@ -1041,7 +1066,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       <div className="ct" aria-busy={refreshing}>
         <div className={refreshing ? 'switch-line on' : 'switch-line'} aria-hidden="true" />
         <UpdateBanner />
-        <IndexingBanner payload={overview.degraded ?? overview.data ?? null} />
+        <IndexingBanner payload={polledOverview.degraded ?? polledOverview.data ?? leanForShell ?? null} />
         <DailyBudgetBanner payload={overview.data ?? null} provider={provider} />
         <ErrorBoundary key={section}>
         {section === 'plans' ? (

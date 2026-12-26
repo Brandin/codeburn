@@ -1,7 +1,6 @@
 // @vitest-environment node
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { tmpdir } from 'node:os'
+import os, { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it, expect, vi } from 'vitest'
 
@@ -1341,12 +1340,12 @@ describe('project filter', () => {
 
   // statSync rejects EACCES and EIO exactly the way it rejects ENOENT, so only
   // the errno separates "there is no filter" from "the filter did not load".
-  it('refuses to report an empty filter when the path cannot be stat-ed', async () => {
+  it.each(['app-filter.json', join('nested', 'app-filter.json')])('refuses to drop the filter below a file (%s)', async suffix => {
     await withFilterFile(filterPath => {
       writeFileSync(filterPath, JSON.stringify({ exclude: ['my-company'] }))
       const previous = process.env.CODEBURN_APP_FILTER
-      // The parent is a file, so this stats ENOTDIR rather than ENOENT.
-      process.env.CODEBURN_APP_FILTER = join(filterPath, 'app-filter.json')
+      // A non-directory can look just like a missing file on Windows.
+      process.env.CODEBURN_APP_FILTER = join(filterPath, suffix)
       try {
         expect(() => readProjectFilter()).toThrow(/Could not read the project filter/)
       } finally {
@@ -1482,8 +1481,8 @@ describe('project filter', () => {
 describe('codeburn:setCursorSync', () => {
   it('writes only the shared config cursorSync key, clearing it when on', async () => {
     const home = mkdtempSync(join(tmpdir(), 'cb-cursor-sync-'))
-    const previous = process.env.HOME
-    process.env.HOME = home
+    // Windows resolves homedir through USERPROFILE even when HOME is set.
+    const homeSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
     try {
       const config = join(home, '.config', 'codeburn', 'config.json')
       mkdirSync(dirname(config), { recursive: true })
@@ -1502,7 +1501,7 @@ describe('codeburn:setCursorSync', () => {
         expect(fs.readFileSync(config, 'utf8')).toBe(body)
       }
     } finally {
-      process.env.HOME = previous
+      homeSpy.mockRestore()
       rmSync(home, { recursive: true, force: true })
     }
   })

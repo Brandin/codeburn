@@ -1126,8 +1126,8 @@ export function OverviewContent({
   const [timeoutBlocked, setTimeoutBlocked] = useState(false)
   useEffect(() => {
     if (overview.error?.kind === 'timeout') setTimeoutBlocked(true)
-    else if (overview.data != null) setTimeoutBlocked(false)
-  }, [overview.data, overview.error?.kind])
+    else if (overview.data != null && !overview.loading && !overview.error) setTimeoutBlocked(false)
+  }, [overview.data, overview.error, overview.loading])
   const detailsReady = ready && !timeoutBlocked && overview.error?.kind !== 'timeout'
   const actReport = usePolled<ActReportJson>(() => codeburn.getActReport(), [refreshToken], { enabled: detailsReady, memoKey: 'overview-act', cadence: { slowMs: ACT_SLOW_MS } })
   const yieldState = useYieldOnRequest(period, provider)
@@ -1309,7 +1309,7 @@ export function OverviewContent({
               {/* A returning launch already showed a truthful persisted headline.
                   Replaying the live hero from $0 on handoff makes that exact value
                   appear to collapse and recover; snap to the revalidated total. */}
-              <CountUp value={heroCost} tokens={heroTokens} animateKey={animateKey} animate={!suppressHeroReplay} estimated={heroEstimated} />
+              <CountUp value={heroCost} tokens={heroTokens} animateKey={animateKey} animate={ready && !suppressHeroReplay} estimated={heroEstimated} />
               <div className="ov-hero-sub" title={heroSessionHelp}>{formatCount(heroCalls, 'call')} · {heroSessionLabel}</div>
               {provider === 'grok' && <CursorSyncLine status={data.cursorSync} />}
               {heroIssues && <ProviderIssueLines issues={heroIssues} />}

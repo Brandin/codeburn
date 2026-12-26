@@ -335,7 +335,7 @@ export function hasPolledMemo(key: string): boolean {
  * changes data. */
 export function polledMemoTimestamp(key: string): number | null {
   const entry = memoGet(key)
-  return entry && !entry.durable ? entry.at : null
+  return entry && !entry.durable && isCompleteReport(entry.value) ? entry.at : null
 }
 
 /** When the snapshot restored from disk for `key` was fetched, while no fetch of
@@ -376,6 +376,8 @@ export function usePolled<T>(
     intervalMs?: number | null
     enabled?: boolean
     memoKey?: string
+    /** A timer or window-show event may join the current load. Explicit refreshes still run. */
+    coalescePolls?: boolean
     cadence?: 'live' | { slowMs: number }
   } = {},
 ): Polled<T> {
@@ -407,6 +409,7 @@ export function usePolled<T>(
   // still current. This is what keeps a slow fetch from an older deps/period
   // from clobbering a newer one that already resolved.
   const epochRef = useRef(0)
+  const pendingRef = useRef<{ epoch: number; memoEpoch: number } | null>(null)
   // Wall-clock of the last successful fetch, mirrored out of state so the
   // visibilitychange catch-up can read it without re-subscribing on every poll.
   const lastSuccessRef = useRef<number | null>(null)
@@ -452,7 +455,7 @@ export function usePolled<T>(
         // A durable entry came from an earlier renderer lifetime. Paint it, but
         // always revalidate once even when it is only seconds old; disk data is
         // a snapshot, not proof that provider files have not changed meanwhile.
-        if (keyChanged && !cached.durable && Date.now() - cached.at < POLLED_FRESH_MS) {
+        if (keyChanged && !cached.durable && completeRef.current && Date.now() - cached.at < POLLED_FRESH_MS) {
           setError(null)
           setErrorKey(null)
           setLoading(false)
@@ -481,6 +484,7 @@ export function usePolled<T>(
       addInFlight(-1)
       throw err
     }
+    pendingRef.current = { epoch, memoEpoch: loadMemoEpoch }
     pending
       .then(result => {
         if (epochRef.current !== epoch || memoEpoch !== loadMemoEpoch) return
@@ -514,6 +518,7 @@ export function usePolled<T>(
       })
       .finally(() => {
         addInFlight(-1)
+        if (pendingRef.current?.epoch === epoch) pendingRef.current = null
         if (epochRef.current !== epoch) return
         setLoading(false)
         setSwitching(false)
@@ -549,7 +554,11 @@ export function usePolled<T>(
     // minimized/occluded window has no viewer to keep fresh; letting it poll was
     // the app's dominant idle energy drain. On return to visible the catch-up
     // below refreshes immediately, so freshness while looking is unchanged.
-    const tick = () => load()
+    const tick = () => {
+      const pending = pendingRef.current
+      if (opts.coalescePolls && pending?.epoch === epochRef.current && pending.memoEpoch === memoEpoch) return
+      load()
+    }
     // Manual cadence (intervalMs == null) skips the interval entirely.
     let id: ReturnType<typeof setInterval> | null = null
     const isVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
@@ -563,7 +572,7 @@ export function usePolled<T>(
       if (intervalMs == null) return
       if (!isVisible()) { stopTicking(); return }
       const last = lastSuccessRef.current
-      if (last == null || Date.now() - last >= intervalMs) load()
+      if (last == null || Date.now() - last >= intervalMs) tick()
       startTicking()
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
@@ -571,7 +580,7 @@ export function usePolled<T>(
       stopTicking()
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [load, intervalMs])
+  }, [load, intervalMs, opts.coalescePolls])
 
   const refresh = useCallback(() => {
     load()
