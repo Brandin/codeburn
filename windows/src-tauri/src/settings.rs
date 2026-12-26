@@ -741,6 +741,10 @@ pub fn set_provider_key(provider: &str, key: &str) -> Result<()> {
 pub fn quota_environment() -> Vec<(String, String)> {
     let stored = load_keys();
     let mut env = Vec::new();
+    // A saved opt-in reaches only the existing quota child. No user-wide environment change.
+    if crate::mission_control::enabled() {
+        env.push((crate::mission_control::EXPORT_FLAG.to_string(), "1".to_string()));
+    }
     for (provider, vars) in KEY_VARS {
         let Some(key) = stored.get(*provider) else {
             continue;
@@ -966,6 +970,17 @@ mod tests {
         assert!(accepts_key("clinepass"));
         assert!(!accepts_key("claude"));
         assert!(!accepts_key("copilot"));
+    }
+
+    /// OpenAI Platform admin keys live in the CLI's own store and are read by the CLI itself,
+    /// so the quota child is never handed one in its environment by this app.
+    #[test]
+    fn no_openai_platform_key_rides_on_the_quota_environment() {
+        assert!(!accepts_key("openai-platform"));
+        assert!(KEY_VARS
+            .iter()
+            .flat_map(|(_, vars)| vars.iter())
+            .all(|var| !var.starts_with("OPENAI")));
     }
 
     #[test]

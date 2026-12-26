@@ -1,3 +1,4 @@
+import { existsSync } from 'fs'
 import { readdir, stat } from 'fs/promises'
 import { createInterface } from 'readline'
 import { basename, join, resolve } from 'path'
@@ -13,8 +14,9 @@ import { normalizeContentBlocks } from '../content-utils.js'
 import { estimateTokensFromChars } from '../token-estimate.js'
 import { wslHomes } from '../wsl.js'
 import type { ToolCall } from '../types.js'
-import type { Provider, ProbeRoot, SessionSource, SessionParser, ParsedProviderCall } from './types.js'
-import { defaultBilledCodexHome, defaultLauncherRoots, FIRST_LINE_READ_CAP, isNestedLauncherCodexHome, isRolloutFileName, listRolloutSessionIds, rolloutFileSessionId, rolloutStem, sameCodexHome } from '../launcher-homes.js'
+import { callAccountKey, type Provider, type ProbeRoot, type SessionSource, type SessionParser, type ParsedProviderCall } from './types.js'
+import { defaultBilledCodexHome, defaultLauncherRoots, FIRST_LINE_READ_CAP, isNestedLauncherCodexHome, isRolloutFileName, listRolloutSessionIds, physicalPathKey, rolloutFileSessionId, rolloutStem, sameCodexHome } from '../launcher-homes.js'
+import { codexSessionHomes } from '../codex-accounts.js'
 
 const modelDisplayNames: Record<string, string> = {
   'codex-auto-review': 'Codex Auto Review',
@@ -150,6 +152,14 @@ type CodexEntry = {
     /// Raw shape of the `thread_settings_applied` payload; only the service
     /// tier is read off it.
     thread_settings?: { service_tier?: string }
+    /// session_meta: the ChatGPT account (workspace) the rollout was created
+    /// under. Absent on rollouts older than the field.
+    creator_account_id?: string
+    /// event_msg/token_count: the login's plan, flattened out of
+    /// `rate_limits.plan_type` like `serviceTier` so both decoders surface it
+    /// at payload depth 1.
+    planType?: string
+    rate_limits?: { plan_type?: string } | null
     /// turn_context: the reasoning effort recorded for the turn. Validated
     /// against the known level vocabulary where it is bound to a call.
     effort?: string
@@ -462,6 +472,24 @@ function serviceTierFromThreadSettings(payload: CodexEntry['payload']): string |
   return typeof tier === 'string' && tier ? tier : undefined
 }
 
+// `rate_limits.plan_type` on a token_count event. Same unchecked-cast caveat as
+// the service tier: only a non-empty string is a plan.
+function planTypeFromRateLimits(payload: CodexEntry['payload']): string | undefined {
+  const rateLimits: unknown = payload?.rate_limits
+  if (!rateLimits || typeof rateLimits !== 'object') return undefined
+  const plan = (rateLimits as { plan_type?: unknown }).plan_type
+  return typeof plan === 'string' && plan ? plan : undefined
+}
+
+// The compact decoder's twin, over a window that starts at the payload-depth-1
+// `rate_limits` key. A null value has no object to read, so the scan must not
+// run on into whatever field follows it.
+function compactPlanType(window: string | undefined): string | undefined {
+  if (!window || !/^"rate_limits"\s*:\s*\{/.test(window)) return undefined
+  const plan = getRawJsonStringField(window, 'plan_type')
+  return plan ? plan : undefined
+}
+
 // The billable speed a service tier maps to (#1616). `"priority"` is Codex's
 // Fast speed setting and bills through the priority tier; `"fast"` is accepted
 // too in case a build writes the speed name where the tier name belongs.
@@ -496,6 +524,9 @@ function parseCodexLine(line: string | Buffer): CodexEntry | null {
       // fully-parsed path so both decoders agree.
       const tier = serviceTierFromThreadSettings(entry.payload)
       if (tier !== undefined && entry.payload) entry.payload.serviceTier = tier
+      if (entry.type === 'event_msg' && entry.payload?.type === 'token_count') {
+        entry.payload.planType = planTypeFromRateLimits(entry.payload)
+      }
       return entry
     } catch {
       return null
@@ -606,6 +637,12 @@ function parseCodexLine(line: string | Buffer): CodexEntry | null {
       serviceTier: type === 'event_msg' && payloadType === 'thread_settings_applied'
         ? getRawJsonStringField(getRawPayloadFieldWindow(line, 'thread_settings') ?? '', 'service_tier')
         : undefined,
+      // Depth 1 like the other session_meta fields: base_instructions can
+      // quote a same-name key.
+      creator_account_id: type === 'session_meta' ? payloadString('creator_account_id') : undefined,
+      planType: type === 'event_msg' && payloadType === 'token_count'
+        ? compactPlanType(getRawPayloadFieldWindow(line, 'rate_limits'))
+        : undefined,
       // turn_context effort sits at payload depth 1; the type guard keeps a
       // same-name key inside another event's bulk from reading as a level.
       effort: type === 'turn_context' && payloadStart !== undefined
@@ -654,14 +691,9 @@ async function discoverSessionFile(filePath: string): Promise<SessionSource | nu
   return { path: filePath, project: sanitizeProject(cwd), provider: 'codex' }
 }
 
-async function discoverSessionsInDir(codexDir: string): Promise<SessionSource[]> {
-  const sources: SessionSource[] = []
-  // Codex archives a session by moving it from sessions/YYYY/MM/DD/ to
-  // archived_sessions/, keeping the same basename. Deduplicate by basename so
-  // a session does not appear twice while it exists in both roots. This avoids
-  // reading every file to extract session_id and preserves the cheap cached
-  // fast path.
-  const seenBasenames = new Set<string>()
+type RolloutCandidate = { file: string; path: string }
+
+async function listDatedRollouts(codexDir: string): Promise<RolloutCandidate[]> {
   const sessionsDir = join(codexDir, 'sessions')
 
   const years = (await readdir(sessionsDir).catch(() => [] as string[])).filter(y => /^\d{4}$/.test(y))
@@ -679,38 +711,108 @@ async function discoverSessionsInDir(codexDir: string): Promise<SessionSource[]>
       .map(d => join(monthDir, d)),
   )).flat()
 
-  const dated = (await mapWithConcurrency(dayDirs, FS_SCAN_CONCURRENCY, async dayDir =>
+  return (await mapWithConcurrency(dayDirs, FS_SCAN_CONCURRENCY, async dayDir =>
     (await readdir(dayDir).catch(() => [] as string[]))
       .filter(isRolloutFileName)
       .map(f => ({ file: f, path: join(dayDir, f) })),
   )).flat()
+}
 
-  // Codex moves archived sessions into a flat directory. Keep them in usage
-  // reports so archiving a conversation does not erase its historical usage.
-  // Call-level deduplication (seenKeys) already collapses any remaining
-  // archived copies, while basename dedup below prevents double discovery.
+// Codex moves archived sessions into a flat directory. Keep them in usage
+// reports so archiving a conversation does not erase its historical usage.
+// Call-level deduplication (seenKeys) already collapses any remaining
+// archived copies, while basename dedup in pickRolloutCandidates prevents
+// double discovery.
+async function listArchivedRollouts(codexDir: string): Promise<RolloutCandidate[]> {
   const archivedDir = join(codexDir, 'archived_sessions')
-  const archived = (await readdir(archivedDir).catch(() => [] as string[]))
+  return (await readdir(archivedDir).catch(() => [] as string[]))
     .filter(isRolloutFileName)
     .map(f => ({ file: f, path: join(archivedDir, f) }))
+}
 
-  // Dedup before the reads so a basename is opened once, and keep the dated
-  // pass ahead of the archived one — the same precedence the serial walk had.
-  // While Codex compresses a rollout both forms exist briefly; the plain one
-  // wins because it may still be growing.
-  const candidates: Array<{ file: string; path: string }> = []
-  const all = [...dated, ...archived]
+// Codex archives a session by moving it from sessions/YYYY/MM/DD/ to
+// archived_sessions/, keeping the same basename. Deduplicate by basename so a
+// session does not appear twice while it exists in both roots. This avoids
+// reading every file to extract session_id and preserves the cheap cached fast
+// path. Dedup before the reads so a basename is opened once, and keep the dated
+// pass ahead of the archived one — the same precedence the serial walk had.
+// While Codex compresses a rollout both forms exist briefly; the plain one wins
+// because it may still be growing. `claimed` holds rollout stems an earlier
+// home already discovered, in either form; that home keeps them.
+function pickRolloutCandidates(all: RolloutCandidate[], claimed?: ReadonlySet<string>): RolloutCandidate[] {
+  const seenBasenames = new Set<string>()
+  const candidates: RolloutCandidate[] = []
   const plain = new Set(all.filter(e => !e.file.endsWith('.zst')).map(e => e.file))
   for (const entry of all) {
     if (seenBasenames.has(entry.file)) continue
     if (entry.file.endsWith('.zst') && plain.has(entry.file.slice(0, -'.zst'.length))) continue
+    if (claimed?.has(rolloutStem(entry.file))) continue
     seenBasenames.add(entry.file)
     candidates.push(entry)
   }
-  const discovered = await mapWithConcurrency(candidates, FS_SCAN_CONCURRENCY, c => discoverSessionFile(c.path))
-  for (const source of discovered) if (source) sources.push(source)
+  return candidates
+}
 
-  return sources
+async function discoverCandidates(candidates: RolloutCandidate[]): Promise<SessionSource[]> {
+  const discovered = await mapWithConcurrency(candidates, FS_SCAN_CONCURRENCY, c => discoverSessionFile(c.path))
+  return discovered.filter((source): source is SessionSource => source !== null)
+}
+
+async function discoverSessionsInDir(codexDir: string): Promise<SessionSource[]> {
+  const dated = await listDatedRollouts(codexDir)
+  const archived = await listArchivedRollouts(codexDir)
+  return discoverCandidates(pickRolloutCandidates([...dated, ...archived]))
+}
+
+/// Session subtrees of one extra Codex home that the walk still has to cover.
+type AccountHomeSubtrees = { home: string; sessions: boolean; archived: boolean }
+
+/// The extra homes' sessions/ and archived_sessions/ trees that are not, on
+/// disk, a tree already walked: the primary walk's, or an earlier extra home's.
+/// A home whose sessions/ links into ~/.codex therefore adds no source and has
+/// nothing under it read. Trees that do not exist are left out as well.
+function unwalkedAccountSubtrees(accountHomes: string[], walkedHomes: string[]): AccountHomeSubtrees[] {
+  const walked = new Set<string>()
+  for (const home of walkedHomes) {
+    walked.add(physicalPathKey(join(home, 'sessions')))
+    walked.add(physicalPathKey(join(home, 'archived_sessions')))
+  }
+  const claim = (tree: string): boolean => {
+    if (!existsSync(tree)) return false
+    const key = physicalPathKey(tree)
+    if (walked.has(key)) return false
+    walked.add(key)
+    return true
+  }
+  const subtrees: AccountHomeSubtrees[] = []
+  for (const home of accountHomes) {
+    const sessions = claim(join(home, 'sessions'))
+    const archived = claim(join(home, 'archived_sessions'))
+    if (sessions || archived) subtrees.push({ home, sessions, archived })
+  }
+  return subtrees
+}
+
+/// Sources under the extra homes' own trees. They come after the primary walk
+/// so its absolute paths, which key every cache, keep winning: a rollout stem
+/// an earlier home already discovered is never discovered again, while plain
+/// still beats .zst among the extra homes themselves.
+async function discoverAccountHomeSessions(subtrees: AccountHomeSubtrees[], earlier: SessionSource[]): Promise<SessionSource[]> {
+  if (subtrees.length === 0) return []
+  const all: RolloutCandidate[] = []
+  for (const { home, sessions, archived } of subtrees) {
+    if (sessions) all.push(...await listDatedRollouts(home))
+    if (archived) all.push(...await listArchivedRollouts(home))
+  }
+  const claimed = new Set(earlier.map(source => rolloutStem(basename(source.path))))
+  return discoverCandidates(pickRolloutCandidates(all, claimed))
+}
+
+function accountSubtreeRoots({ home, sessions, archived }: AccountHomeSubtrees): ProbeRoot[] {
+  return [
+    ...(sessions ? [{ path: join(home, 'sessions'), label: 'sessions' }] : []),
+    ...(archived ? [{ path: join(home, 'archived_sessions'), label: 'archived' }] : []),
+  ]
 }
 
 // The model fields come off an unchecked JSON.parse cast, so a third-party
@@ -771,6 +873,10 @@ type CodexResumeState = {
   /// (priority) turns as Fast. Optional so a resume state written before the
   /// field existed still decodes; absent reads as the default (standard) tier.
   serviceTier?: string
+  /// The rollout's `creator_account_id` and the latest token_count plan, so
+  /// calls decoded after an append resume keep their account.
+  creatorAccountId?: string
+  planType?: string
   /// Recorded effort of the most recent turn_context, as [turn_id, model,
   /// level] with level null when that context recorded none. Rides the
   /// resume so an appended tail binds effort exactly as a full decode
@@ -851,6 +957,8 @@ function isResumeState(value: unknown): value is CodexResumeState {
     && (v['prevInfoIdentity'] === undefined || v['prevInfoIdentity'] === null || typeof v['prevInfoIdentity'] === 'string')
     && (v['hasTokenUsageRecord'] === undefined || typeof v['hasTokenUsageRecord'] === 'boolean')
     && (v['serviceTier'] === undefined || typeof v['serviceTier'] === 'string')
+    && (v['creatorAccountId'] === undefined || typeof v['creatorAccountId'] === 'string')
+    && (v['planType'] === undefined || typeof v['planType'] === 'string')
     && (v['effortContext'] === undefined || (
       Array.isArray(v['effortContext'])
       && v['effortContext'].length === 3
@@ -966,6 +1074,13 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
       // one can change mid-file, so a resume that starts after the change must
       // not fall back to standard.
       let serviceTier: string = resume?.state.serviceTier ?? 'default'
+      // Which login the calls are billed to. The rollout's creator wins; one
+      // that predates `creator_account_id` falls back to the plan its
+      // token_count events report, which tracks the latest value like the tier.
+      let creatorAccountId: string | undefined = resume?.state.creatorAccountId
+      let planType: string | undefined = resume?.state.planType
+      const callAccount = (): string | undefined =>
+        creatorAccountId ?? (planType ? callAccountKey(`plan:${planType}`) : undefined)
       // Recorded effort contexts from turn_context lines: the latest context
       // plus a bounded turn_id map for usage records that arrive after later
       // contexts. Both ride CodexResumeState so an append resume binds the
@@ -1074,6 +1189,16 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
       // decodes in agreement instead of back-patching already-emitted calls.
       // Bounded by one task's calls; flushed at the next task_started and at EOF.
       let pendingTaskCalls: ParsedProviderCall[] = []
+      // A response record inherits the last known plan until its token_count
+      // arrives. Only that response can change, and only within this task.
+      let pendingUsageRecord: ParsedProviderCall | undefined
+      const flushTaskCalls = (): void => {
+        pendingUsageRecord = undefined
+        const account = callAccount()
+        if (account) for (const call of pendingTaskCalls) call.account ??= account
+        results.push(...pendingTaskCalls)
+        pendingTaskCalls = []
+      }
       // Null-info ping estimates. Measured usage later in the same turn and
       // task replaces all of them, so the turn is measured calls only.
       let pingEstimates: ParsedProviderCall[] = []
@@ -1105,7 +1230,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
         pendingNativeToolEvents = []
       }
 
-      const accountUsage = (entry: CodexEntry, usage: CodexTokenUsage, dedupKey: string): void => {
+      const accountUsage = (entry: CodexEntry, usage: CodexTokenUsage, dedupKey: string): ParsedProviderCall | undefined => {
         const inputTokens = usage.input_tokens ?? 0
         const cachedInputTokens = usage.cached_input_tokens ?? 0
         const cacheWriteTokens = usage.cache_write_input_tokens ?? 0
@@ -1151,6 +1276,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           ? cacheWriteInputTokens
           : 0
         const billedInputTokens = uncachedInputTokens - billedCacheWriteTokens
+        const account = callAccount()
         seenKeys.add(dedupKey)
 
         // Reasoning tokens are already inside output_tokens, so they are NOT
@@ -1172,7 +1298,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           'codex',
         )
 
-        pendingTaskCalls.push({
+        const call: ParsedProviderCall = {
           provider: 'codex',
           model,
           inputTokens: billedInputTokens,
@@ -1193,13 +1319,15 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           ...(pendingSkills.length > 0 ? { skills: pendingSkills } : {}),
           userMessage: pendingUserMessage,
           sessionId,
+          ...(account ? { account } : {}),
           ...(sessionCwd ? { projectPath: sessionCwd, workingDirectory: sessionCwd } : {}),
           ...(pendingLocAdded ? { locAdded: pendingLocAdded } : {}),
           ...(pendingLocRemoved ? { locRemoved: pendingLocRemoved } : {}),
           ...(pendingEditFailed ? { editFailed: pendingEditFailed } : {}),
           ...(model.toLowerCase() === 'gpt-reserve' ? { costIsEstimated: true } : {}),
           ...(recordedEffort ? { effort: recordedEffort } : {}),
-        })
+        }
+        pendingTaskCalls.push(call)
         taskGeneratedTokens += billableOutputTokens('codex', outputTokens, reasoningTokens)
 
         pendingTools = []
@@ -1211,6 +1339,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
         pendingLocAdded = 0
         pendingLocRemoved = 0
         pendingEditFailed = 0
+        return call
       }
 
       // Resume point for the NEXT run, refreshed at every task boundary.
@@ -1263,6 +1392,8 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
             prevInfoIdentity = null
           }
           if (typeof entry.payload?.model === 'string') sessionModel = entry.payload.model
+          const creator = callAccountKey(entry.payload?.creator_account_id)
+          if (creator) creatorAccountId = creator
           continue
         }
 
@@ -1326,6 +1457,14 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           continue
         }
 
+        // The plan this login's rate limits report, read before the event's
+        // own usage is accounted below. Tracked through a fork replay too, for
+        // the reason the tier is: the fork runs under the login it inherited.
+        // A token_count without a plan (null rate_limits) keeps the last one.
+        if (entry.type === 'event_msg' && entry.payload?.type === 'token_count' && typeof entry.payload.planType === 'string' && entry.payload.planType) {
+          planType = entry.payload.planType
+        }
+
         if (isForkReplay && (
           entry.payload?.type === 'task_started' ||
           entry.payload?.type === 'task_complete' ||
@@ -1371,8 +1510,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           // Emit the previous task. If it never reached task_complete its timing
           // fields simply stay unset, matching the un-buffered behaviour.
           attachPendingNativeToolEvents(pendingTaskCalls.at(-1))
-          results.push(...pendingTaskCalls)
-          pendingTaskCalls = []
+          flushTaskCalls()
           pingEstimates = []
           taskGeneratedTokens = 0
           taskToolIntervals = []
@@ -1396,6 +1534,8 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
             prevInfoIdentity,
             hasTokenUsageRecord,
             serviceTier,
+            ...(creatorAccountId !== undefined ? { creatorAccountId } : {}),
+            ...(planType !== undefined ? { planType } : {}),
             ...(effortContext ? { effortContext: [...effortContext] as [string | null, string | null, string | null] } : {}),
             ...(effortContexts.size > 0 ? { effortContexts: Object.fromEntries([...effortContexts].map(([k, pair]) => [k, [...pair]])) } : {}),
             prevInput,
@@ -1601,6 +1741,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           // Newer Codex builds write one response-level usage record before its
           // token_count twin. The record survives compaction and interrupted
           // turns, so it becomes the source for this rollout once seen.
+          pendingUsageRecord = undefined
           const usage: unknown = entry.payload?.usage
           if (!isValidCodexTokenUsage(usage)) continue
           const responseId = entry.payload?.response_id
@@ -1610,7 +1751,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           const dedupKey = typeof responseId === 'string' && responseId
             ? `codex:${forkedFromId || threadId}:response:${responseId}`
             : `codex:usage-record:${JSON.stringify([source.path, tracker.lastCompleteLineOffset])}`
-          accountUsage(entry, usage, dedupKey)
+          pendingUsageRecord = accountUsage(entry, usage, dedupKey)
           continue
         }
 
@@ -1619,7 +1760,14 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           // The response record is authoritative; all subsequent twins and
           // re-emissions stay out of usage, while pre-handover legacy events
           // remain counted.
-          if (hasTokenUsageRecord) continue
+          if (hasTokenUsageRecord) {
+            if (pendingUsageRecord && !creatorAccountId && entry.payload.planType) {
+              const account = callAccount()
+              if (account) pendingUsageRecord.account = account
+            }
+            pendingUsageRecord = undefined
+            continue
+          }
           const info = entry.payload.info
           if (!info) {
             // Codex writes a null-info token_count (a rate-limit snapshot) at
@@ -1645,6 +1793,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
             // service tier applies to it exactly as to a measured turn (#1616).
             const speed = speedForServiceTier(serviceTier)
             const costUSD = calculateCost(pricingModelAt(model, timestamp), estInput, estOutput, 0, 0, 0, speed, 0, 'codex')
+            const account = callAccount()
 
             pendingTaskCalls.push({
               provider: 'codex',
@@ -1668,6 +1817,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
               ...(pendingSkills.length > 0 ? { skills: pendingSkills } : {}),
               userMessage: pendingUserMessage,
               sessionId,
+              ...(account ? { account } : {}),
               ...(sessionCwd ? { projectPath: sessionCwd, workingDirectory: sessionCwd } : {}),
               ...(pendingLocAdded ? { locAdded: pendingLocAdded } : {}),
               ...(pendingLocRemoved ? { locRemoved: pendingLocRemoved } : {}),
@@ -1820,7 +1970,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
 
       // Flush the final task, which has no following task_started to trigger it.
       attachPendingNativeToolEvents(pendingTaskCalls.at(-1))
-      results.push(...pendingTaskCalls)
+      flushTaskCalls()
 
       // Offsets into decompressed text cannot pass the cache's raw-byte append
       // check, and a compressed rollout is never appended to anyway.
@@ -1891,6 +2041,14 @@ export function createCodexProvider(
   // Resolved lazily: `codex` is built at import and WSL probing spawns wsl.exe.
   const wslCodexDirs = (): string[] =>
     codexDir ? [] : wslHomes().map(home => join(home, '.codex'))
+  // Extra logins' homes (sibling ~/.codex_* with an auth.json, config
+  // codexHomes) that keep rollouts in a tree of their own. Production only, so
+  // an explicit-dir factory never picks up the machine's real siblings; also
+  // lazy, since it reads config.json.
+  const accountSubtrees = async (): Promise<AccountHomeSubtrees[]> =>
+    codexDir === undefined
+      ? unwalkedAccountSubtrees(await codexSessionHomes(), scanBoth ? [primaryDir, dir] : [dir])
+      : []
 
   return {
     name: 'codex',
@@ -1908,12 +2066,13 @@ export function createCodexProvider(
     },
 
     // Trees discoverSessions actually walks. Honors CODEX_HOME; when the
-    // production singleton scans nest + billed home, both appear here, plus
-    // each WSL home's ~/.codex.
+    // production singleton scans nest + billed home, both appear here, then
+    // each extra login's own trees, plus each WSL home's ~/.codex.
     async probeRoots(): Promise<ProbeRoot[]> {
       if (duplicateHome) return []
       const local = scanBoth ? [...rootsFor(primaryDir), ...rootsFor(dir)] : rootsFor(dir)
-      return [...local, ...wslCodexDirs().flatMap(rootsFor)]
+      const extra = (await accountSubtrees()).flatMap(accountSubtreeRoots)
+      return [...local, ...extra, ...wslCodexDirs().flatMap(rootsFor)]
     },
 
     async discoverSessions(): Promise<SessionSource[]> {
@@ -1933,7 +2092,8 @@ export function createCodexProvider(
       } else {
         local = dropOverlappingNestSources(sources, primaryDir)
       }
-      return [...local, ...wslSources]
+      const extra = await discoverAccountHomeSessions(await accountSubtrees(), local)
+      return [...local, ...extra, ...wslSources]
     },
 
     createSessionParser(source: SessionSource, seenKeys: Set<string>): SessionParser {

@@ -3,7 +3,7 @@ import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCat
 import { behavioralCallWeight } from './behavioral-weight.js'
 import { type PeriodData, type ProviderCost, type BreakdownArrays, type MenubarPayload, type ClaudeConfigSelector, type HydrationState, buildMenubarPayload } from './menubar-json.js'
 import { type SessionCountBasis } from './session-count-label.js'
-import { parseAllSessions, filterProjectsByName, mergeProjectSplits, filterProjectsByDays, filterProjectsByClaudeConfigSource, filterProjectsByIdentity, filterProjectsByDateRange, isSessionHydrationComplete, makeProjectFilter, type ProjectFilterTarget, sessionHydrationSnapshot } from './parser.js'
+import { parseAllSessions, filterProjectsByName, mergeProjectSplits, filterProjectsByCall, filterProjectsByDays, filterProjectsByClaudeConfigSource, filterProjectsByIdentity, filterProjectsByDateRange, isSessionHydrationComplete, makeProjectFilter, type ProjectFilterTarget, sessionHydrationSnapshot } from './parser.js'
 type ProjectFilter = (entry: ProjectFilterTarget) => boolean
 
 import { findUnpricedModels, getFlatRateModelsConfigHash, getLocalModelSavingsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getShortModelName, isExpectedFreeModel, billableOutputTokens, modelRowKey, ownValue } from './models.js'
@@ -19,16 +19,18 @@ import { aggregateModelTaskTurns, sessionDurationMinutes } from './telemetry-sna
 import { scanUserCorrections, medianTimeToFirstEditMs, aggregateFileChurn, computePricingCoverage } from './workflow-insights.js'
 import { buildPrAttribution, aggregateByBranch, foldedSessionRows } from './sessions-report.js'
 import { scanAndDetect } from './optimize.js'
-import { callBillableOutputTokens, costBasisShares, sessionBillableOutput, sessionBillableOutputTokens, inferSessionProvider, sessionTool } from './session-output.js'
+import { callBillableOutputTokens, costBasisShares, countsAsSession, sessionBillableOutput, sessionBillableOutputTokens, inferSessionProvider, sessionTool } from './session-output.js'
 import { readersOf, toolOf } from './tools.js'
 import { getDateRange } from './cli-date.js'
 import { activityStreak } from './streak.js'
-import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyCache, mergeDayEntries, addSliceInto, BACKFILL_DAYS, toDateString, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, hasSliceData, subtractDayCost, withProviderSlice, reconcilePlatformSlice, platformPeriodPrices, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import { buildGranularHistory, extendGranularHistory } from './granular-history.js'
 import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
 import { folderNameOriginKey, isTemporaryProjectPath, linkedOriginKey, originRepoName, projectOriginKey, TEMPORARY_PROJECTS } from './git-origin.js'
-import { AGGREGATE_ONLY_PROVIDER, excludeAggregateOnlyProjects, excludesAggregateOnlyProviders } from './parser.js'
+import { AGGREGATE_ONLY_PROVIDER, excludeAggregateOnlyProjects, excludedAggregateOnlyProviders, excludesAggregateOnlyProviders } from './parser.js'
+import { prepareProviderAccounts, providerAccountRows, resolveProviderAccount, sumProviderAccountDays, type ProviderAccountRow } from './provider-accounts.js'
+import { openAIPlatformIssues } from './providers/openai-platform-keys.js'
 
 // Row caps for the by-PR / by-branch payload aggregations, ranked by cost.
 const TOP_BRANCHES = 15
@@ -58,7 +60,7 @@ export function addProviderSlice(totals: Record<string, ProviderSliceTotal>, nam
   const total = totals[name] ?? { cost: 0, calls: 0, hasUsage: false }
   total.cost += slice.cost
   total.calls += slice.calls
-  total.hasUsage ||= providerSliceHasUsage(slice)
+  total.hasUsage ||= providerSliceHasUsage(slice, name)
   if (slice.inputTokens !== undefined) total.inputTokens = (total.inputTokens ?? 0) + slice.inputTokens
   if (slice.outputTokens !== undefined) total.outputTokens = (total.outputTokens ?? 0) + slice.outputTokens
   // Per-day session ticks are not distinct identities. Keep the max day as a
@@ -68,7 +70,7 @@ export function addProviderSlice(totals: Record<string, ProviderSliceTotal>, nam
   // the session occupancy above is a non-additive identity signal.
   if (slice.cacheReadTokens !== undefined) {
     total.cacheReadTokens = (total.cacheReadTokens ?? 0) + slice.cacheReadTokens
-  } else if (providerSliceHasUsage(slice)) {
+  } else if (providerSliceHasUsage(slice, name)) {
     // An active day recorded before per-provider cache accounting has no
     // cache read to contribute; an idle day (no usage) is a genuine zero and
     // leaves the total alone. Marking incomplete here lets the consumer drop
@@ -78,15 +80,8 @@ export function addProviderSlice(totals: Record<string, ProviderSliceTotal>, nam
   totals[name] = total
 }
 
-export function providerSliceHasUsage(slice: ProviderDaySlice): boolean {
-  return slice.cost > 0
-    || slice.savingsUSD > 0
-    || slice.calls > 0
-    || (slice.sessions ?? 0) > 0
-    || (slice.inputTokens ?? 0) > 0
-    || (slice.outputTokens ?? 0) > 0
-    || (slice.cacheReadTokens ?? 0) > 0
-    || (slice.cacheWriteTokens ?? 0) > 0
+export function providerSliceHasUsage(slice: ProviderDaySlice, provider?: string): boolean {
+  return hasSliceData(slice, provider) || (slice.sessions ?? 0) > 0
 }
 
 /// Preserve the optional cache-read contract when a provider-scoped durable
@@ -111,7 +106,7 @@ function cacheReadForProviderDays(days: DailyEntry[], provider: string): Pick<Pr
       hasCacheReadValue = true
       continue
     }
-    if (!providerSliceHasUsage(slice)) continue
+    if (!providerSliceHasUsage(slice, provider)) continue
     cacheReadIncomplete = true
   }
   return {
@@ -329,6 +324,11 @@ export type AggregateOpts = {
   daysSelection?: { range: DateRange; label: string; days: Set<string> } | null
   optimize?: boolean
   claudeConfigSourceId?: string | null
+  /// `--account`: one login or key of `provider`, by account id or label as
+  /// ProviderAccountRow names it (`personal`, `business`, `unattributed`).
+  /// Needs a specific provider. Honoured by buildDurablePeriod and
+  /// buildMenubarPayloadForRange; an id nothing resolves to is an empty period.
+  account?: string | null
   /// Resolved Claude account hashes. Scopes every figure to those accounts'
   /// surviving sessions, since the day cache carries no identity.
   identity?: string[]
@@ -501,11 +501,12 @@ function sliceDayToProvider(day: DailyEntry, provider: string): DailyEntry {
   }
 }
 
-/// Same rule as the parse-level corpus filter (see AGGREGATE_ONLY_PROVIDER in
+/// Same rule as the parse-level corpus filter (see AGGREGATE_ONLY_PROVIDERS in
 /// parser.ts), applied to day entries. The parse filter cannot be used on the
 /// paths below: they derive the day entries the daily cache seals, which must
-/// keep the gateway slice — it can never be re-fetched for a past day — so the
-/// provider is held out of the day's TOTALS here while its slice survives.
+/// keep the gateway and Platform slices — neither can be re-fetched for a past
+/// day — so each excluded provider is held out of the day's TOTALS here while
+/// its slice survives. True when ANY aggregate-only provider is held out.
 export const excludesGatewayFromTotals = excludesAggregateOnlyProviders
 
 /// The complement of `sliceDayToProvider`: the day with one provider's slice
@@ -520,17 +521,17 @@ export const excludesGatewayFromTotals = excludesAggregateOnlyProviders
 export function excludeProviderFromDay(day: DailyEntry, provider: string): DailyEntry {
   const s = Object.hasOwn(day.providers, provider) ? day.providers[provider] : undefined
   if (!s) return day
-  // Clamped: a slice adopted from a cache generation that recorded more than
-  // the day-level field can account for must leave a zero, never a negative
-  // headline.
+  // Clamp legacy overcounts, but allow a remaining Platform credit to
+  // take the day (or one of its breakdowns) below zero.
   const sub = (total: number, part: number | undefined): number => Math.max(0, total - (part ?? 0))
+  const platform = provider === 'openai-platform' ? undefined : day.providers['openai-platform']
 
   const models: DailyEntry['models'] = {}
   for (const [key, m] of Object.entries(day.models)) {
     const mine = s.models?.[key]
     const left = {
       calls: sub(m.calls, mine?.calls),
-      cost: sub(m.cost, mine?.cost),
+      cost: subtractDayCost(m.cost, mine?.cost, platform?.models?.[key]?.cost),
       savingsUSD: sub(m.savingsUSD ?? 0, mine?.savingsUSD),
       inputTokens: sub(m.inputTokens, mine?.inputTokens),
       outputTokens: sub(m.outputTokens, mine?.outputTokens),
@@ -539,7 +540,7 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
     }
     // A model id the gateway shares with a locally-parsed provider keeps its
     // remainder; one only the gateway saw drops out of the row list entirely.
-    if (Object.values(left).some(v => v > 0)) models[key] = left
+    if (Object.values(left).some(v => v !== 0)) models[key] = left
   }
 
   // The provider's own synthetic project ("Vercel AI Gateway") must leave the
@@ -550,12 +551,12 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
     for (const [key, p] of Object.entries(day.projects)) {
       const mine = s.projects?.[key]
       const left = {
-        cost: sub(p.cost, mine?.cost),
+        cost: subtractDayCost(p.cost, mine?.cost, platform?.projects?.[key]?.cost),
         calls: sub(p.calls, mine?.calls),
         savingsUSD: sub(p.savingsUSD ?? 0, mine?.savingsUSD),
         sessions: sub(p.sessions ?? 0, mine?.sessions),
       }
-      if (Object.values(left).some(v => v > 0)) {
+      if (Object.values(left).some(v => v !== 0)) {
         Object.defineProperty(projects, key, {
           value: { ...left, ...(p.path ? { path: p.path } : {}), ...(p.originKey ? { originKey: p.originKey } : {}) },
           enumerable: true, writable: true, configurable: true,
@@ -569,17 +570,17 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
     const mine = s.categories?.[key]
     const left = {
       turns: sub(c.turns, mine?.turns),
-      cost: sub(c.cost, mine?.cost),
+      cost: subtractDayCost(c.cost, mine?.cost, platform?.categories?.[key]?.cost),
       savingsUSD: sub(c.savingsUSD ?? 0, mine?.savingsUSD),
       editTurns: sub(c.editTurns, mine?.editTurns),
       oneShotTurns: sub(c.oneShotTurns, mine?.oneShotTurns),
     }
-    if (Object.values(left).some(v => v > 0)) categories[key] = left
+    if (Object.values(left).some(v => v !== 0)) categories[key] = left
   }
 
   return {
     ...day,
-    cost: sub(day.cost, s.cost),
+    cost: subtractDayCost(day.cost, s.cost, platform?.cost),
     savingsUSD: sub(day.savingsUSD, s.savingsUSD),
     calls: sub(day.calls, s.calls),
     sessions: sub(day.sessions, s.sessions),
@@ -595,29 +596,54 @@ export function excludeProviderFromDay(day: DailyEntry, provider: string): Daily
   }
 }
 
-/// `days` read for totals, with the aggregate-only provider held out when the
-/// scope and the opt-in say so. The provider slices survive untouched, so the
+/// `days` read for totals, with every aggregate-only provider the scope and
+/// its opt-in exclude held out. The provider slices survive untouched, so the
 /// provider list built from the same day set still reports the full amount.
-export function excludeGatewayFromDays(days: DailyEntry[], providerFilter: string): DailyEntry[] {
-  if (!excludesGatewayFromTotals(providerFilter)) return days
-  return days.map(day => excludeProviderFromDay(day, AGGREGATE_ONLY_PROVIDER))
+export function excludeAggregateOnlyFromDays(days: DailyEntry[], providerFilter: string): DailyEntry[] {
+  const excluded = excludedAggregateOnlyProviders(providerFilter)
+  if (excluded.length === 0) return days
+  return days.map(day => excluded.reduce(excludeProviderFromDay, day))
 }
 
-/// What the caller's day set is NOT counting, so every surface can show the
-/// gateway once, clearly labelled. All zero whenever nothing is excluded.
-export type ExcludedGatewayTotals = { costUSD: number; calls: number; tokens: number }
+/// Former single-provider name, kept for existing importers.
+export const excludeGatewayFromDays = excludeAggregateOnlyFromDays
 
-export function excludedGatewayTotals(days: DailyEntry[], providerFilter: string): ExcludedGatewayTotals {
-  const totals: ExcludedGatewayTotals = { costUSD: 0, calls: 0, tokens: 0 }
-  if (!excludesGatewayFromTotals(providerFilter)) return totals
+/// What the caller's day set is NOT counting, so every surface can show each
+/// excluded provider once, clearly labelled. All zero whenever nothing is
+/// excluded.
+export type ExcludedGatewayTotals = { costUSD: number; calls: number; tokens: number }
+export type ExcludedProviderTotals = ExcludedGatewayTotals & { provider: string }
+
+function providerSliceTotals(days: DailyEntry[], provider: string): ExcludedGatewayTotals & { present: boolean } {
+  const totals = { costUSD: 0, calls: 0, tokens: 0, present: false }
   for (const day of days) {
-    const s = Object.hasOwn(day.providers, AGGREGATE_ONLY_PROVIDER) ? day.providers[AGGREGATE_ONLY_PROVIDER] : undefined
+    const s = Object.hasOwn(day.providers, provider) ? day.providers[provider] : undefined
     if (!s) continue
+    totals.present = true
     totals.costUSD += s.cost
     totals.calls += s.calls
     totals.tokens += (s.inputTokens ?? 0) + (s.outputTokens ?? 0) + (s.cacheReadTokens ?? 0) + (s.cacheWriteTokens ?? 0)
   }
   return totals
+}
+
+/// The gateway's entry alone, the shape every surface read before OpenAI
+/// Platform joined the set.
+export function excludedGatewayTotals(days: DailyEntry[], providerFilter: string): ExcludedGatewayTotals {
+  if (!excludedAggregateOnlyProviders(providerFilter).includes(AGGREGATE_ONLY_PROVIDER)) return { costUSD: 0, calls: 0, tokens: 0 }
+  const { costUSD, calls, tokens } = providerSliceTotals(days, AGGREGATE_ONLY_PROVIDER)
+  return { costUSD, calls, tokens }
+}
+
+/// One entry per held-out provider that has a slice in `days`, in
+/// AGGREGATE_ONLY_PROVIDERS order. Empty whenever nothing is excluded.
+export function excludedProviderTotals(days: DailyEntry[], providerFilter: string): ExcludedProviderTotals[] {
+  const out: ExcludedProviderTotals[] = []
+  for (const provider of excludedAggregateOnlyProviders(providerFilter)) {
+    const { present, costUSD, calls, tokens } = providerSliceTotals(days, provider)
+    if (present) out.push({ provider, costUSD, calls, tokens })
+  }
+  return out
 }
 
 /// Overlay surviving provider-scoped source data onto the durable all-provider
@@ -709,8 +735,22 @@ function sliceDayToProject(day: DailyEntry, matches: ProjectFilter): DailyEntry 
     if (!slice.projects) continue
     const sliced = sumMatchingProjects(slice.projects, matches)
     if (sliced.matched === 0) continue
+    // Keep an account only if all of its projects survived. Without per-key
+    // project data that can only be known when the whole slice survived.
+    let accounts = sliced.matched === Object.keys(slice.projects).length ? slice.accounts : undefined
+    if (!accounts && name === 'openai-platform' && slice.accounts) {
+      const kept = Object.entries(slice.accounts).filter(([, a]) =>
+        a.projects && Object.keys(a.projects).every(key => Object.hasOwn(sliced.projects, key)))
+      if (kept.length) accounts = Object.fromEntries(kept)
+    }
+    // Platform has one project per key, so its retained keys also identify
+    // the cached usage when the live parse could only read Costs.
+    let details: ProviderDaySlice | undefined
+    if (name === 'openai-platform' && accounts) {
+      details = accounts === slice.accounts ? slice : Object.values(accounts).reduce<ProviderDaySlice>(addSliceInto, emptyAccountDaySlice())
+    }
     Object.defineProperty(providers, name, {
-      value: { cost: sliced.cost, calls: sliced.calls, savingsUSD: sliced.savingsUSD, sessions: sliced.sessions, projects: sliced.projects },
+      value: { ...details, cost: sliced.cost, calls: sliced.calls, savingsUSD: sliced.savingsUSD, sessions: sliced.sessions, projects: sliced.projects, ...(accounts ? { accounts } : {}) },
       enumerable: true, writable: true, configurable: true,
     })
   }
@@ -729,6 +769,121 @@ function sliceDayToProject(day: DailyEntry, matches: ProjectFilter): DailyEntry 
   }
 }
 
+/// `--account`'s rule, the one billing-filter applies to models / sessions /
+/// export: a key matches when the account it resolves to has the wanted id
+/// or label, case-insensitively. No key resolves to Unattributed.
+export type AccountKeyMatcher = (key: string | undefined) => boolean
+
+export function providerAccountMatcher(provider: string, wanted: string): AccountKeyMatcher {
+  const want = wanted.trim().toLowerCase()
+  return key => {
+    const account = resolveProviderAccount(provider, key)
+    return account.id.toLowerCase() === want || account.label.toLowerCase() === want
+  }
+}
+
+const ACCOUNT_SHARE_FIELDS = ['calls', 'cost', 'savingsUSD', 'sessions', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
+
+/// Collapse a day to the share of `provider` billed to the matching account,
+/// the account-level counterpart of sliceDayToProvider. The slice's account
+/// split (ProviderDaySlice.accounts) carries cost, calls, savings, sessions
+/// and tokens per raw key, so those are exact; whatever it does not explain
+/// (a day carried from before the split, or a slice no call named an account
+/// on) is Unattributed, as providerAccountRows reports it.
+///
+/// Models, categories and projects survive where the whole slice is this
+/// account's or a Platform day carries its per-key breakdown. Elsewhere the
+/// caller refills them from the account-filtered live parse. The result keeps
+/// its matching shares as its own split, so slicing it again changes nothing.
+///
+/// `live` is the same date's slice of `provider` in the run's live parse
+/// (project-filtered like `day`, NOT account-filtered). Where it explains the
+/// date at least as well as the cache, its split is the answer; where the cache
+/// holds more, what the live parse names an account for is taken out of the
+/// cache's remainder before that counts as Unattributed. Either way a call the
+/// live parse attributes is never Unattributed here while the account scope
+/// counts it from the live parse too.
+export function sliceDayToAccount(day: DailyEntry, provider: string, matches: AccountKeyMatcher, live?: ProviderDaySlice): DailyEntry {
+  const sliced = sliceDayToProvider(day, provider)
+  const cached = sumSlices(slicesOf(sliced, provider))
+  if (!cached) return sliced
+  const liveExplains = live !== undefined && live.calls >= cached.calls
+  const s = provider === 'openai-platform' && cached.accounts && live?.accounts
+    ? reconcilePlatformSlice(cached, live)
+    : liveExplains ? live : cached
+  const share = emptyAccountDaySlice()
+  const explained = emptyAccountDaySlice()
+  const accounts: Record<string, AccountDaySlice> = {}
+  let matched = 0
+  let unmatched = 0
+  for (const [key, a] of Object.entries(s.accounts ?? {})) {
+    for (const field of ACCOUNT_SHARE_FIELDS) explained[field] += a[field]
+    if (!matches(key === NO_ACCOUNT_KEY ? undefined : key)) { unmatched += 1; continue }
+    matched += 1
+    if (provider === 'openai-platform') addSliceInto(share, a)
+    else for (const field of ACCOUNT_SHARE_FIELDS) share[field] += a[field]
+    Object.defineProperty(accounts, key, { value: { ...a }, enumerable: true, writable: true, configurable: true })
+  }
+  const rest = emptyAccountDaySlice()
+  rest.calls = Math.max(0, s.calls - explained.calls)
+  rest.cost = Math.max(0, s.cost - explained.cost)
+  rest.savingsUSD = Math.max(0, (s.savingsUSD ?? 0) - explained.savingsUSD)
+  rest.sessions = Math.max(0, (s.sessions ?? 0) - explained.sessions)
+  rest.inputTokens = Math.max(0, (s.inputTokens ?? 0) - explained.inputTokens)
+  rest.outputTokens = Math.max(0, (s.outputTokens ?? 0) - explained.outputTokens)
+  rest.cacheReadTokens = Math.max(0, (s.cacheReadTokens ?? 0) - explained.cacheReadTokens)
+  rest.cacheWriteTokens = Math.max(0, (s.cacheWriteTokens ?? 0) - explained.cacheWriteTokens)
+  // Set when the remainder below is not the whole of what the split leaves.
+  let trimmed = false
+  if (live && !liveExplains) {
+    // The cache is richer, but part of what its split cannot name is what the
+    // live parse names an account for on this date: that part is the
+    // account's (counted by its scope from the live parse), not Unattributed.
+    for (const [key, a] of Object.entries(live.accounts ?? {})) {
+      if (key === NO_ACCOUNT_KEY) continue
+      const known = Object.hasOwn(cached.accounts ?? {}, key) ? cached.accounts![key]! : undefined
+      for (const field of ACCOUNT_SHARE_FIELDS) {
+        const named = Math.max(0, a[field] - (known?.[field] ?? 0))
+        if (named > 0 && rest[field] > 0) trimmed = true
+        rest[field] = Math.max(0, rest[field] - named)
+      }
+    }
+  }
+  // Same test as providerAccountRows: float leftovers of a split that explains
+  // the whole slice, or a session tick alone, are not an Unattributed share.
+  const hasRest = rest.calls > 0 || rest.cost >= 0.005
+    || rest.inputTokens >= 1 || rest.outputTokens >= 1 || rest.cacheReadTokens >= 1 || rest.cacheWriteTokens >= 1
+  if (hasRest) {
+    if (matches(undefined)) {
+      matched += 1
+      const prior = Object.hasOwn(accounts, NO_ACCOUNT_KEY) ? accounts[NO_ACCOUNT_KEY]! : emptyAccountDaySlice()
+      for (const field of ACCOUNT_SHARE_FIELDS) { share[field] += rest[field]; prior[field] += rest[field] }
+      Object.defineProperty(accounts, NO_ACCOUNT_KEY, { value: prior, enumerable: true, writable: true, configurable: true })
+    } else {
+      unmatched += 1
+    }
+  }
+  if (matched === 0) return sliceDayToProvider({ ...day, providers: {} }, provider)
+  // The whole slice is this account's: nothing to take away, so the day keeps
+  // its models, categories and projects.
+  if (unmatched === 0 && !trimmed) {
+    return provider === 'openai-platform' && s !== cached
+      ? sliceDayToProvider({ ...day, providers: { [provider]: s } }, provider)
+      : sliced
+  }
+
+  const slice: ProviderDaySlice = { ...share, accounts }
+  return sliceDayToProvider({ ...day, providers: { [provider]: slice } }, provider)
+}
+
+/// The calls of `projects` billed to the matching account, every nested total
+/// rebuilt from them (filterProjectsByCall), so the live half of an
+/// account-scoped period agrees with sliceDayToAccount.
+function filterProjectsByAccount(projects: ProjectSummary[], provider: string, matches: AccountKeyMatcher): ProjectSummary[] {
+  const readers = readersOf(provider)
+  return filterProjectsByCall(projects, call => readers.includes(call.provider) && matches(call.account))
+}
+
 /// The durable day set behind a period's headline: historical days from the
 /// carry-forward cache (up to yesterday, INCLUDING days whose session files have
 /// expired) unioned with today parsed live, then narrowed to the requested range
@@ -738,6 +893,38 @@ function sliceDayToProject(day: DailyEntry, matches: ProjectFilter): DailyEntry 
 /// `sliceHistorical` narrows the cache-sourced days only. Today's days come from
 /// a parse the caller already name-filtered, so re-slicing them would be a no-op
 /// at best and could only lose data the filter meant to keep.
+/// Providers whose API answers a past day again on every run (OpenAI
+/// Platform's Admin API). Their sealed day slices are not the last word: the
+/// live parse re-fetched those dates.
+const REFETCHED_PROVIDERS: readonly string[] = ['openai-platform']
+
+/// Refresh each key's bill and fill dates the cache never held. Every other
+/// provider on the day is left as the cache wrote it.
+function withRefetchedProviderSlices(
+  days: DailyEntry[],
+  liveHistoricalDays: DailyEntry[],
+  rangeStartStr: string,
+  rangeEndStr: string,
+  daysSelection: Set<string> | null,
+): DailyEntry[] {
+  let byDate: Map<string, DailyEntry> | null = null
+  for (const live of liveHistoricalDays) {
+    if (live.date < rangeStartStr || live.date > rangeEndStr) continue
+    if (daysSelection && !daysSelection.has(live.date)) continue
+    for (const provider of REFETCHED_PROVIDERS) {
+      const slice = Object.hasOwn(live.providers, provider) ? live.providers[provider]! : undefined
+      if (!slice || !hasSliceData(slice, provider)) continue
+      byDate ??= new Map(days.map(d => [d.date, d]))
+      const cached = byDate.get(live.date)
+      const cachedSlice = cached && Object.hasOwn(cached.providers, provider) ? cached.providers[provider]! : undefined
+      const refreshed = cachedSlice ? reconcilePlatformSlice(cachedSlice, slice) : slice
+      if (refreshed === cachedSlice) continue
+      byDate.set(live.date, cached ? withProviderSlice(cached, provider, refreshed) : sliceDayToProvider(live, provider))
+    }
+  }
+  return byDate ? [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)) : days
+}
+
 function unionDaysForPeriod(
   cache: DailyCache,
   todayAllDays: DailyEntry[],
@@ -789,9 +976,10 @@ function unionDaysForPeriod(
       ([provider, slice]) => slice.calls > (Object.hasOwn(cached.providers, provider) ? cached.providers[provider].calls : 0),
     )
   })
-  const reconciledDays = liveForCachedDates.length > 0
+  const mergedDays = liveForCachedDates.length > 0
     ? mergeDayEntries(liveForCachedDates, historicalDays, false, undefined, 'prefer-richer')
     : historicalDays
+  const reconciledDays = withRefetchedProviderSlices(mergedDays, liveHistoricalDays, rangeStartStr, historicalRangeEndStr, daysSelection)
   const todayInRange = todayAllDays.filter(d => d.date >= rangeStartStr && d.date <= rangeEndStr)
   const unfiltered = [...reconciledDays, ...todayInRange].sort((a, b) => a.date.localeCompare(b.date))
   return daysSelection ? unfiltered.filter(d => daysSelection.has(d.date)) : unfiltered
@@ -809,6 +997,12 @@ export type IndexedDurableOverview = {
   cacheWriteTokens: number
   carriedCostUSD: number
   excludedGateway: ExcludedGatewayTotals
+  /// Every held-out aggregate-only provider (excludedProviderTotals); absent
+  /// when none has a slice in the period.
+  excludedProviders?: ExcludedProviderTotals[]
+  /// Account rows per provider (providerAccountsForPeriod); absent when no
+  /// provider has two. The index builder loads the resolvers.
+  providerAccounts?: Record<string, ProviderAccountRow[]>
 }
 
 /**
@@ -857,7 +1051,7 @@ export function buildDurableOverviewFromNormalizedIndex(
   // The shared cache can be complete yet predate this provider's sources, so a
   // provider-scoped index applies the same overlay as buildDurablePeriod: the
   // headline then matches report and the first paint after every refresh.
-  const days = excludeGatewayFromDays(pf === 'all'
+  const days = excludeAggregateOnlyFromDays(pf === 'all'
     ? allDays
     : overlayProviderDaySlices(allDays, normalizedDays.filter(day => day.date >= rangeStartStr && day.date <= rangeEndStr), pf), pf)
   const data = buildPeriodDataFromDays(days, periodInfo.label)
@@ -866,15 +1060,18 @@ export function buildDurableOverviewFromNormalizedIndex(
   // from the same normalized period slice that feeds the visible detail panels.
   const scan = buildPeriodData(periodInfo.label, scanProjects)
   // Today is always sourced from the normalized index, with session IDs.
-  const sessionCount = uniquePeriodSessionCount(scanProjects, days.filter(day => day.date !== todayStr))
+  const historicalDays = days.filter(day => day.date !== todayStr)
+  const sessionCount = uniquePeriodSessionCount(scanProjects, historicalDays)
   data.sessions = sessionCount.sessions
   data.sessionCountBasis = sessionCount.basis
-  if (hasProjectFilter) {
+  if (hasProjectFilter && pf !== 'openai-platform') {
     data.inputTokens = scan.inputTokens
     data.outputTokens = scan.outputTokens
     data.cacheReadTokens = scan.cacheReadTokens
     data.cacheWriteTokens = scan.cacheWriteTokens
   }
+  const providerAccounts = providerAccountsForPeriod(days, scanProjects, historicalDays)
+  const excludedProviders = excludedProviderTotals(days, pf)
 
   return {
     cost: data.cost,
@@ -888,6 +1085,8 @@ export function buildDurableOverviewFromNormalizedIndex(
     cacheWriteTokens: data.cacheWriteTokens,
     carriedCostUSD: days.reduce((sum, day) => sum + (day.carried ? day.cost : 0), 0),
     excludedGateway: excludedGatewayTotals(days, pf),
+    ...(excludedProviders.length > 0 ? { excludedProviders } : {}),
+    ...(providerAccounts ? { providerAccounts } : {}),
   }
 }
 
@@ -902,6 +1101,9 @@ export function buildDurableOverviewFromNormalizedIndex(
 export type DurablePeriod = {
   /// Durable headline totals for the period.
   data: PeriodData
+  /// Under an account scope: per date, the provider's live slice before the
+  /// account filter, which sliceDayToAccount weighs a cached day against.
+  accountLiveSlices?: Map<string, ProviderDaySlice>
   /// The exact provider-sliced, day-filtered day set behind `data`. Daily rows
   /// rendered by report/overview come from here so they reconcile to `data`.
   days: DailyEntry[]
@@ -919,11 +1121,15 @@ export type DurablePeriod = {
   /// project filter is active. Reported so a filtered total that is short of the
   /// unfiltered one says so instead of just looking wrong.
   unattributedCostUSD: number
-  /// What `data` deliberately does NOT count (see `excludeProviderFromDay`).
-  /// All zero under `--provider vercel-gateway` or with
-  /// `includeGatewayInTotals` on, so a surface renders the labelled row
+  /// What `data` deliberately does NOT count of the gateway (see
+  /// `excludeProviderFromDay`). All zero under `--provider vercel-gateway` or
+  /// with `includeGatewayInTotals` on, so a surface renders the labelled row
   /// whenever `costUSD` is non-zero.
   excludedGateway: ExcludedGatewayTotals
+  /// Every aggregate-only provider `data` does not count, the gateway
+  /// included: one entry per held-out provider with a slice in `days`. Empty
+  /// under any `--provider` scope or with every opt-in on.
+  excludedProviders: ExcludedProviderTotals[]
   /// Days whose accounting may contain sessions without live identities.
   /// Today is entirely live; historical reconciliations remain conservative.
   sessionCountCacheDays: DailyEntry[]
@@ -969,6 +1175,15 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   const rangeStartStr = toDateString(periodInfo.range.start)
   const rangeEndStr = toDateString(periodInfo.range.end)
   const isTodayOnly = rangeStartStr === todayStr && rangeEndStr === todayStr
+  // Every surface that renders this period names accounts synchronously.
+  await prepareProviderAccounts()
+  // An account belongs to one provider, so its scope narrows the provider path:
+  // the live parse keeps that account's calls and every cache day is sliced to
+  // its share before anything compares the two, so each overlay below weighs
+  // like against like.
+  const account = opts.account?.trim() || null
+  if (account && pf === 'all') throw new Error('account scoping needs a specific provider')
+  const accountMatches = account ? providerAccountMatcher(pf, account) : null
 
   // The shared daily cache is hydrated only by an all-provider request. A
   // provider tab must not turn into a hidden all-provider scan on a cold or
@@ -983,6 +1198,9 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   let liveProjects: ProjectSummary[]
   let todayAllDays: DailyEntry[]
   let freshProviderDays: DailyEntry[] = []
+  // Per date, the scoped provider's slice in the live parse before the account
+  // filter: what the account slice of a cached day weighs its remainder against.
+  let accountLiveSlices: Map<string, ProviderDaySlice> | undefined
   let liveDays: DailyEntry[] | undefined
   let scanRange: DateRange
   if (pf === 'all') {
@@ -1011,7 +1229,14 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
     // slice and the detail/enrichment fields. Scanning every unrelated provider
     // here made a first hover deserialize the entire multi-gigabyte cache even
     // though the returned payload contains only `pf`.
-    const rawProv = fp(await parseAllSessions(isTodayOnly ? todayRange : periodInfo.range, pf))
+    const parsed = fp(await parseAllSessions(isTodayOnly ? todayRange : periodInfo.range, pf))
+    const rawProv = accountMatches ? filterProjectsByAccount(parsed, pf, accountMatches) : parsed
+    if (accountMatches) {
+      accountLiveSlices = new Map(aggregateProjectsIntoDays(parsed).flatMap(day => {
+        const slice = sumSlices(slicesOf(day, pf))
+        return slice ? [[day.date, slice] as const] : []
+      }))
+    }
     freshProviderDays = aggregateProjectsIntoDays(rawProv)
     todayAllDays = rangeEndStr >= todayStr
       ? aggregateProjectsIntoDays(filterProjectsByDays(rawProv, new Set([todayStr]))).filter(d => d.date === todayStr)
@@ -1037,12 +1262,17 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
     return slicesOf(day, pf).reduce((sum, slice) => sum + (!day.projects || !slice.projects ? slice.cost : 0), 0)
   }
   let unattributedCostUSD = 0
-  const sliceHistorical = hasProjectFilter
+  const sliceToProject = hasProjectFilter
     ? (day: DailyEntry): DailyEntry => {
         unattributedCostUSD += unattributableCost(day)
         return sliceDayToProject(day, matchesFilter)
       }
     : undefined
+  // Project first: a project slice keeps the account split only where it kept
+  // the whole provider slice, so the account slice reads what survived it.
+  const sliceHistorical = accountMatches
+    ? (day: DailyEntry): DailyEntry => sliceDayToAccount(sliceToProject ? sliceToProject(day) : day, pf, accountMatches, accountLiveSlices?.get(day.date))
+    : sliceToProject
 
   // The period parse above already read these dates; today is excluded because
   // the union takes it from `todayAllDays`, which re-anchors a turn straddling
@@ -1061,17 +1291,14 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
       && (!daysSelection || daysSelection.days.has(day.date)),
   )
   // Slices stay on the day (the provider list below reads them); only the
-  // day-level rollups the headline is built from drop the gateway.
-  const days = excludeGatewayFromDays(
+  // day-level rollups the headline is built from drop the excluded providers.
+  const days = excludeAggregateOnlyFromDays(
     pf === 'all' ? allDays : overlayProviderDaySlices(allDays, freshDaysInSelection, pf),
     pf,
   ).map(dayByTool)
   const data = buildPeriodDataFromDays(days, periodInfo.label)
 
-  // Enrich the cache-authoritative headline with fields DailyEntry cannot carry.
-  // These are all derivable only from surviving sessions (estimated-cost markers,
-  // unpriced-model detection, per-turn workflow intelligence), so they describe
-  // the live population, a subset of the carried headline.
+  // Most detail fields are only available from surviving sessions.
   const scanData = buildPeriodData(periodInfo.label, liveProjects)
   data.estimatedCostUSD = scanData.estimatedCostUSD
   data.costBasis = scanData.costBasis
@@ -1088,24 +1315,43 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   const sessionCount = uniquePeriodSessionCount(liveProjects, sessionCountCacheDays)
   data.sessions = sessionCount.sessions
   data.sessionCountBasis = sessionCount.basis
-  // Tokens/models/categories have no per-project split in the day cache, so
-  // sliceDayToProject drops them (see there). Under a project filter they come
+  // Outside Platform, tokens/models/categories have no per-project split in
+  // the day cache. Under a project filter they come
   // from the live parse instead: exact for the filtered projects, bounded by
   // source retention like every other scan-derived field above, and consistent
   // with the By Model / By Activity panels that read the same parse. Cost, calls,
   // sessions and savings stay durable — sliced out of the cache, expired days
   // included.
-  if (hasProjectFilter) {
+  if (hasProjectFilter && pf !== 'openai-platform') {
     data.inputTokens = scanData.inputTokens
     data.outputTokens = scanData.outputTokens
     data.cacheReadTokens = scanData.cacheReadTokens
     data.cacheWriteTokens = scanData.cacheWriteTokens
+  }
+  // Platform can also keep a missing account's models and categories.
+  // Other providers' account splits only carry totals.
+  if ((hasProjectFilter || accountMatches) && pf !== 'openai-platform') {
     data.models = scanData.models
     data.categories = scanData.categories
   }
   const estimatedByModel = new Map(
     scanData.models.filter(m => m.estimatedCostUSD != null).map(m => [m.name, m.estimatedCostUSD!]),
   )
+  // Platform can recover a bill or usage that the live scan missed. Replace
+  // only its share, even when another provider uses the same model name.
+  const platform = excludedAggregateOnlyProviders(pf).includes('openai-platform') ? [] : platformPeriodPrices(days)
+  if (platform.length) {
+    const adjust = (row: string, cost: number) => {
+      estimatedByModel.set(row, (estimatedByModel.get(row) ?? 0) + cost)
+      data.estimatedCostUSD = (data.estimatedCostUSD ?? 0) + cost
+    }
+    const calls = liveProjects.flatMap(p => p.sessions.flatMap(s => s.turns.flatMap(t => t.assistantCalls)))
+    for (const call of calls) {
+      if (call.provider === 'openai-platform' && call.isEstimated) adjust(modelRowKey(call.model, call.route), -call.costUSD)
+    }
+    for (const price of platform) if (price.costBasis === 'estimated') adjust(price.row, price.costUSD)
+    data.costBasis = costBasisShares([...calls.filter(c => c.provider !== 'openai-platform'), ...platform])
+  }
   if (estimatedByModel.size > 0) {
     data.models = data.models.map(m =>
       estimatedByModel.has(m.name) ? { ...m, estimatedCostUSD: estimatedByModel.get(m.name) } : m,
@@ -1127,7 +1373,7 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
       .map(period => [period, getDateRange(period)] as const)
       .filter(([, info]) => toDateString(info.range.start) >= scanStartStr)
       .map(([period, info]) => {
-        const windowDays = excludeGatewayFromDays(
+        const windowDays = excludeAggregateOnlyFromDays(
           unionDaysForPeriod(cache, todayAllDays, info, null, undefined, liveHistoricalDays),
           pf,
         )
@@ -1142,10 +1388,12 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
         }]
       })) as PeriodTotals
     : undefined
-  const durable = { data, days, sessionCountCacheDays, carriedCostUSD, unattributedCostUSD, excludedGateway: excludedGatewayTotals(days, pf), liveProjects, liveDays, knownProjects, cache, todayAllDays, scanRange, periodTotals }
+  const durable = { data, days, sessionCountCacheDays, carriedCostUSD, unattributedCostUSD, excludedGateway: excludedGatewayTotals(days, pf), excludedProviders: excludedProviderTotals(days, pf), liveProjects, liveDays, knownProjects, cache, todayAllDays, scanRange, periodTotals, ...(accountLiveSlices ? { accountLiveSlices } : {}) }
   if (!opts.identity) return durable
+  // Identity scope rebuilds the period from surviving sessions. The cache
+  // footnotes and the pre-filter account slices describe the unscoped days.
   const scoped = filterProjectsByIdentity(await applyClaudeIdentities(liveProjects, true), opts.identity)
-  return { ...durable, data: buildPeriodData(periodInfo.label, scoped), days: aggregateProjectsIntoDays(scoped), sessionCountCacheDays: [], carriedCostUSD: 0, unattributedCostUSD: 0, excludedGateway: { costUSD: 0, calls: 0, tokens: 0 }, liveProjects: scoped, liveDays: undefined, periodTotals: undefined }
+  return { ...durable, data: buildPeriodData(periodInfo.label, scoped), days: aggregateProjectsIntoDays(scoped), sessionCountCacheDays: [], carriedCostUSD: 0, unattributedCostUSD: 0, excludedGateway: { costUSD: 0, calls: 0, tokens: 0 }, excludedProviders: [], liveProjects: scoped, liveDays: undefined, periodTotals: undefined, accountLiveSlices: undefined }
 }
 
 type PayloadProject = NonNullable<PeriodData['projects']>[number]
@@ -1166,6 +1414,7 @@ export function uniqueCanonicalSessionCount(
   const ids = new Set<string>()
   let anonymous = 0
   for (const session of sessions) {
+    if (!countsAsSession(session)) continue
     if (session.sessionId) ids.add(canonicalSessionCountKey(session, projectPath))
     else anonymous += 1
   }
@@ -1177,6 +1426,7 @@ export function uniqueCanonicalSessionCountFromProjects(projects: Iterable<Proje
   let anonymous = 0
   for (const project of projects) {
     for (const session of project.sessions) {
+      if (!countsAsSession(session)) continue
       if (session.sessionId) ids.add(canonicalSessionCountKey(session, project.projectPath))
       else anonymous += 1
     }
@@ -1192,7 +1442,7 @@ export function uniqueCanonicalSessionCountForProvider(
   let anonymous = 0
   for (const project of projects) {
     for (const session of project.sessions) {
-      if (sessionTool(session) !== provider) continue
+      if (sessionTool(session) !== provider || !countsAsSession(session)) continue
       if (session.sessionId) ids.add(canonicalSessionCountKey(session, project.projectPath))
       else anonymous += 1
     }
@@ -1232,7 +1482,7 @@ function hasUnknownCacheAccounting(entry: {
   cacheReadTokens?: number
   cacheWriteTokens?: number
 }): boolean {
-  return (entry.cost ?? 0) > 0
+  return (entry.cost ?? 0) !== 0
     || (entry.calls ?? 0) > 0
     || (entry.savingsUSD ?? 0) > 0
     || (entry.sessions ?? 0) > 0
@@ -1292,6 +1542,63 @@ function applyProviderSessionCounts(
     provider.sessions = counted.sessions
     provider.sessionCountBasis = counted.basis
   }
+}
+
+/// The account rows under every provider whose `days` split by account (see
+/// providerAccountRows), with session counts and estimated cost taken from
+/// the live parse the way provider rows take theirs. A session belongs to the
+/// account of its first call that names one. Undefined when no provider has
+/// two accounts to show. Resolvers must be loaded (prepareProviderAccounts),
+/// which buildDurablePeriod does.
+export function providerAccountsForPeriod(
+  days: DailyEntry[],
+  liveProjects: ProjectSummary[],
+  sessionCountCacheDays: DailyEntry[],
+  platform = platformPeriodPrices(days),
+): Record<string, ProviderAccountRow[]> | undefined {
+  const sums = sumProviderAccountDays(days)
+  if (sums.size === 0) return undefined
+  const unknownCache = sessionCountCacheDays.some(dayLacksSessionIdentities)
+  const out: Record<string, ProviderAccountRow[]> = {}
+  for (const [provider, providerSums] of sums) {
+    const ids = new Map<string, Set<string>>()
+    const anonymous = new Map<string, number>()
+    const estimatedCostUSD = new Map<string, number>()
+    for (const project of liveProjects) {
+      for (const session of project.sessions) {
+        if (sessionTool(session) !== provider) continue
+        const calls = session.turns.flatMap(turn => turn.assistantCalls).filter(call => toolOf(call.provider) === provider)
+        if (countsAsSession(session)) {
+          const account = resolveProviderAccount(provider, calls.find(call => call.account)?.account).id
+          if (session.sessionId) {
+            const seen = ids.get(account) ?? new Set<string>()
+            seen.add(canonicalSessionCountKey(session, project.projectPath))
+            ids.set(account, seen)
+          } else {
+            anonymous.set(account, (anonymous.get(account) ?? 0) + 1)
+          }
+        }
+        if (provider === 'openai-platform' && platform.length) continue
+        for (const call of calls) {
+          if (!call.isEstimated) continue
+          const id = resolveProviderAccount(provider, call.account).id
+          estimatedCostUSD.set(id, (estimatedCostUSD.get(id) ?? 0) + call.costUSD)
+        }
+      }
+    }
+    if (provider === 'openai-platform') {
+      for (const price of platform) {
+        if (price.costBasis !== 'estimated') continue
+        const id = resolveProviderAccount(provider, price.account).id
+        estimatedCostUSD.set(id, (estimatedCostUSD.get(id) ?? 0) + price.costUSD)
+      }
+    }
+    const sessions = new Map<string, number>()
+    for (const id of new Set([...ids.keys(), ...anonymous.keys()])) sessions.set(id, (ids.get(id)?.size ?? 0) + (anonymous.get(id) ?? 0))
+    const rows = providerAccountRows(provider, providerSums, { sessions, unknownCache, estimatedCostUSD })
+    if (rows) Object.defineProperty(out, provider, { value: rows, enumerable: true, writable: true, configurable: true })
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 function sessionDetailsOf(sessions: SessionSummary[]): PayloadSessionDetail[] {
@@ -1435,7 +1742,7 @@ export function buildPayloadProjects(
     return c
   }
   const addSessionOnce = (acc: Acc, s: SessionSummary): void => {
-    if (acc.seen.has(s)) return
+    if (acc.seen.has(s) || !countsAsSession(s)) return
     acc.seen.add(s)
     acc.sessions.push(s)
   }
@@ -1746,6 +2053,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   let scanRange!: DateRange
   let cache: DailyCache = emptyCache()
   let durablePeriodTotals: PeriodTotals | undefined
+  let accountLiveSlices: Map<string, ProviderDaySlice> | undefined
   /// The exact day set behind the all-provider headline (cache-backed
   /// historical days + today's live days, day-filtered). Non-null only on the
   /// unscoped all-provider path; it is the authority the projects view merges
@@ -1756,6 +2064,11 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   let claudeConfigs: ClaudeConfigSelector | undefined
   const requestedClaudeConfigSourceId = opts.claudeConfigSourceId?.trim() || null
   const isClaudeConfigScoped = requestedClaudeConfigSourceId !== null
+  // One login or key of `pf` (main.ts refuses it beside `all` or a Claude
+  // config). Headline and history come from the account's day shares, the
+  // detail panels from its calls in the live parse.
+  const account = opts.account?.trim() || null
+  const accountMatches = account && !isAllProviders ? providerAccountMatcher(pf, account) : null
 
   // Captured synchronously right after whichever branch's primary parse resolves —
   // the ONLY safe read point for the module-level hydration global. Re-reading the
@@ -1793,6 +2106,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
       project: opts.project,
       exclude: opts.exclude,
       daysSelection,
+      account,
     })
     hydration = sessionHydrationSnapshot()
     currentData = durable.data
@@ -1804,6 +2118,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     todayAllDays = durable.todayAllDays
     scanDays = durable.liveDays
     durablePeriodTotals = durable.periodTotals
+    accountLiveSlices = durable.accountLiveSlices
   }
   claudeConfigs = claudeConfigs ?? await claudeConfigSelector(scanProjects, null)
 
@@ -1852,15 +2167,16 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     for (const d of allDaysForProviders) {
       for (const [name, p] of Object.entries(d.providers)) addProviderSlice(providerTotals, name, p)
     }
-    // The gateway slice is still on every day (only the day-level rollups drop
-    // it), so its row carries the full amount and says it is not in the total.
-    const gatewayExcluded = excludesGatewayFromTotals(pf)
+    // An excluded provider's slice is still on every day (only the day-level
+    // rollups drop it), so its row carries the full amount and says it is not
+    // in the total.
+    const excludedFromTotal = new Set(excludedAggregateOnlyProviders(pf))
     for (const [name, total] of Object.entries(providerTotals)) {
       providers.push({
         name,
         displayName: displayNameByName.get(name) ?? name,
         ...total,
-        ...(gatewayExcluded && name === AGGREGATE_ONLY_PROVIDER ? { excludedFromTotal: true as const } : {}),
+        ...(excludedFromTotal.has(name) ? { excludedFromTotal: true as const } : {}),
       })
     }
     for (const p of allProviders) {
@@ -1882,7 +2198,8 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
       sessions: currentData.sessions,
       sessionCountBasis: currentData.sessionCountBasis,
       ...providerCacheRead,
-      hasUsage: currentData.cost > 0
+      hasUsage: currentData.cost !== 0
+        || (pf === 'openai-platform' && currentData.models.length > 0)
         || currentData.savingsUSD > 0
         || currentData.calls > 0
         || currentData.sessions > 0
@@ -1901,13 +2218,32 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
         && (sessionCountCacheDays ?? []).some(dayLacksSessionIdentities),
     )
   }
-  // Day slices carry no estimated split, so it comes from the live parse, the
-  // same overlay the per-model rows get in buildDurablePeriod.
+  // Platform carries its own estimate split, including on an excluded row.
   const estimatedByProvider = new Map<string, number>()
   for (const r of modelRows) estimatedByProvider.set(r.provider, (estimatedByProvider.get(r.provider) ?? 0) + r.estimatedCostUSD)
+  const platform = platformPeriodPrices(cacheDaysForPeriod ?? [])
+  if (platform.length) estimatedByProvider.set('openai-platform', platform.reduce(
+    (sum, p) => sum + (p.costBasis === 'estimated' ? p.costUSD : 0), 0,
+  ))
   for (const p of providers) {
     const estimated = estimatedByProvider.get(p.name)
     if (estimated) p.estimatedCostUSD = estimated
+  }
+  // From the same day set the provider rows were folded from, so each row's
+  // accounts sum to it. The Claude-config scope has no day set and no accounts,
+  // and an account scope is already one of the rows.
+  const accountRows = cacheDaysForPeriod && !accountMatches
+    ? providerAccountsForPeriod(cacheDaysForPeriod, scanProjects, sessionCountCacheDays ?? [], platform)
+    : undefined
+  for (const p of providers) {
+    if (accountRows && Object.hasOwn(accountRows, p.name)) p.accounts = accountRows[p.name]
+  }
+  // An OpenAI Platform key whose fetch failed in this run says so on the row,
+  // so its $0 never reads as an idle org.
+  const platformRow = providers.find(p => p.name === 'openai-platform')
+  if (platformRow) {
+    const issues = openAIPlatformIssues().filter(issue => !accountMatches || accountMatches(issue.accountId))
+    if (issues.length > 0) platformRow.issues = issues
   }
 
   // DAILY HISTORY (last 365 days)
@@ -1922,9 +2258,14 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // day with no project split contributes nothing rather than everything.
   const rawCacheDays = getDaysInRange(cache, historyStartStr, yesterdayStr)
   const historyFilter = makeProjectFilter(opts.project, opts.exclude)
-  const allCacheDays = (opts.project?.length ?? 0) > 0 || (opts.exclude?.length ?? 0) > 0
+  const projectCacheDays = (opts.project?.length ?? 0) > 0 || (opts.exclude?.length ?? 0) > 0
     ? rawCacheDays.map(day => sliceDayToProject(day, historyFilter))
     : rawCacheDays
+  // The fresh days overlaid below come from the account-filtered parse, so the
+  // cache days they are weighed against are sliced to the same account.
+  const allCacheDays = accountMatches
+    ? projectCacheDays.map(day => sliceDayToAccount(day, pf, accountMatches, accountLiveSlices?.get(day.date)))
+    : projectCacheDays
 
   let dailyHistory
   if (isClaudeConfigScoped && claudeConfigs?.selectedId) {
@@ -1939,7 +2280,10 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     dailyHistory = dailyEntriesToHistory(aggregateProjectsIntoDays(historyProjects))
   } else if (isAllProviders) {
     const todayDays = (await getTodayAllDays()).filter(d => d.date === todayStr)
-    const fullHistory = excludeGatewayFromDays([...allCacheDays, ...todayDays], pf)
+    // The headline already reconciled the fetched bills. Replace just those
+    // slices in history, then apply exclusions once to the whole day.
+    const historicalDays = withRefetchedProviderSlices(allCacheDays, cacheDaysForPeriod ?? [], historyStartStr, yesterdayStr, null)
+    const fullHistory = excludeAggregateOnlyFromDays([...historicalDays, ...todayDays], pf)
     dailyHistory = dailyEntriesToHistory(fullHistory)
   } else {
     const freshHistory = [...(scanDays ?? aggregateProjectsIntoDays(scanProjects)), ...(todayAllDays ?? [])]
@@ -1959,8 +2303,11 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // authoritative for matching live rows of that slug. Cost is per-contributor
   // (cache ?? live) otherwise. Days recorded before the projects rollup existed
   // have totals but no project split, so this list can sum to less than the
-  // headline — an honest gap.
-  currentData.projects = buildPayloadProjects(scanProjects, cacheDaysForPeriod, home, sessionCountCacheDays)
+  // headline. Only Platform has per-account project breakdowns. Other
+  // account scopes take their projects from the live calls alone.
+  currentData.projects = accountMatches && pf !== 'openai-platform'
+    ? buildPayloadProjects(scanProjects, null, home, null)
+    : buildPayloadProjects(scanProjects, cacheDaysForPeriod, home, sessionCountCacheDays)
 
   const effMap = aggregateModelEfficiency(scanProjects)
   currentData.modelEfficiency = [...effMap.entries()].map(([name, eff]) => ({

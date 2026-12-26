@@ -7,6 +7,7 @@
 import type { Command } from 'commander'
 import { randomBytes } from 'crypto'
 
+import { openBrowser } from '../cli-helpers.js'
 import { fetchDiscoveryDoc, DiscoveryError } from './discovery.js'
 import {
   AuthError,
@@ -162,29 +163,8 @@ export function registerSyncCommands(program: Command): void {
         process.stderr.write(`\nOpening browser for login...\n`)
         process.stderr.write(`If the browser doesn't open, visit:\n  ${authUrl}\n\n`)
 
-        // Open browser (best-effort, platform-specific).
-        // execFileSync with args array — authUrl comes from the remote discovery
-        // doc so it must never be shell-interpolated. Scheme is also validated.
-        try {
-          if (!/^https:\/\//.test(authUrl)) {
-            throw new Error('auth URL must be https')
-          }
-          const { execFileSync } = await import('child_process')
-          if (process.platform === 'darwin') {
-            execFileSync('open', [authUrl], { stdio: 'ignore' })
-          } else if (process.platform === 'win32') {
-            // Do NOT use `cmd /c start` here: cmd.exe treats `&` as a command
-            // separator, so the auth URL's query string gets truncated at the
-            // first parameter and the IdP sees a bare /authorize request.
-            // rundll32's FileProtocolHandler receives the URL as a plain
-            // process argument with no shell parsing, so `&` survives intact.
-            execFileSync('rundll32', ['url.dll,FileProtocolHandler', authUrl], { stdio: 'ignore' })
-          } else {
-            execFileSync('xdg-open', [authUrl], { stdio: 'ignore' })
-          }
-        } catch {
-          // Browser open failed — user sees the URL above
-        }
+        // The authorization endpoint comes from remote discovery.
+        if (authUrl.startsWith('https://')) openBrowser(authUrl)
 
         // 7. Wait for callback
         process.stderr.write(`Waiting for login (5 min timeout)...\n`)

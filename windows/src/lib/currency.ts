@@ -45,9 +45,9 @@ const SUB_CENT = 0.005
 /// Wider format with thousands separators. Used for the hero value.
 export function formatCurrency(usdAmount: number, currency: CurrencyState): string {
   const converted = usdAmount * currency.rate
-  const parts = converted.toFixed(2).split('.')
+  const parts = Math.abs(converted).toFixed(2).split('.')
   const whole = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  return `${currency.symbol}${whole}.${parts[1]}`
+  return `${converted <= -SUB_CENT ? '-' : ''}${currency.symbol}${whole}.${parts[1]}`
 }
 
 /// Compact form (no thousands separators) used in dense tables where the monospace font
@@ -63,7 +63,7 @@ export function isEstimatedCost(cost: number, estimatedCostUSD: number | undefin
 
 export function formatCompactCurrency(usdAmount: number, currency: CurrencyState): string {
   const converted = usdAmount * currency.rate
-  return `${currency.symbol}${converted.toFixed(2)}`
+  return `${converted <= -SUB_CENT ? '-' : ''}${currency.symbol}${Math.abs(converted).toFixed(2)}`
 }
 
 /// For savings and other tiny amounts: never print a misleading "$0.00".

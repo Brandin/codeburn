@@ -1,16 +1,34 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { ProviderGlyph } from './providerIcons'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import { BadgedGlyph } from './providerIcons'
 import { providerColor } from './components/AgentTabStrip'
+import { accountBadges } from './lib/accounts'
+import { dockPublisher } from './lib/missionControl'
+import {
+  BILLING_URL,
+  OPENAI_PLATFORM_ID,
+  OPENAI_PLATFORM_NAME,
+  accountProblem,
+  capacityLine,
+  estimateSource,
+  isEstimate,
+  limitWarning,
+  platformWindows,
+  ringCaption,
+  type PlatformAccount,
+} from './lib/openaiPlatform'
 import {
   ACCEPTS_KEY,
   EMPTY_QUOTA,
   connectionFor,
-  dockWindowPair,
+  dockGauge,
+  dockPercent,
   pairResetLine,
   refreshQuota,
   subscribeQuota,
+  dockCadenceSeconds,
   visibleFooterLines,
   type Connection,
   type ProfileToday,
@@ -29,19 +47,37 @@ import {
 import {
   DEFAULT_DOCK_PREFS,
   autoSeed,
+  dockProviderAvailable,
+  dockWindowMode,
   hasResetLine,
+  keyRing,
+  type DockPercentMode,
+  type DockWindowMode,
   loadDockPrefs,
   normalizedPreferred,
   onDockPrefsChanged,
+  showOnRail,
   writeDockPrefs,
   type DockPrefs,
 } from './lib/dockPrefs'
+import {
+  HIDE_SPANS,
+  activeHiddenRings,
+  canHideRing,
+  hideChoiceLabel,
+  hideDeadline,
+  ringsOnRail,
+  withHiddenRing,
+  type RingPeriod,
+} from './lib/ringHide'
 import {
   EMPTY_GLANCE,
   compactTokens,
   contextFraction,
   contextRemaining,
   isIdle,
+  railRowInUse,
+  ringToday,
   runningLabel,
   sessionSubtitle,
   sessionTitle,
@@ -65,7 +101,6 @@ import {
   detailPadding,
   displayLabel,
   gaugeClipPath,
-  gaugeFor,
   gaugeLabel,
   gaugePath,
   glanceMetrics,
@@ -98,6 +133,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   copilot: 'GitHub Copilot',
   antigravity: 'Antigravity',
   kimi: 'Kimi',
+  [OPENAI_PLATFORM_ID]: OPENAI_PLATFORM_NAME,
 }
 
 type Provider = {
@@ -113,11 +149,14 @@ type Provider = {
   baseId?: string
   today?: ProfileToday
   caption?: string
+  /// On a split Codex rail, the login this ring stands for: the quota answer's account id,
+  /// which is the same `personal` / `business` id the usage payload splits a provider by.
+  accountId?: string
+  /// The account's letter on the glyph, when the provider has two or more rings.
+  badge?: string
+  /// An OpenAI Platform ring's whole answer: its bubble shows spend, not sessions.
+  platform?: PlatformAccount
 }
-
-/// A profile row is a Provider carrying a baseId that is not its own id.
-const isProfileRow = (provider: Provider): boolean =>
-  provider.baseId !== undefined && provider.baseId !== provider.id
 
 type Rect = { x: number; y: number; w: number; h: number }
 type DockFrame = {
@@ -213,22 +252,22 @@ const RING_COLORS: Record<Severity, string> = {
   danger: '#FF453A',
 }
 
-function Ring({ m, shape, size, percent, innerPercent }: {
+type RingValue = { percent: number; tone: Severity }
+
+function Ring({ m, shape, size, values }: {
   m: Metrics
   shape: GaugeShape
   size: number
-  percent: number | null
-  innerPercent: number | null
+  values: RingValue[]
 }) {
   const sheenId = useId()
-  const stroke = innerPercent === null ? m.ringStroke : m.ringStroke * 0.72
+  const stroke = values.length === 2 ? m.ringStroke * 0.72 : m.ringStroke
   // Strokes are centred on the gauge path like SwiftUI's, so the box gets a margin for them.
   const box = size + m.ringMargin * 2
-  const path = gaugePath(shape, box, size)
-  const rings = [{ path, percent }]
-  if (innerPercent !== null) {
+  const rings = [{ path: gaugePath(shape, box, size), value: values[0] }]
+  if (values[1]) {
     const inset = stroke + 2 * m.scale
-    rings.push({ path: gaugePath(shape, box, size - 2 * inset), percent: innerPercent })
+    rings.push({ path: gaugePath(shape, box, size - 2 * inset), value: values[1] })
   }
   return (
     <svg className="dock-ring" width={box} height={box} viewBox={`0 0 ${box} ${box}`} aria-hidden="true">
@@ -243,17 +282,17 @@ function Ring({ m, shape, size, percent, innerPercent }: {
         <g key={index}>
           <path d={ring.path} fill="none" stroke="rgba(0,0,0,0.74)" strokeWidth={stroke + 2 * m.scale} />
           <path d={ring.path} fill="none" stroke={`url(#${sheenId})`} strokeWidth={stroke + 0.6 * m.scale} />
-          {ring.percent === null ? (
+          {!ring.value ? (
             <path d={ring.path} fill="none" stroke="rgba(255,255,255,0.24)" strokeWidth={2 * m.scale} strokeDasharray={`${3 * m.scale} ${4 * m.scale}`} />
           ) : (
             <path
               d={ring.path}
               fill="none"
-              stroke={RING_COLORS[severity(ring.percent)]}
+              stroke={RING_COLORS[ring.value.tone]}
               strokeWidth={stroke}
-              strokeLinecap={ring.percent === 0 ? 'butt' : 'round'}
+              strokeLinecap={ring.value.percent === 0 ? 'butt' : 'round'}
               pathLength={100}
-              strokeDasharray={`${ring.percent} 100`}
+              strokeDasharray={`${ring.value.percent} 100`}
               className="dock-ring-arc"
             />
           )}
@@ -270,13 +309,33 @@ type RowProps = {
   fetchedAt: number | null
   loading: boolean
   showResetLine: boolean
+  windowMode: DockWindowMode
+  percentMode: DockPercentMode
   style: CSSProperties
   onEnter: () => void
   onLeave: () => void
   onClick: () => void
+  onContextMenu: (event: ReactMouseEvent) => void
 }
 
-function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onEnter, onLeave, onClick }: RowProps) {
+/// "$4.2", "$118", "$1.2K": a month's spend in the space a percentage takes, for an OpenAI
+/// Platform key with no limit and no balance entry to measure it against.
+function compactUsd(n: number): string {
+  if (n <= 0) return '$0'
+  if (n < 10) return `$${n.toFixed(1)}`
+  if (n < 1000) return `$${Math.round(n)}`
+  return `$${(n / 1000).toFixed(1)}K`
+}
+
+/// What the rail prints under a ring: the percentage, an estimate marked as one, or a
+/// limitless key's month to date.
+function ringFigure(provider: Provider, percent: number | null): string {
+  if (percent !== null) return `${provider.platform && isEstimate(provider.platform) ? '≈' : ''}${percent}%`
+  const spend = provider.available ? provider.platform?.spend : null
+  return spend ? compactUsd(spend.monthToDateUsd) : '--'
+}
+
+function Row({ m, shape, provider, fetchedAt, loading, showResetLine, windowMode, percentMode, style, onEnter, onLeave, onClick, onContextMenu }: RowProps) {
   // A wait counts down between two quota readings.
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
@@ -285,49 +344,151 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onE
     return () => window.clearInterval(timer)
   }, [fetchedAt])
   const windows = provider.available ? provider.windows : []
-  const gauge = gaugeFor(windows, fetchedAt, now)
-  const pair = dockWindowPair(windows, gauge, now)
-  const percent = gauge.kind === 'unknown' ? null : pct((pair?.[0] ?? gauge.window).usedPct)
-  const inner = pair ? pct(pair[1].usedPct) : null
-  const sev = percent === null ? null : severity(percent)
-  const reset = showResetLine && !provider.caption
+  // A monthly spend limit is a budget. Crossing it does not supply a service wait time.
+  const { gauge, pair } = provider.platform && Number.isFinite(windows[0]?.usedPct)
+    ? { gauge: { kind: 'window' as const, window: windows[0] }, pair: null }
+    : dockGauge(windows, windowMode, fetchedAt, now)
+  const shown = pair ?? (gauge.kind === 'unknown' ? [] : [gauge.window])
+  const values = shown.map(row => ({
+    percent: dockPercent(row.usedPct, percentMode)!,
+    tone: severity(pct(row.usedPct)),
+  }))
+  const reset = showResetLine
     ? (pair ? pairResetLine(pair, now) : resetLine(gauge, now))
     : null
-  const description = pair?.map(row => `${row.label}: ${pct(row.usedPct)}% used`).join(', ')
+  const extraLine = Boolean(provider.caption && reset)
+  const gaugeSize = extraLine ? Math.round(m.ringSize * 0.84) : m.ringSize
+  const iconSize = Math.round(m.providerIconSize * (gaugeSize / m.ringSize) * (pair ? 0.875 : 1))
+  const figure = gauge.kind === 'full' ? gaugeLabel(gauge, now) : ringFigure(provider, values[0]?.percent ?? null)
+  const description = gauge.kind === 'window'
+    ? shown.map((row, i) => `${row.label}: ${ringFigure(provider, values[i].percent)} ${percentMode}`).join(', ')
+    : figure
   return (
     <button
       type="button"
-      className="dock-row"
+      className={`dock-row${extraLine ? ' has-quota-subtext' : ''}`}
       style={style}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       onClick={onClick}
+      onContextMenu={onContextMenu}
       aria-label={`${provider.name} usage`}
-      aria-description={description}
+      aria-description={reset ? `${description}, ${reset.text}` : description}
     >
-      <span className="dock-gauge">
-        <Ring m={m} shape={shape} size={m.ringSize} percent={percent} innerPercent={inner} />
+      <span className="dock-gauge" style={{ width: gaugeSize, height: gaugeSize }}>
+        <Ring m={m} shape={shape} size={gaugeSize} values={values} />
         <span className={`dock-glyph${loading ? ' is-loading' : ''}`}>
-          <ProviderGlyph id={provider.baseId ?? provider.id} size={pair ? Math.round(m.providerIconSize * 0.875) : m.providerIconSize} />
+          <BadgedGlyph id={provider.baseId ?? provider.id} size={iconSize} badge={provider.badge} />
         </span>
         {provider.error ? <span className="dock-row-alert" /> : null}
       </span>
-      {pair && inner !== null ? (
+      {pair ? (
         <span className="dock-pct-pair">
-          <span className={`dock-pct is-${sev}`}>{percent}%</span>
+          <span className={`dock-pct is-${values[0].tone}`}>{values[0].percent}%</span>
           <span aria-hidden="true">·</span>
-          <span className={`dock-pct is-${severity(inner)}`}>{inner}%</span>
+          <span className={`dock-pct is-${values[1].tone}`}>{values[1].percent}%</span>
         </span>
       ) : (
-        <span className={`dock-pct${sev ? ` is-${sev}` : ' is-empty'}`}>{gaugeLabel(gauge, now)}</span>
+        <span className={`dock-pct is-${values[0]?.tone ?? 'empty'}`}>
+          {figure}
+        </span>
       )}
-      {/* Two Claude rings are told apart by their captions and nothing else. */}
+      {extraLine && reset && (
+        <span className={`dock-row-caption is-tight${reset.runsOut ? ' is-danger' : ''}`}>{reset.text}</span>
+      )}
       {provider.caption || showResetLine ? (
-        <span className={`dock-row-caption${showResetLine ? ' is-tight' : ''}${reset?.runsOut ? ' is-danger' : ''}`}>
+        <span className={`dock-row-caption${showResetLine ? ' is-tight' : ''}${!provider.caption && reset?.runsOut ? ' is-danger' : ''}`}>
           {provider.caption ?? reset?.text}
         </span>
       ) : null}
     </button>
+  )
+}
+
+function HideMenu({
+  provider,
+  period,
+  x,
+  y,
+  enabled,
+  onHide,
+  onBounds,
+  onClose,
+}: {
+  provider: Provider
+  period: RingPeriod
+  x: number
+  y: number
+  enabled: boolean
+  onHide: (until: string | null) => void
+  onBounds: (bounds: Rect | null) => void
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const onPointer = (event: PointerEvent) => {
+      if (ref.current?.contains(event.target as Node)) return
+      onClose()
+    }
+    window.addEventListener('pointerdown', onPointer)
+    return () => window.removeEventListener('pointerdown', onPointer)
+  }, [onClose])
+  const width = 220
+  const height = 28 + HIDE_SPANS.length * 28
+  const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
+  const top = Math.max(8, Math.min(y, window.innerHeight - height - 8))
+  const now = Date.now()
+  // Windows passes clicks through transparent parts of the dock. Include the
+  // actual popup, even when it extends beyond the rail and the hover card.
+  useLayoutEffect(() => {
+    const menu = ref.current
+    if (!menu) return
+    const measure = () => {
+      const bounds = menu.getBoundingClientRect()
+      const x = Math.floor(bounds.left)
+      const y = Math.floor(bounds.top)
+      onBounds({ x, y, w: Math.ceil(bounds.right) - x, h: Math.ceil(bounds.bottom) - y })
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(menu)
+    return () => {
+      observer.disconnect()
+      onBounds(null)
+    }
+  }, [left, top, onBounds])
+  const title = provider.name
+  return (
+    <div
+      ref={ref}
+      className="dock-hide-menu"
+      role="menu"
+      aria-label={`Hide ${title}`}
+      style={{ left, top }}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+      }}
+    >
+      <p className="dock-hide-title">{enabled ? `Hide ${title}` : 'The rail keeps its last ring'}</p>
+      {HIDE_SPANS.map((choice) => {
+        const until = hideDeadline(choice.span, provider.windows, now, period)
+        return (
+          <button
+            key={choice.span}
+            type="button"
+            role="menuitem"
+            disabled={!enabled || until === undefined}
+            onClick={() => {
+              const deadline = hideDeadline(choice.span, provider.windows, Date.now(), period)
+              if (deadline !== undefined) onHide(deadline)
+            }}
+          >
+            {hideChoiceLabel(choice.span, provider.windows, now, period)}
+          </button>
+        )
+      })}
+    </div>
   )
 }
 
@@ -341,6 +502,7 @@ function connectionAction(provider: Provider): 'Connect' | 'Reconnect' | null {
 /// The mac says "Add API Key" where the provider's only credential is a token. Here that is
 /// the same two providers whose settings pane offers a paste field.
 function actionTitle(provider: Provider, action: 'Connect' | 'Reconnect'): string {
+  if ((provider.baseId ?? provider.id) === OPENAI_PLATFORM_ID) return 'Add admin key'
   return ACCEPTS_KEY.includes(provider.id) ? 'Add API Key' : action
 }
 
@@ -376,11 +538,13 @@ function instruction(provider: Provider, quota: QuotaState): string {
 function GaugeText({
   label,
   fraction,
+  solid = false,
   lineHeight,
   className,
 }: {
   label: string
   fraction: number
+  solid?: boolean
   lineHeight: number
   className: string
 }) {
@@ -392,7 +556,8 @@ function GaugeText({
         <span className="dock-gauge-base">{label}</span>
         <span
           className={`dock-gauge-fill is-${glanceSeverity(fraction)}`}
-          style={{ clipPath: gaugeClipPath(fraction, lineHeight) }}
+          // A wipe on a low remaining value would hide its warning color at the limit.
+          style={solid ? undefined : { clipPath: gaugeClipPath(fraction, lineHeight) }}
           aria-hidden="true"
         >
           {label}
@@ -441,16 +606,22 @@ function drawsWindows(connection: Connection): boolean {
   return connection !== 'disconnected' && connection !== 'terminalFailure'
 }
 
-function AccountCell({ g, window, current }: { g: GlanceMetrics; window: QuotaWindow | null; current: boolean }) {
-  if (!window) return <span className="dock-account-cell dock-account-unknown">Unknown</span>
-  const used = pct(window.usedPct)
+function AccountCell({ g, window, current, percentMode }: {
+  g: GlanceMetrics
+  window: QuotaWindow | null
+  current: boolean
+  percentMode: DockPercentMode
+}) {
+  const value = window && dockPercent(window.usedPct, percentMode)
+  if (!window || value === null) return <span className="dock-account-cell dock-account-unknown">Unknown</span>
   return (
     <span className="dock-account-cell">
       {current ? (
-        <GaugeText className="dock-account-pct" label={`${used}%`} fraction={used / 100} lineHeight={g.accountName} />
+        <GaugeText className="dock-account-pct" label={`${value}%`} fraction={pct(window.usedPct) / 100}
+          solid={percentMode === 'remaining'} lineHeight={g.accountName} />
       ) : (
         // No colour: an old share must not pass for a fine one.
-        <span className="dock-account-pct is-old">{used}%</span>
+        <span className="dock-account-pct is-old">{value}%</span>
       )}
       <span className="dock-account-detail">{resetsIn(window.resetsAt)}</span>
     </span>
@@ -458,12 +629,17 @@ function AccountCell({ g, window, current }: { g: GlanceMetrics; window: QuotaWi
 }
 
 /// Every Claude account in place of the one account's windows, one line per text.
-export function Accounts({ g, accounts, now }: { g: GlanceMetrics; accounts: ClaudeAccount[]; now: number }) {
+export function Accounts({ g, accounts, now, percentMode = 'used' }: {
+  g: GlanceMetrics
+  accounts: ClaudeAccount[]
+  now: number
+  percentMode?: DockPercentMode
+}) {
   const others = accounts.map((account) => otherLimits(account, now))
   return (
     <section className="dock-glance-block">
       <div className="dock-glance-caption dock-account-head">
-        <span className="dock-account-who">Account</span>
+        <span className="dock-account-who">{percentMode === 'remaining' ? 'Remaining' : 'Account'}</span>
         <span className="dock-account-cell">5-hour</span>
         <span className="dock-account-cell">Week</span>
       </div>
@@ -481,8 +657,8 @@ export function Accounts({ g, accounts, now }: { g: GlanceMetrics; accounts: Cla
                 </span>
                 {reading ? (
                   <>
-                    <AccountCell g={g} window={accountWindow(account, '5-hour', now)} current={current} />
-                    <AccountCell g={g} window={accountWindow(account, 'Weekly', now)} current={current} />
+                    <AccountCell g={g} window={accountWindow(account, '5-hour', now)} current={current} percentMode={percentMode} />
+                    <AccountCell g={g} window={accountWindow(account, 'Weekly', now)} current={current} percentMode={percentMode} />
                   </>
                 ) : (
                   <span className="dock-account-none">{account.isSignedOut ? 'Not connected' : 'No reading yet'}</span>
@@ -490,7 +666,10 @@ export function Accounts({ g, accounts, now }: { g: GlanceMetrics; accounts: Cla
               </div>
               {others[index].length > 0 ? (
                 <span className="dock-account-detail">
-                  {others[index].map((row) => `${displayLabel(row.label)} ${pct(row.usedPct)}%`).join(', ')}
+                  {others[index].map((row) => {
+                    const value = dockPercent(row.usedPct, percentMode)
+                    return `${displayLabel(row.label)} ${value === null ? '--' : `${value}%`}`
+                  }).join(', ')}
                 </span>
               ) : null}
             </div>
@@ -508,6 +687,7 @@ function Detail({
   m,
   provider,
   quota,
+  percentMode,
   accounts,
   glance,
   budget,
@@ -517,7 +697,35 @@ function Detail({
   m: Metrics
   provider: Provider
   quota: QuotaState
+  percentMode: DockPercentMode
   accounts: ClaudeAccount[]
+  glance: Glance
+  budget: number | null
+  loading: boolean
+  fetchedAt: number | null
+}) {
+  if (provider.platform) {
+    return <PlatformGlance percentMode={percentMode} m={m} provider={provider} account={provider.platform} quota={quota} loading={loading} fetchedAt={fetchedAt} />
+  }
+  return <QuotaGlance accounts={accounts} percentMode={percentMode} m={m} provider={provider} quota={quota} glance={glance} budget={budget} loading={loading} fetchedAt={fetchedAt} />
+}
+
+function QuotaGlance({
+  m,
+  provider,
+  quota,
+  accounts,
+  percentMode,
+  glance,
+  budget,
+  loading,
+  fetchedAt,
+}: {
+  m: Metrics
+  provider: Provider
+  quota: QuotaState
+  accounts: ClaudeAccount[]
+  percentMode: DockPercentMode
   glance: Glance
   budget: number | null
   loading: boolean
@@ -526,14 +734,22 @@ function Detail({
   const g = glanceMetrics(m.detailScale)
   const now = Date.now()
   const connection: Connection = loading ? 'loading' : connectionFor(provider, quota)
-  const profile = isProfileRow(provider)
-  // A profile ring's bubble shows its own sessions and today totals, never the
-  // all-provider glance figures the base rows show.
-  const sessions = profile ? sessionsForSource(glance, provider.id) : sessionsFor(glance, provider.id)
-  const today = profile && provider.today ? provider.today : glance.today
+  // Only Claude profile rows have session source IDs. Other extra logins have
+  // account totals, but a provider-wide live session has no login to match.
+  const profile = provider.baseId === 'claude' && provider.id !== 'claude'
+  const sessions = profile
+    ? sessionsForSource(glance, provider.id)
+    : provider.accountId && (provider.baseId === 'grok' || provider.id !== provider.baseId)
+      ? null
+      : sessionsFor(glance, provider.baseId ?? provider.id)
+  const today = ringToday(glance, {
+    providerId: provider.baseId ?? provider.id,
+    accountId: provider.accountId,
+    profileToday: profile ? provider.today : undefined,
+  })
   const windows = provider.windows.slice(0, MAX_WINDOW_COLUMNS)
   // An expired login of the first account says nothing about the others, so they stay.
-  const drawsAccounts = accounts.length > 1 && connection !== 'disconnected'
+  const drawsAccounts = accounts.length > 1 && (connection !== 'disconnected' || accounts.some(({ reading }) => reading && isCurrent(reading, now)))
   const footer = footerLines(drawsAccounts ? { ...provider, windows: [] } : provider, fetchedAt, now)
   const action = loading ? null : connectionAction(provider)
   // A single window has no siblings to line up with, so it reads as a left-aligned figure
@@ -545,7 +761,7 @@ function Detail({
     <div className="dock-glance">
       <header className="dock-glance-head has-rule">
         <span className="dock-glance-glyph">
-          <ProviderGlyph id={baseId} size={m.detailGlyphSize} />
+          <BadgedGlyph id={baseId} size={m.detailGlyphSize} badge={provider.badge} />
         </span>
         <span className="dock-glance-name">{title}</span>
         {drawsAccounts ? (
@@ -616,9 +832,12 @@ function Detail({
       ) : null}
 
       {drawsAccounts ? (
-        <Accounts g={g} accounts={accounts} now={now} />
+        <Accounts g={g} accounts={accounts} now={now} percentMode={percentMode} />
       ) : drawsWindows(connection) ? (
         <section className={`dock-glance-windows${footer.length > 0 ? ' has-rule' : ''}`}>
+          {windows.length > 0 && percentMode === 'remaining' && (
+            <div className="dock-glance-caption">Quota remaining</div>
+          )}
           {windows.length === 0 ? (
             <p className="dock-budget-line">
               {budget && budget > 0 ? `today ${usd(today?.cost ?? 0)} of ${usd(budget)}` : 'no budget set'}
@@ -626,14 +845,15 @@ function Detail({
           ) : (
             <div className="dock-window-row" style={{ textAlign: windowAlign }}>
               {windows.map((row) => {
-                const used = pct(row.usedPct)
+                const value = dockPercent(row.usedPct, percentMode)
                 const resets = resetsIn(row.resetsAt)
                 return (
                   <div className="dock-window-col" key={`${provider.id}-${row.label}`}>
                     <GaugeText
                       className="dock-window-pct"
-                      label={`${used}%`}
-                      fraction={used / 100}
+                      label={value === null ? '--' : `${value}%`}
+                      fraction={value === null ? 0 : pct(row.usedPct) / 100}
+                      solid={percentMode === 'remaining' && value !== null}
                       lineHeight={g.windowPercent}
                     />
                     <span className="dock-window-label">{displayLabel(row.label)}</span>
@@ -672,6 +892,147 @@ function Detail({
   )
 }
 
+/// An OpenAI Platform key's bubble. There are no sessions and no rate windows: what it has is
+/// spend, and the one ring the CLI could build for it (OpenAI's own monthly limit, or the
+/// reader's balance entry minus spend since, which is only ever an estimate). Billing is
+/// always one click away, since that page is the only place the real balance is shown.
+function PlatformGlance({
+  m,
+  provider,
+  account,
+  quota,
+  percentMode,
+  loading,
+  fetchedAt,
+}: {
+  m: Metrics
+  provider: Provider
+  account: PlatformAccount
+  quota: QuotaState
+  percentMode: DockPercentMode
+  loading: boolean
+  fetchedAt: number | null
+}) {
+  const g = glanceMetrics(m.detailScale)
+  const now = Date.now()
+  const connected = account.connection === 'connected'
+  const connection: Connection = loading ? 'loading' : connectionFor(provider, quota)
+  const ring = connected ? platformWindows(account)[0] ?? null : null
+  const estimate = isEstimate(account)
+  const used = ring ? pct(ring.usedPct) : 0
+  const resets = ring ? resetsIn(ring.resetsAt) : ''
+  const capacity = capacityLine(account)
+  // The month and the day are drawn above, so the CLI's notes repeating them are not.
+  const notes = (account.notes ?? []).filter((note) => !/^(month to date|today):/i.test(note))
+  // Said wherever an estimate is, unless the CLI already said it.
+  const grants = estimate && !notes.some((note) => /grant/i.test(note))
+    ? ['ChatGPT Pro and Business API credit grants expire monthly and are spent first, so this can run low.']
+    : []
+  const source = estimate && !notes.some((note) => /your entry/i.test(note)) ? estimateSource(account) : null
+  const footer = [
+    ...[...(source ? [source] : []), ...notes, ...grants].slice(0, 3),
+    ...(fetchedAt !== null ? [checkedLabel(fetchedAt, now)] : []),
+  ]
+  const settings = () => void invoke('open_settings_window', { section: OPENAI_PLATFORM_ID })
+  const billing = () => void openUrl(account.billingUrl || BILLING_URL).catch(() => {})
+  return (
+    <div className="dock-glance">
+      <header className="dock-glance-head has-rule">
+        <span className="dock-glance-glyph">
+          <BadgedGlyph id={OPENAI_PLATFORM_ID} size={m.detailGlyphSize} badge={provider.badge} />
+        </span>
+        <span className="dock-glance-name">{provider.name}</span>
+        {connected && estimate ? <span className="dock-glance-plan">Estimate</span> : null}
+      </header>
+
+      {connection === 'loading' ? <p className="dock-conn is-loading">Refreshing…</p> : null}
+      {connected && connection === 'stale' ? <p className="dock-conn is-stale">Last known spend · refreshing</p> : null}
+      {connected && connection === 'transientFailure' ? <p className="dock-conn is-retrying">Last known spend · retrying</p> : null}
+      {account.connection === 'accessDenied' ? (
+        <div className="dock-conn-block is-failed">
+          <p className="dock-conn is-failed">Access denied</p>
+          <p className="dock-conn-reason">{accountProblem(account)}</p>
+          <p className="dock-conn-hint">Add an organization Admin key with Usage API: Read in Settings.</p>
+        </div>
+      ) : null}
+      {account.connection === 'unreachable' ? (
+        <div className="dock-conn-block is-failed">
+          <p className="dock-conn is-failed is-soft">Unreachable</p>
+          <p className="dock-conn-reason">{accountProblem(account)}</p>
+          <p className="dock-conn-hint">The dock checks again on the quota refresh cadence.</p>
+        </div>
+      ) : null}
+
+      {account.spend ? (
+        <section className="dock-glance-block has-rule">
+          <div className="dock-glance-caption">
+            <span>Spend</span>
+          </div>
+          <div className="dock-today">
+            <span className="dock-today-figure">
+              <span className="dock-today-cost">{usd(account.spend.monthToDateUsd)}</span>
+              <span className="dock-today-burned">this month</span>
+            </span>
+            <span className="dock-today-stack">
+              <span className="dock-today-calls">{usd(account.spend.todayUsd)} today</span>
+            </span>
+          </div>
+        </section>
+      ) : null}
+
+      {connected ? (
+        <section className={`dock-glance-windows${footer.length > 0 ? ' has-rule' : ''}`}>
+          {ring ? (
+            <div className="dock-window-row" style={{ textAlign: 'start' }}>
+              <div className="dock-window-col">
+                <GaugeText
+                  className="dock-window-pct"
+                  label={`${estimate ? '≈' : ''}${dockPercent(ring.usedPct, percentMode)}%`}
+                  solid={percentMode === 'remaining'}
+                  fraction={used / 100}
+                  lineHeight={g.windowPercent}
+                />
+                <span className="dock-window-label">{displayLabel(ring.label)}{percentMode === 'remaining' ? ' remaining' : ''}</span>
+                <span className="dock-window-detail">
+                  {[capacity, resets ? `resets in ${resets}` : ''].filter(Boolean).join(' · ')}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <p className="dock-budget-line">{limitWarning(account) ?? 'No spend limit or balance entry set'}</p>
+          )}
+        </section>
+      ) : null}
+
+      {footer.length > 0 ? (
+        <section className="dock-footer">
+          {footer.map((line) => (
+            <p className="dock-footer-line dock-footer-note" key={line}>
+              {line}
+            </p>
+          ))}
+        </section>
+      ) : null}
+
+      <div className="dock-connect-row dock-connect-pair">
+        {account.connection === 'accessDenied' ? (
+          <button type="button" className="dock-connect" style={{ background: providerColor(OPENAI_PLATFORM_ID) }} onClick={settings}>
+            Add admin key
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={`dock-connect${account.connection === 'accessDenied' ? ' is-quiet' : ''}`}
+          style={account.connection === 'accessDenied' ? undefined : { background: providerColor(OPENAI_PLATFORM_ID) }}
+          onClick={billing}
+        >
+          Open billing
+        </button>
+      </div>
+    </div>
+  )
+}
+
 /// The metrics the stylesheet needs. Everything the page can set inline is set inline; these
 /// are the ones that belong to a rule (gaps, type sizes, the alert dot's corner, and every
 /// block height of the glance popover).
@@ -680,7 +1041,6 @@ function dockVars(m: Metrics): CSSProperties {
   return {
     '--dock-row-gap': `${m.rowSpacing}px`,
     '--dock-ring-gap': `${m.ringLabelSpacing}px`,
-    '--dock-gauge-size': `${m.ringSize}px`,
     '--dock-ring-margin': `${m.ringMargin}px`,
     '--dock-pct-size': `${m.percentTextSize}px`,
     '--dock-caption-size': `${m.captionTextSize}px`,
@@ -751,6 +1111,8 @@ function tuckedTransform(docked: boolean, edge: Edge, cross: number): string {
   }
 }
 
+const publishCapacity = dockPublisher(summary => invoke<void>('publish_mission_capacity', { summary }))
+
 export function Dock() {
   const [quota, setQuota] = useState<QuotaState>(EMPTY_QUOTA)
   const [claudeAccounts, setClaudeAccounts] = useState<ClaudeAccount[]>([])
@@ -759,6 +1121,8 @@ export function Dock() {
   const [glance, setGlance] = useState<Glance>(EMPTY_GLANCE)
   const [budget, setBudget] = useState<number | null>(null)
   const [prefs, setPrefs] = useState<DockPrefs>(DEFAULT_DOCK_PREFS)
+  const [menuBounds, setMenuBounds] = useState<Rect | null>(null)
+  const [hideMenu, setHideMenu] = useState<{ id: string; x: number; y: number } | null>(null)
   // Nothing may be written back before the stored preferences have arrived: the defaults say
   // nobody has chosen a provider set yet, and acting on that would overwrite one.
   const [prefsLoaded, setPrefsLoaded] = useState(false)
@@ -813,6 +1177,13 @@ export function Dock() {
     })
     return onDockPrefsChanged(setPrefs)
   }, [])
+  // A hide whose time has passed comes back on the next quota read, and the
+  // file drops it so a later launch does not keep a finished timer.
+  useEffect(() => {
+    const active = activeHiddenRings(prefs.hiddenRings, Date.now())
+    if (active.length === prefs.hiddenRings.length) return
+    void writeDockPrefs({ hiddenRings: active }).then(setPrefs)
+  }, [prefs.hiddenRings, quota.fetchedAt])
   // The size the rail is drawn at follows the frame rather than the preference: a rail drawn
   // at a size the window it sits in was not laid out for hangs off its own edge for as long
   // as it takes a round trip to correct. Rust sends the new size and the new frame in one
@@ -834,16 +1205,24 @@ export function Dock() {
     if (prefsLoaded) void refreshClaudeAccounts(quota, prefs)
   }, [prefsLoaded, prefs, quota, claudeAccounts])
 
+  // The combined card can still show a working second login when the primary expires.
+  const combinedClaude = cardAccounts(claudeAccounts, quota)
+  const hasClaudeReading = prefs.claudeProfiles === 'combined'
+    && combinedClaude.some(({ reading }) => reading && isCurrent(reading))
+
   // Until the user edits the set in the settings window, a newly connected provider fills a
   // free slot. The resting provider stays the one already saved. The write reaches the
   // settings window through the same event, so a window open on the Capacity Dock section
   // fills its switches in as the answer arrives.
   useEffect(() => {
     if (!prefsLoaded || quota.fetchedAt === null) return
-    const connected = quota.providers.filter((p) => p.available).map((p) => p.id)
+    // A secondary login may still answer when the primary login fails.
+    const connected = quota.providers
+      .filter((p) => dockProviderAvailable(quota, p.id) || (p.id === 'claude' && hasClaudeReading))
+      .map((p) => p.id)
     const patch = autoSeed(prefs, connected, quota.providers.map((p) => p.id))
     if (patch) void writeDockPrefs(patch).then(setPrefs)
-  }, [prefsLoaded, quota, prefs])
+  }, [prefsLoaded, quota, prefs, hasClaudeReading])
 
   // Providers: the ones the CLI reports signed in, narrowed to the settings window's choice
   // when one has been made, else the preferred one as a dashed stand-in. An empty choice is
@@ -852,6 +1231,52 @@ export function Dock() {
   // provider-id addressing keeps using 'claude', and a 'claude' resting choice rests on the
   // first ring.
   const separateProfiles = prefs.claudeProfiles === 'separate' && quota.claudeProfiles.length > 1
+  // Two Codex logins are different limits, so the rail always splits them.
+  // Personal keeps the id `codex` so a saved resting choice still lands on it.
+  const codexBadges = accountBadges(quota.codexAccounts)
+  const codexRows: Provider[] = quota.codexAccounts.length > 1
+    ? quota.codexAccounts.map((account) => ({
+        id: account.id === 'personal' ? 'codex' : `codex:${account.id}`,
+        baseId: 'codex',
+        name: `Codex ${account.label}`,
+        available: account.available,
+        ...(account.plan ? { plan: account.plan } : {}),
+        windows: account.windows ?? [],
+        ...(account.error ? { error: account.error } : {}),
+        caption: account.label,
+        accountId: account.id,
+        badge: codexBadges[account.id],
+      }))
+    : []
+  // Hides and resting choices follow the key even when a new key sorts ahead of it.
+  const platformSplit = quota.platformAccounts.length > 1
+  const platformBadges = accountBadges(quota.platformAccounts)
+  const grokBuildSplit = quota.grokBuildAccounts.length > 1
+  const grokBuildBadges = accountBadges(quota.grokBuildAccounts)
+  const grokBuildRows: Provider[] = quota.grokBuildAccounts.map((account) => ({
+    ...keyRing('grok', account.id),
+    name: `Grok ${account.label}`,
+    available: account.available,
+    ...(account.plan ? { plan: account.plan } : {}),
+    windows: account.windows ?? [],
+    ...(account.error ? { error: account.error } : {}),
+    caption: account.label,
+    ...(grokBuildSplit ? { badge: grokBuildBadges[account.id] } : {}),
+  }))
+  const platformRows: Provider[] = quota.platformAccounts.map((account) => {
+    const problem = accountProblem(account)
+    const caption = ringCaption(account) ?? (account.available && account.spend ? 'This month' : null)
+    return {
+      ...keyRing(OPENAI_PLATFORM_ID, account.id),
+      name: platformSplit ? `${OPENAI_PLATFORM_NAME} ${account.label}` : OPENAI_PLATFORM_NAME,
+      available: account.available,
+      windows: platformWindows(account),
+      ...(problem ? { error: problem } : {}),
+      ...(caption ? { caption } : {}),
+      ...(platformSplit ? { badge: platformBadges[account.id] } : {}),
+      platform: account,
+    }
+  })
   const profileRows: Provider[] = quota.claudeProfiles.map((profile) => ({
     id: profile.id,
     baseId: 'claude',
@@ -866,35 +1291,87 @@ export function Dock() {
     caption: profile.label === 'Default Claude' ? 'Default' : profile.label,
   }))
   const rowBase = (p: Provider) => p.baseId ?? p.id
-  const all = separateProfiles
-    ? quota.providers.flatMap((p) => (p.id === 'claude' ? profileRows : [p]))
-    : quota.providers
-  const signedIn = all.filter((p) => p.available)
+  const all: Provider[] = quota.providers.flatMap((p): Provider[] => {
+    if (separateProfiles && p.id === 'claude') return profileRows
+    if (p.id === 'codex' && codexRows.length > 1) return codexRows
+    if (p.id === OPENAI_PLATFORM_ID && platformRows.length > 0) return platformRows
+    if (p.id === 'grok') {
+      // The CLI login keeps its own identity with or without configured keys.
+      if (!p.available && grokBuildRows.length > 0) return grokBuildRows
+      const login = { ...p, id: 'grok:login:cli', baseId: 'grok' }
+      return grokBuildRows.length > 0 ? [...grokBuildRows, { ...login, caption: 'CLI' }] : [login]
+    }
+    return [p]
+  })
+  // A second Codex login stays on the rail even when its read failed. The two
+  // limits are different subscriptions, so a dashed ring is the honest state. The same
+  // goes for a second OpenAI Platform key.
+  const keepWhenUnread = (row: Provider) =>
+    (row.id === 'claude' && hasClaudeReading)
+    || (codexRows.length > 1 && row.baseId === 'codex')
+    || (platformSplit && row.baseId === OPENAI_PLATFORM_ID)
+    || (row.accountId !== undefined && row.baseId === 'grok')
+  const signedIn = all.filter((p) => p.available || keepWhenUnread(p))
   const chosenIds = prefs.providers
-  // A chosen provider stays on the rail after it drops out, as it does on the mac: a dashed
-  // ring and a Reconnect button say more than a row that quietly disappeared. Nothing chosen
-  // yet means everything signed in, which is what the empty set is for until the seed runs.
-  const available = chosenIds.length > 0 ? all.filter((p) => chosenIds.includes(rowBase(p))) : signedIn
+  // A saved provider with no login, and no session or spend of its own, is not drawn.
+  // Reconnecting puts it back: the id stays in the saved set, and auto-seed still adds a
+  // provider the moment it is available again. A timeout, a second Codex login and an extra
+  // OpenAI Platform key stay, including as a dashed ring. Nothing chosen yet means everything
+  // signed in, which is what the empty set is for until the seed runs.
+  const visibleOnRail = (row: Provider) => showOnRail({
+    available: row.available,
+    error: row.error,
+    keepWhenUnread: keepWhenUnread(row),
+    inUse: railRowInUse(glance, {
+      providerId: row.baseId ?? row.id,
+      accountId: row.accountId,
+      profileSourceId: row.baseId === 'claude' && row.id !== 'claude' ? row.id : undefined,
+      ownToday: row.today,
+      platformTodayUsd: row.platform?.spend?.todayUsd,
+    }),
+  })
+  const candidates = chosenIds.length > 0
+    ? all.filter((p) => chosenIds.includes(rowBase(p)) && visibleOnRail(p))
+    : signedIn
+  // A right-click hide drops that ring until its timer. The last ring stays,
+  // so a hide can never leave the rail with nothing to rest on.
+  const shownIds = ringsOnRail(candidates.map((p) => p.id), prefs.hiddenRings, Date.now())
+  const available = candidates.filter((p) => shownIds.has(p.id))
   const rowIds = available.map((p) => p.id)
   // A 'claude' resting choice means the Claude rail; drawn per profile, that is its first ring.
   const restingChoice =
     separateProfiles && prefs.preferred === 'claude' ? profileRows[0]?.id ?? prefs.preferred : prefs.preferred
   const resolvedPreferredId =
     normalizedPreferred(restingChoice, rowIds) ?? restingChoice ?? all[0]?.id ?? 'claude'
-  const preferred: Provider = all.find((p) => p.id === resolvedPreferredId) ?? {
+  const preferred: Provider = available.find((p) => p.id === resolvedPreferredId) ?? available[0] ?? {
     id: resolvedPreferredId,
     name: PROVIDER_NAMES[resolvedPreferredId] ?? resolvedPreferredId,
     available: false,
     windows: [],
   }
-  const selected = available.length > 0 ? available : [preferred]
-  const displayed = presentationExpanded
-    ? [preferred, ...selected.filter((p) => p.id !== preferred.id)]
-    : [preferred]
-  // Profile rings carry a caption, and every row shares their taller pitch because the
-  // hit-test assumes a uniform one. Rails without a Claude ring keep today's height.
+  // Do not invent a dashed ring for a provider the filter just hid.
+  const selected = available
+  // Reuse this render's filtered rail. A hide or pin changes visibility, never the account's check time.
+  const railSignature = JSON.stringify(rowIds)
+  useEffect(() => {
+    if (!prefsLoaded || quota.loading || quota.fetchedAt === null) return
+    void publishCapacity({
+      accounts: quota.codexAccounts,
+      badges: codexBadges,
+      rail: rowIds,
+      pinnedId: interaction.pinned ? preferred.id : null,
+      failed: quota.retrying || quota.cliOutdated || quota.error !== null,
+      cadenceSeconds: dockCadenceSeconds(),
+    })
+  }, [prefsLoaded, quota, railSignature, interaction.pinned, preferred.id])
+  const displayed = selected.length === 0
+    ? []
+    : presentationExpanded
+      ? [preferred, ...selected.filter((p) => p.id !== preferred.id)]
+      : [preferred]
+  // Hit testing uses a uniform pitch, even when only one account needs a caption.
   const showResetLine = hasResetLine(prefs, layoutScale)
-  const captioned = showResetLine || (separateProfiles && selected.some((p) => rowBase(p) === 'claude'))
+  const captioned = showResetLine || selected.some((p) => Boolean(p.caption))
   const rowExtent = m.rowHeight + (captioned ? m.captionGap + m.captionLine : 0)
   const anchor = frame?.anchor ?? 'start'
   const ordered = anchor === 'end' ? [...displayed].reverse() : displayed
@@ -903,7 +1380,7 @@ export function Dock() {
 
   // With the preference on the rail never rests on one ring: it reads as pinned, so every
   // selected row stays out and the hover-out collapse has nothing to do.
-  const expanded = prefs.keepExpanded || isExpanded(interaction)
+  const expanded = prefs.keepExpanded || hideMenu !== null || isExpanded(interaction)
   useEffect(() => {
     if (expanded) setPresentationExpanded(true)
   }, [expanded])
@@ -1060,6 +1537,7 @@ export function Dock() {
     const listeners = [
       listen<{ generation: number }>('codeburn://dock-dismiss', (event) => {
         const { generation } = event.payload
+        setHideMenu(null)
         hideDetail()
         setPresence('leaving')
         window.clearTimeout(closeTimer.current)
@@ -1069,6 +1547,7 @@ export function Dock() {
       // The window was kept rather than rebuilt, so the retract is called off here too and the
       // rail comes back out of its edge instead of staying tucked behind it.
       listen('codeburn://dock-present', () => {
+        setHideMenu(null)
         window.clearTimeout(closeTimer.current)
         closeTimer.current = 0
         setPresence((current) => (current === 'present' ? current : 'entering'))
@@ -1082,9 +1561,11 @@ export function Dock() {
 
   useEffect(() => {
     const listeners = [
+      listen('codeburn://dock-menu-dismiss', () => setHideMenu(null)),
       listen('codeburn://dock-refresh', () => void refreshQuota()),
       listen<PointerSnapshot>('codeburn://dock-pointer', (event) => applyPointer(event.payload)),
       listen<{ attachment: number; edge: Edge | null; frame?: DockFrame }>('codeburn://dock-drag', (event) => {
+        setHideMenu(null)
         setDrag({ attachment: event.payload.attachment, edge: event.payload.edge })
         // A rail that has just turned is in a different window, painting a different shape.
         if (event.payload.frame) setFrame(event.payload.frame)
@@ -1121,19 +1602,25 @@ export function Dock() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && hideMenu) {
+        setHideMenu(null)
+        return
+      }
       if (event.key === 'Escape' && isExpanded(interactionRef.current)) dismiss()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [dismiss])
+  }, [dismiss, hideMenu])
 
   // Dragging: the page owns the 3 px threshold, the cursor poll owns the rest.
   const onPointerDown = (event: ReactPointerEvent) => {
     if (event.button !== 0) return
     suppressClick.current = false
     press.current = { x: event.clientX, y: event.clientY, dragged: false }
-    // The rail is narrow; the first move often lands outside it, so keep the pointer here.
-    event.currentTarget.setPointerCapture(event.pointerId)
+    // Keep drag events on the rail, but let a click land on the pressed row so it can pin.
+    const row = event.target instanceof Element ? event.target.closest('.dock-row') : null
+    const capture = row ?? event.currentTarget
+    capture.setPointerCapture(event.pointerId)
   }
   const onClickCapture = (event: ReactMouseEvent) => {
     if (!suppressClick.current) return
@@ -1157,16 +1644,32 @@ export function Dock() {
     press.current = null
   }
 
+  const hideTarget = hideMenu ? candidates.find((provider) => provider.id === hideMenu.id) ?? null : null
+  useEffect(() => {
+    if (!hideTarget || !prefs.enabled) setHideMenu(null)
+  }, [hideTarget, prefs.enabled])
+  const hideRing = (provider: Provider, until: string | null) => {
+    const label = provider.platform ? `${OPENAI_PLATFORM_NAME} ${provider.platform.label}` : provider.name
+    const hiddenRings = withHiddenRing(prefs.hiddenRings, { id: provider.id, until, label })
+    setPrefs((current) => ({ ...current, hiddenRings }))
+    void writeDockPrefs({ hiddenRings }).then(setPrefs)
+    setHideMenu(null)
+  }
+
   const onRowClick = (provider: Provider) => {
     if (interactionRef.current.dragging) return
     cancel('expand')
     cancel('collapse')
-    if (provider.id !== resolvedPreferredId) {
-      track('dock_provider_switch', { provider: provider.id })
-      // A click is the same choice as the settings menu. Latch it, or the next quota
-      // refresh's auto-seed still treats the rail as unowned and can move it back.
+    const switching = provider.id !== resolvedPreferredId
+    // Pinning an already visible provider choice also selects this particular account.
+    const pinAccount = (provider.baseId === 'grok' || provider.baseId === OPENAI_PLATFORM_ID)
+      && (prefs.preferred === null || prefs.preferred === provider.baseId)
+    if (switching || pinAccount) {
       setPrefs((current) => ({ ...current, preferred: provider.id, manualSelection: true }))
       void writeDockPrefs({ preferred: provider.id, manualSelection: true }).then(setPrefs)
+    }
+    if (switching) {
+      track('dock_provider_switch', { provider: rowBase(provider) })
       setInteraction((i) => (i.pinned ? i : { ...i, pinned: true }))
     } else {
       setInteraction((i) => ({ ...i, pinned: !i.pinned }))
@@ -1182,16 +1685,20 @@ export function Dock() {
     }
     const el = detailRef.current
     if (el) setDetailHeight(Math.ceil(el.offsetHeight))
-  }, [hovered, quota, glance, budget, m])
+  }, [hovered, quota, claudeAccounts, glance, budget, m, prefs.percentMode])
 
   const rows = ordered.length
   const totalRows = Math.max(selected.length, 1)
   const detailRow = hovered ? ordered.findIndex((p) => p.id === hovered) : -1
   const detailRequest = hovered && detailHeight > 0 && detailRow >= 0 ? { row: detailRow, height: detailHeight } : null
+  // The window is sized from the last request Rust accepted. A later show() used to replace
+  // that with one uncaptioned row and publish the short frame; depending on the rail length
+  // sends the real row count again so the window grows back around the rings.
+  const frameRail = frame == null ? 0 : (frame.vertical ? frame.rail.h : frame.rail.w)
   useEffect(() => {
     let stale = false
     void invoke<DockFrame>('dock_set_layout', {
-      request: { rows, totalRows, expanded: presentationExpanded, detail: detailRequest, captioned },
+      request: { rows, totalRows, expanded: presentationExpanded, detail: detailRequest, captioned, menu: menuBounds },
     }).then((next) => {
       if (!stale) setFrame(next)
     })
@@ -1200,7 +1707,7 @@ export function Dock() {
     }
     // detailRequest is derived from the two scalars below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, totalRows, presentationExpanded, detailRow, detailHeight, m, captioned])
+  }, [rows, totalRows, presentationExpanded, detailRow, detailHeight, m, captioned, frameRail, menuBounds])
 
   // Entering: the card is placed while invisible, then slides in on the next frame.
   const detailPlaced = frame?.detail != null && detailRequest != null
@@ -1288,8 +1795,8 @@ export function Dock() {
       }
     : {
         flexDirection: 'row',
-        top: m.railCrossPad,
-        bottom: m.railCrossPad,
+        top: 0,
+        bottom: 0,
         left: anchor === 'end' ? 'auto' : pad,
         right: anchor === 'end' ? pad : 'auto',
       }
@@ -1370,20 +1877,40 @@ export function Dock() {
                 fetchedAt={quota.fetchedAt}
                 loading={loading}
                 showResetLine={showResetLine}
+                windowMode={dockWindowMode(prefs, rowBase(provider))}
+                percentMode={prefs.percentMode}
                 style={{
                   width: vertical ? cross - m.railCrossPad * 2 : rowExtent,
-                  height: vertical ? rowExtent : cross - m.railCrossPad * 2,
+                  height: rowExtent,
                   opacity: isPreferred ? 1 : progress,
                   transform: vertical ? `translateY(${reveal}px)` : `translateX(${reveal}px)`,
                 }}
                 onEnter={() => domPointer({ row: index })}
                 onLeave={() => domPointer({ row: null })}
                 onClick={() => onRowClick(provider)}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setHideMenu({ id: provider.id, x: event.clientX, y: event.clientY })
+                }}
               />
             )
           })}
         </div>
       </div>
+
+      {hideMenu && hideTarget ? (
+        <HideMenu
+          provider={hideTarget}
+          period={{ mode: dockWindowMode(prefs, rowBase(hideTarget)), fetchedAt: quota.fetchedAt }}
+          x={hideMenu.x}
+          y={hideMenu.y}
+          enabled={canHideRing(hideTarget.id, candidates.map((provider) => provider.id), prefs.hiddenRings, Date.now())}
+          onHide={(until) => hideRing(hideTarget, until)}
+          onBounds={setMenuBounds}
+          onClose={() => setHideMenu(null)}
+        />
+      ) : null}
 
       {hoveredProvider ? (
         <div
@@ -1409,7 +1936,8 @@ export function Dock() {
             m={m}
             provider={hoveredProvider}
             quota={quota}
-            accounts={hoveredProvider.id === 'claude' ? cardAccounts(claudeAccounts, quota) : []}
+            percentMode={prefs.percentMode}
+            accounts={hoveredProvider.id === 'claude' ? combinedClaude : []}
             glance={glance}
             budget={budget}
             loading={loading}

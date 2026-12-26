@@ -7,6 +7,8 @@
 /// a stable hash of the id, drawn around the provider's monogram. The same hash decides it
 /// on both platforms, so the same provider gets the same sigil here as there.
 
+import type { CSSProperties } from 'react'
+
 /// `fillRule` follows the source SVG. Evenodd is the default because every mark ported before
 /// this one read correctly under it; the two whose subpaths overlap say otherwise.
 type Glyph = {
@@ -118,6 +120,7 @@ const ALIASES: Record<string, string> = {
   'kilo-code': 'kilo',
   'ibm-bob': 'ibmbob',
   'command-code': 'commandcode',
+  'openai-platform': 'codex',
 
   kimicode: 'kimi',
   'cursor-agent': 'cursor',
@@ -192,6 +195,27 @@ function Sigil({ id, size }: { id: string; size: number }) {
         {text}
       </text>
     </svg>
+  )
+}
+
+/// A provider's glyph with one account's letter badge on its bottom-right corner, the way T3
+/// Code's model picker tells two logins of one provider apart (lib/accounts accountBadges).
+/// Without a badge it is the plain glyph. The badge is sized from the glyph so it stays
+/// legible from a tab chip up to the dock's largest ring; colours come from the stylesheet,
+/// so it follows the theme and the surface it is cut out of.
+export function BadgedGlyph({ id, size, badge }: { id: string; size: number; badge?: string | null }) {
+  if (!badge) return <ProviderGlyph id={id} size={size} />
+  const height = Math.max(10, Math.round(size * 0.66))
+  const style = {
+    '--acct-glyph': `${size}px`,
+    '--acct-badge-h': `${height}px`,
+    '--acct-badge-font': `${Math.max(7.5, Math.round(size * 0.5 * 2) / 2)}px`,
+  } as CSSProperties
+  return (
+    <span className="acct-glyph" style={style}>
+      <ProviderGlyph id={id} size={size} />
+      <span className={`acct-badge${badge.length > 1 ? ' is-wide' : ''}`} aria-hidden="true">{badge}</span>
+    </span>
   )
 }
 

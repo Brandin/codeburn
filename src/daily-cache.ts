@@ -7,7 +7,10 @@ import { getCodeburnCacheDir, RETIRED_PROVIDER_NAMES } from './cache-dir.js'
 import { sweepSupersededCacheFiles } from './cache-sweep.js'
 import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.js'
 import { projectOriginKey } from './git-origin.js'
+import { getPricedLocalSavingsBaseline } from './models.js'
 import type { ProjectFilterTarget } from './parser.js'
+import { platformRowCosts, type PlatformPrice } from './providers/openai-platform-pricing.js'
+import { callAccountKey } from './providers/types.js'
 import type { DateRange, ProjectSummary } from './types.js'
 
 // Bumped to 27: claude-haiku-4.5 copilot store rows now price correctly (alias added) — #1093.
@@ -544,7 +547,14 @@ import type { DateRange, ProjectSummary } from './types.js'
 // so a day re-derived regardless could fall to the few still on disk.
 // v114: include agent-prefixed Cursor transcripts missed on sealed days.
 // Existing store and IDE copies still count once.
-export const DAILY_CACHE_VERSION = 114
+// v115: a provider's day slice splits by the login each call was billed to
+// (`ProviderDaySlice.accounts`), so Codex reports its Personal and Business
+// usage apart. Totals and calls are unchanged, so no
+// PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed: surviving days re-derive
+// to pick the split up, carried days keep none and report it as unattributed.
+// v116: rebuild sealed account splits after correcting Codex attribution.
+// Call counts are unchanged. Keep days whose sources are gone.
+export const DAILY_CACHE_VERSION = 116
 const MIN_SUPPORTED_VERSION = 28
 
 /// Providers whose per-day CALL COUNT means something different at
@@ -683,6 +693,52 @@ export type ProviderDaySlice = {
   models?: Record<string, ModelDayStats>
   categories?: Record<string, CategoryDayStats>
   projects?: Record<string, ProjectDayStats>
+  /// The slice split by the login each call was billed to (v115), keyed by the
+  /// call's raw `account` key, with calls that carry none under
+  /// NO_ACCOUNT_KEY. Present only when some call in the slice names an
+  /// account, so providers without logins never grow one. The keys are
+  /// account identifiers: they stay in this file and are resolved to labels
+  /// at report time. A slice whose accounts sum to less than its own totals
+  /// (carried from a cache without account data) reports the rest as unattributed.
+  accounts?: Record<string, AccountDaySlice>
+}
+
+/// One account's share of a provider's day. `sessions` counts like the
+/// slice's own: a session ticks on its first day, under the account its first
+/// keyed call names.
+export type AccountDaySlice = {
+  calls: number
+  cost: number
+  savingsUSD: number
+  sessions: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  /// Platform usage answered for this key, but no billed row did.
+  estimateOnly?: true
+  /// Keep charges and recoverable Usage estimates by UTC bucket, even
+  /// after settlement. Only uncovered estimates count toward cost.
+  platformPrices?: PlatformPrice[]
+  /// Evidence from the current Platform fetch only. Reloading a daily
+  /// cache must not treat a past alias match as proof on a later refresh.
+  platformAliases?: string[]
+  platformCostsOnly?: true
+  /// On multi-key Platform days only. A partial refresh needs to carry the
+  /// missing key's breakdowns along with its totals. Older splits lack them.
+  models?: Record<string, ModelDayStats>
+  categories?: Record<string, CategoryDayStats>
+  projects?: Record<string, ProjectDayStats>
+}
+
+/// `ProviderDaySlice.accounts` key for calls that name no account. A call's
+/// own key is never empty (`callAccountKey`), so the two cannot collide.
+export const NO_ACCOUNT_KEY = ''
+
+const ACCOUNT_NUMERICS = ['calls', 'cost', 'savingsUSD', 'sessions', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
+
+export function emptyAccountDaySlice(): AccountDaySlice {
+  return { calls: 0, cost: 0, savingsUSD: 0, sessions: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
 }
 
 export type DailyEntry = {
@@ -837,9 +893,61 @@ function sanitizeProviders(raw: unknown): DailyEntry['providers'] {
     if (isRecord(slice.categories)) clean.categories = sanitizeCategories(slice.categories)
     const projects = sanitizeProjects(slice.projects).projects
     if (projects) clean.projects = projects
+    const accounts = sanitizeAccounts(slice.accounts)
+    if (accounts) clean.accounts = accounts
     setOwn(out, name, clean)
   }
   return out
+}
+
+/// A key the parse could not have written (too long, not a string key at all)
+/// is dropped, and its share reads as unattributed against the slice total.
+function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undefined {
+  if (!isRecord(raw)) return undefined
+  const out: Record<string, AccountDaySlice> = {}
+  for (const [key, a] of Object.entries(raw)) {
+    if (!isRecord(a) || (key !== NO_ACCOUNT_KEY && callAccountKey(key) === undefined)) continue
+    const clean = emptyAccountDaySlice()
+    for (const field of ACCOUNT_NUMERICS) clean[field] = num(a[field])
+    if (a.estimateOnly === true) clean.estimateOnly = true
+    if (Array.isArray(a.platformPrices) && a.platformPrices.length && a.platformPrices.every(p =>
+      isRecord(p) && typeof p.row === 'string' && Number.isFinite(p.cost)
+      && (p.utcDay === undefined || (typeof p.utcDay === 'string' && DATE_KEY_RE.test(p.utcDay)))
+      && (p.settled === undefined || (p.source === 'token' && p.settled === true))
+      && (p.source === 'token' || p.source === 'other' || p.source === 'estimated')
+      && (typeof p.model === 'string' || (p.model === null && p.source === 'estimated')))) {
+      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source, utcDay, settled, isLocalSavings }) => ({
+        model, row, cost, source, ...(utcDay ? { utcDay } : {}), ...(settled ? { settled } : {}),
+        ...(isLocalSavings === true ? { isLocalSavings } : {}),
+      }))
+    }
+    if (isRecord(a.models)) clean.models = sanitizeModels(a.models)
+    if (isRecord(a.categories)) clean.categories = sanitizeCategories(a.categories)
+    if (isRecord(a.projects)) clean.projects = sanitizeProjects(a.projects).projects
+    setOwn(out, key, clean)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function addAccountsInto(target: Record<string, AccountDaySlice>, add: Record<string, AccountDaySlice>): Record<string, AccountDaySlice> {
+  for (const [key, a] of Object.entries(add)) {
+    const acc = Object.hasOwn(target, key) ? target[key]! : emptyAccountDaySlice()
+    for (const field of ACCOUNT_NUMERICS) acc[field] += num(a[field])
+    setOwn(target, key, acc)
+  }
+  return target
+}
+
+function subtractAccounts(base: Record<string, AccountDaySlice> | undefined, sub: Record<string, AccountDaySlice> | undefined): Record<string, AccountDaySlice> | undefined {
+  if (!base) return undefined
+  const out: Record<string, AccountDaySlice> = {}
+  for (const [key, a] of Object.entries(base)) {
+    const s = sub && Object.hasOwn(sub, key) ? sub[key] : undefined
+    const reduced = emptyAccountDaySlice()
+    for (const field of ACCOUNT_NUMERICS) reduced[field] = Math.max(0, a[field] - num(s?.[field]))
+    if (ACCOUNT_NUMERICS.some(field => reduced[field] > 0)) setOwn(out, key, reduced)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /// Foreign or hand-edited caches can hold anything under `projects`; keep only
@@ -1229,8 +1337,11 @@ function applyRetention(days: DailyEntry[], newestDate: string): DailyEntry[] {
 /// Tokens count: a slice with usage but no call or cost (a Hermes session
 /// total) is already in the day's totals, so merging over it as a placeholder
 /// counts it twice.
-function hasSliceData(slice: ProviderDaySlice): boolean {
+export function hasSliceData(slice: ProviderDaySlice, provider?: string): boolean {
+  // Platform creates a model row for every explicit USD line, even when
+  // the bill nets to zero. Missing buckets and failed reads create none.
   return slice.cost > 0 || slice.calls > 0 || (slice.savingsUSD ?? 0) > 0 || TOKEN_KEYS.some(k => (slice[k] ?? 0) > 0)
+    || (provider === 'openai-platform' && (slice.cost < 0 || Object.keys(slice.models ?? {}).length > 0))
 }
 
 /// A day from a pre-v5-era cache: day-level totals exist but the providers map
@@ -1267,7 +1378,7 @@ function addSliceIntoDay(day: DailyEntry, provider: string, slice: ProviderDaySl
   const placeholderSessions = placeholder?.sessions ?? 0
   // A residual over a fresh slice that carries data is content no surviving
   // source explains, so it adds to that slice instead of replacing it.
-  const summed = residual && placeholder !== undefined && hasSliceData(placeholder)
+  const summed = residual && placeholder !== undefined && hasSliceData(placeholder, provider)
   const merged = summed ? addSliceInto(structuredClone(placeholder), slice) : structuredClone(slice)
   if (residual && !summed) {
     // The subtraction removed the placeholder's sessions from this residual, so
@@ -1371,6 +1482,9 @@ export function addSliceInto(target: ProviderDaySlice, add: ProviderDaySlice): P
     if (!acc.originKey && p.originKey) acc.originKey = p.originKey
     setOwn(projects, name, acc)
   }
+  // A side without a split (carried from a cache without account data) adds totals and no
+  // accounts, so its share stays unattributed.
+  if (add.accounts) target.accounts = addAccountsInto(target.accounts ?? {}, add.accounts)
   return target
 }
 
@@ -1413,6 +1527,7 @@ function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice): ProviderD
   const models = capToTotals(subtractModels(base.models, sub.models), totals, REMAINDER_KEYS)
   const categories = capToTotals(subtractCategories(base.categories, sub.categories), totals, ['cost', 'savingsUSD', 'editTurns', 'oneShotTurns'])
   const projects = capToTotals(subtractProjects(base.projects, sub.projects), totals, ['cost', 'calls', 'savingsUSD'])
+  const accounts = capToTotals(subtractAccounts(base.accounts, sub.accounts), totals, ['calls', 'cost', 'savingsUSD', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'])
   const out: ProviderDaySlice = {
     calls, cost, savingsUSD,
     ...(sessions > 0 ? { sessions } : {}),
@@ -1425,6 +1540,7 @@ function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice): ProviderD
     ...(models ? { models } : {}),
     ...(categories ? { categories } : {}),
     ...(projects ? { projects } : {}),
+    ...(accounts ? { accounts } : {}),
   }
   // Tokens alone do not keep a remainder: it can be drift between two scans or
   // usage whose source is gone, and nothing here tells which.
@@ -1460,9 +1576,15 @@ function capToTotals<T extends object>(entries: Record<string, T> | undefined, t
   return Object.keys(entries).length > 0 ? entries : undefined
 }
 
-function subtractModelStats(base: ModelDayStats, sub: ModelDayStats): ModelDayStats | null {
+// A legacy slice can exceed its day's recorded total. Clamp the remainder
+// at zero unless a known Platform credit is still in that same total.
+export function subtractDayCost(total: number, removed = 0, remainingPlatformCost = 0): number {
+  return Math.max(Math.min(0, remainingPlatformCost), total - removed)
+}
+
+function subtractModelStats(base: ModelDayStats, sub: ModelDayStats, platformCost?: number): ModelDayStats | null {
   const calls = Math.max(0, base.calls - (sub.calls ?? 0))
-  const cost = Math.max(0, base.cost - (sub.cost ?? 0))
+  const cost = subtractDayCost(base.cost, sub.cost, platformCost)
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
   const inputTokens = Math.max(0, base.inputTokens - (sub.inputTokens ?? 0))
   const outputTokens = Math.max(0, base.outputTokens - (sub.outputTokens ?? 0))
@@ -1483,9 +1605,9 @@ function subtractModels(base: DailyEntry['models'] | undefined, sub: DailyEntry[
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function subtractCategoryStats(base: CategoryDayStats, sub: CategoryDayStats): CategoryDayStats | null {
+function subtractCategoryStats(base: CategoryDayStats, sub: CategoryDayStats, platformCost?: number): CategoryDayStats | null {
   const turns = Math.max(0, base.turns - (sub.turns ?? 0))
-  const cost = Math.max(0, base.cost - (sub.cost ?? 0))
+  const cost = subtractDayCost(base.cost, sub.cost, platformCost)
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
   const editTurns = Math.max(0, base.editTurns - (sub.editTurns ?? 0))
   const oneShotTurns = Math.max(0, base.oneShotTurns - (sub.oneShotTurns ?? 0))
@@ -1504,8 +1626,8 @@ function subtractCategories(base: DailyEntry['categories'] | undefined, sub: Dai
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function subtractProjectStats(base: ProjectDayStats, sub: ProjectDayStats): ProjectDayStats | null {
-  const cost = Math.max(0, base.cost - (sub.cost ?? 0))
+function subtractProjectStats(base: ProjectDayStats, sub: ProjectDayStats, platformCost?: number): ProjectDayStats | null {
+  const cost = subtractDayCost(base.cost, sub.cost, platformCost)
   const calls = Math.max(0, base.calls - (sub.calls ?? 0))
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
   const sessions = Math.max(0, (base.sessions ?? 0) - (sub.sessions ?? 0))
@@ -1579,7 +1701,8 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
   if (reduced) setOwn(day.providers, provider, reduced)
   else delete day.providers[provider]
 
-  day.cost = Math.max(0, day.cost - (current.cost - (reduced?.cost ?? 0)))
+  const platform = day.providers['openai-platform']
+  day.cost = subtractDayCost(day.cost, current.cost - (reduced?.cost ?? 0), platform?.cost)
   day.calls = Math.max(0, day.calls - (current.calls - (reduced?.calls ?? 0)))
   day.savingsUSD = Math.max(0, (day.savingsUSD ?? 0) - ((current.savingsUSD ?? 0) - (reduced?.savingsUSD ?? 0)))
   day.sessions = Math.max(0, day.sessions - ((current.sessions ?? 0) - (reduced?.sessions ?? 0)))
@@ -1596,7 +1719,7 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
     if (!removed) continue
     const acc = Object.hasOwn(day.models, name) ? day.models[name] : undefined
     if (!acc) continue
-    const reducedM = subtractModelStats(acc, removed)
+    const reducedM = subtractModelStats(acc, removed, platform?.models?.[name]?.cost)
     if (reducedM) setOwn(day.models, name, reducedM)
     else delete day.models[name]
   }
@@ -1606,7 +1729,7 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
     if (!removed) continue
     const acc = Object.hasOwn(day.categories, cat) ? day.categories[cat] : undefined
     if (!acc) continue
-    const reducedC = subtractCategoryStats(acc, removed)
+    const reducedC = subtractCategoryStats(acc, removed, platform?.categories?.[cat]?.cost)
     if (reducedC) setOwn(day.categories, cat, reducedC)
     else delete day.categories[cat]
   }
@@ -1617,7 +1740,7 @@ function subtractSliceFromDay(day: DailyEntry, provider: string, sub: ProviderDa
     if (!removed) continue
     const acc = Object.hasOwn(day.projects, name) ? day.projects[name] : undefined
     if (!acc) continue
-    const reducedP = subtractProjectStats(acc, removed)
+    const reducedP = subtractProjectStats(acc, removed, platform?.projects?.[name]?.cost)
     if (reducedP) setOwn(day.projects, name, reducedP)
     else delete day.projects[name]
   }
@@ -1708,6 +1831,178 @@ function isPartialSurvival(date: string, baseline: ProviderDaySlice, fresh: Prov
 /// equal-call slice leaves the durable value alone.
 function baselineExplainsMore(baseline: ProviderDaySlice, fresh: ProviderDaySlice): boolean {
   return fresh.calls <= baseline.calls
+}
+
+function platformShares(slice: ProviderDaySlice): Map<string, AccountDaySlice> {
+  const entries = Object.entries(slice.accounts ?? {})
+  if (entries.length === 1) {
+    const [key, share] = entries[0]!
+    const { models, categories, projects } = slice
+    return new Map([[key, { ...share, models, categories, projects }]])
+  }
+  return new Map(entries)
+}
+
+// A cached bill can include counters from an older Usage response. Keep
+// unmatched charges, but count requests and tokens only from the chosen Usage.
+function withBilledCosts<T extends { cost: number }>(
+  usage: Record<string, T> | undefined,
+  bill: Record<string, T> | undefined,
+  empty: T,
+): Record<string, T> {
+  const rows: Record<string, T> = {}
+  for (const [name, stats] of Object.entries(bill ?? {})) {
+    setOwn(rows, name, { ...stats, ...empty, cost: stats.cost })
+  }
+  for (const [name, stats] of Object.entries(usage ?? {})) {
+    const cost = Object.hasOwn(rows, name) ? rows[name]!.cost : 0
+    setOwn(rows, name, { ...stats, cost })
+  }
+  return rows
+}
+
+function platformUsagePrices(usage: AccountDaySlice): PlatformPrice[] {
+  if (usage.platformPrices) return usage.platformPrices.filter(p => p.source === 'estimated')
+  // Only an explicit estimate-only marker lets us recover prices from an
+  // older cache. Its model rows no longer carry the original model ids.
+  if (!usage.estimateOnly) return []
+  return Object.entries(usage.models ?? {}).map(([row, m]) => ({
+    model: null, row, cost: m.cost, source: 'estimated',
+  }))
+}
+
+// Price metadata must describe the same rows as the reconciled total. The
+// live parse alone can be missing either the bill or the usage behind it.
+export function platformPeriodPrices(days: DailyEntry[]) {
+  const prices: { account: string; row: string; costUSD: number; costBasis: 'estimated' | 'recorded' }[] = []
+  for (const day of days) {
+    const slice = day.providers['openai-platform']
+    if (!slice) continue
+    for (const [account, share] of platformShares(slice)) {
+      const costs = share.platformPrices ? platformRowCosts(share.platformPrices)
+        : Object.entries(share.models ?? {}).map(([row, m]) => ({ row, cost: m.cost, estimated: !!share.estimateOnly }))
+      for (const { row, cost, estimated } of costs) {
+        prices.push({ account, row, costUSD: cost, costBasis: estimated ? 'estimated' : 'recorded' })
+      }
+    }
+  }
+  return prices
+}
+
+function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice): AccountDaySlice {
+  const [usage, bill] = current.estimateOnly ? [current, prior] : [prior, current]
+  const merged = { ...usage, cost: bill.cost, platformAliases: current.platformAliases }
+  delete merged.estimateOnly
+  delete merged.platformPrices
+  // Only rejoin a bill with known coverage. Older bills without the
+  // original lines still conservatively cover all Usage.
+  let charges = bill.models
+  const confirmed = bill.platformPrices?.filter(p => p.source !== 'estimated')
+  if (confirmed?.length) {
+    // Either side can predate a savings change. Refresh the rule for each
+    // raw id before matching, so the saved breakdown agrees with this bill.
+    // Days with no new evidence keep their original accounting.
+    merged.platformPrices = [...confirmed, ...platformUsagePrices(usage)].map(price => ({
+      ...price,
+      isLocalSavings: price.model && getPricedLocalSavingsBaseline(price.model) ? true : undefined,
+    }))
+    merged.cost = 0
+    charges = {}
+    for (const { row, cost } of platformRowCosts(merged.platformPrices)) {
+      const stats = Object.hasOwn(charges, row) ? charges[row]! : emptyModelStats()
+      stats.cost += cost
+      setOwn(charges, row, stats)
+      merged.cost += cost
+    }
+  }
+  // An older Usage snapshot can also contain superseded cost-only rows.
+  // A row with no counters survives only if the chosen bill includes it.
+  const usageModels = Object.fromEntries(Object.entries(usage.models ?? {}).filter(([, m]) =>
+    m.calls > 0 || TOKEN_KEYS.some(k => m[k] > 0)))
+  merged.models = withBilledCosts(usageModels, charges, emptyModelStats())
+  creditCarriedRemainder(merged, merged.models)
+  merged.categories = withBilledCosts(usage.categories, bill.categories, {
+    turns: 0, cost: 0, savingsUSD: 0, editTurns: 0, oneShotTurns: 0,
+  })
+  // All Platform rows for a key share one activity.
+  const categories = Object.values(merged.categories)
+  if (categories.length === 1) categories[0]!.cost = merged.cost
+  // Each key has one project. Its label can change when a key is added
+  // or another key starts representing the same organization.
+  const projects = Object.entries(current.projects ?? {})
+  if (projects.length === 1) {
+    const [name, project] = projects[0]!
+    merged.projects = { [name]: { ...project, cost: merged.cost, calls: usage.calls, sessions: usage.sessions, savingsUSD: usage.savingsUSD } }
+  } else {
+    merged.projects = withBilledCosts(usage.projects, bill.projects, { calls: 0, cost: 0, savingsUSD: 0, sessions: 0 })
+  }
+  return merged
+}
+
+/// Platform bills can include storage or tool charges with no requests. A
+/// request count can establish coverage only within one key, never across
+/// keys. A complete key can be repriced in either direction while another
+/// key is unavailable. Rebuild from one contribution per key.
+export function reconcilePlatformSlice(cached: ProviderDaySlice, fresh: ProviderDaySlice): ProviderDaySlice {
+  const whole = fresh.calls >= cached.calls ? fresh : cached
+  if (!cached.accounts || !fresh.accounts || fresh === cached) return whole
+  const previous = platformShares(cached)
+  const selected = platformShares(fresh)
+  // A suppressed alias is covered by the responding key, not an unavailable
+  // account. Compare against the richest usage for that org exactly once.
+  let rekeyed = false
+  for (const [key, current] of selected) {
+    for (const alias of current.platformAliases ?? []) {
+      const other = previous.get(alias)
+      if (!other || selected.has(alias)) continue
+      const prior = previous.get(key)
+      if (!prior || other.calls > prior.calls) previous.set(key, other)
+      previous.delete(alias)
+      rekeyed = true
+    }
+  }
+  // When one key takes another's place (including a different key serving
+  // the same org), the cache has no org identity to prove they are distinct.
+  // Never stack two sets of bills with conflicting attribution.
+  const missing = [...previous.keys()].some(key => !selected.has(key))
+  if (missing && [...selected.keys()].some(key => !previous.has(key))) return whole
+  let retained = 0
+  let repriced = false
+  for (const [key, prior] of previous) {
+    const current = selected.get(key)
+    // Either endpoint can fail independently. More requests improve Usage
+    // coverage, but only a successful Costs read can replace a bill.
+    const costsOnly = current?.platformCostsOnly && !current.estimateOnly && current.calls === 0
+      && (prior.calls > 0 || TOKEN_KEYS.some(k => prior[k] > 0))
+    const lostBill = current?.estimateOnly && !prior.estimateOnly
+    // Tokens can change at the same request count on a still-unbilled model.
+    const refreshUsage = lostBill && (current.calls > prior.calls
+      || (current.calls === prior.calls && prior.platformPrices !== undefined))
+    if (costsOnly || refreshUsage) {
+      selected.set(key, platformBillWithUsage(prior, current))
+      repriced = true
+      continue
+    }
+    if (current && !lostBill && current.calls >= prior.calls) continue
+    selected.set(key, current?.platformAliases ? { ...prior, platformAliases: current.platformAliases } : prior)
+    retained++
+  }
+  if (!retained && !repriced) return fresh
+  if (retained === selected.size && !rekeyed) return cached
+
+  const accounts = Object.fromEntries(selected)
+  const merged: ProviderDaySlice = { ...emptyAccountDaySlice(), accounts }
+  for (const [key, share] of selected) {
+    addSliceInto(merged, share)
+    // Keep a single key's breakdown only on the provider, as on a fresh day.
+    if (selected.size === 1) {
+      const { models, categories, projects, ...totals } = share
+      accounts[key] = totals
+    }
+  }
+  // An older split may name the missing key but have no model attribution.
+  creditCarriedRemainder(merged, merged.models ??= {})
+  return merged
 }
 
 /// Index `freshUnderOldTz` (the same parse re-aggregated under the cache's OLD
@@ -1811,7 +2106,7 @@ export function mergeDayEntries(
     for (const [provider, slice] of Object.entries(day.providers)) {
       // Sessions-only slices (a session whose calls all landed on another
       // day) still carry a real session count — worth preserving.
-      if (!hasSliceData(slice) && !(slice.sessions ?? 0)) continue
+      if (!hasSliceData(slice, provider) && !(slice.sessions ?? 0)) continue
       const existingSlice = Object.hasOwn(existing.providers, provider) ? existing.providers[provider] : undefined
       let toAdd = slice
       let residual = false
@@ -1828,11 +2123,17 @@ export function mergeDayEntries(
           residual = true
         }
       }
-      if (existingSlice && hasSliceData(existingSlice) && !residual) {
-        const keepBaseline = guardPartialSurvival === 'prefer-richer'
-          ? baselineExplainsMore(slice, existingSlice)
-          : isPartialSurvival(day.date, slice, existingSlice, settleCutoff)
-        if (!guardPartialSurvival || pendingRederive?.has(provider) || !keepBaseline) continue
+      if (existingSlice && hasSliceData(existingSlice, provider) && !residual) {
+        if (!guardPartialSurvival || pendingRederive?.has(provider)) continue
+        if (provider === 'openai-platform') {
+          toAdd = reconcilePlatformSlice(slice, existingSlice)
+          if (toAdd === existingSlice) continue
+        } else {
+          const keepBaseline = guardPartialSurvival === 'prefer-richer'
+            ? baselineExplainsMore(slice, existingSlice)
+            : isPartialSurvival(day.date, slice, existingSlice, settleCutoff)
+          if (!keepBaseline) continue
+        }
         // The baseline holds more evidence than the sources can still produce:
         // swap the fresh slice back out for it (inverse of addSliceIntoDay, so
         // the day's totals and nested maps stay reconciled with its slices).
@@ -1869,6 +2170,16 @@ export async function invalidateProviderDays(providers: readonly string[], start
     const lastComputedDate = c.lastComputedDate !== null && c.lastComputedDate > before ? before : c.lastComputedDate
     await saveDailyCache({ ...c, days: c.days.filter(hasPositiveDayContent), lastComputedDate })
   })
+}
+
+/// `day` with `provider`'s slice swapped for `slice` (added where it had none):
+/// every day-level rollup moves by the difference, every other slice and
+/// field stays as it was. The input is not modified.
+export function withProviderSlice(day: DailyEntry, provider: string, slice: ProviderDaySlice): DailyEntry {
+  const copy = structuredClone(day)
+  if (Object.hasOwn(copy.providers, provider)) subtractSliceFromDay(copy, provider, copy.providers[provider]!)
+  addSliceIntoDay(copy, provider, slice)
+  return copy
 }
 
 export function getDaysInRange(cache: DailyCache, start: string, end: string): DailyEntry[] {
@@ -1983,7 +2294,7 @@ async function rederivedDays(
     for (const d of freshDays) {
       for (const [provider, slice] of Object.entries(d.providers)) {
         const seen = earliestFresh.get(provider)
-        if (pendingRederive.has(provider) && hasSliceData(slice) && (seen === undefined || d.date < seen)) earliestFresh.set(provider, d.date)
+        if (pendingRederive.has(provider) && hasSliceData(slice, provider) && (seen === undefined || d.date < seen)) earliestFresh.set(provider, d.date)
       }
     }
     carriedBaseline = carriedBaseline.flatMap(day => {
@@ -2014,7 +2325,7 @@ function tzChangeStep(
   for (const day of carriedBaseline) {
     for (const [provider, slice] of Object.entries(day.providers)) {
       const explained = freshUnderOldTz.get(day.date)?.get(provider)
-      if (explained && hasSliceData(explained)) subtractSliceFromDay(day, provider, slice)
+      if (explained && hasSliceData(explained, provider)) subtractSliceFromDay(day, provider, slice)
     }
   }
   return { carriedBaseline: carriedBaseline.filter(hasPositiveDayContent), tzSubtraction: undefined }

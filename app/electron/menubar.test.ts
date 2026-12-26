@@ -1182,6 +1182,21 @@ describe('MenubarCompanion', () => {
       })
     })
 
+    it.each([
+      ['openai-platform', 'openai-platform:business'],
+      ['grok', 'grok:p1'],
+      ['grok', 'grok:login:cli'],
+    ])('keeps the saved %s ring %s when another provider changes', async (provider, preferred) => {
+      const companion = running()
+      mkdirSync(join(home, '.config', 'codeburn'), { recursive: true })
+      writeFileSync(dockPrefsPath(home), JSON.stringify({ providers: ['claude', provider, 'codex'], preferred }))
+
+      const prefs = await companion.setTrayDockPref({ providers: ['claude', provider] })
+
+      expect(prefs.dock.preferred).toBe(preferred)
+      expect(readTrayFile('dock', home)).toMatchObject({ providers: ['claude', provider], preferred })
+    })
+
     it('moves the resting provider when it leaves the set', async () => {
       const companion = running()
       mkdirSync(join(home, '.config', 'codeburn'), { recursive: true })

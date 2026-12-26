@@ -6,7 +6,7 @@ import { formatCompactCurrency, formatTokens, plural } from '../lib/currency'
 import { relativeFuture } from '../lib/dates'
 import type { PlanProjection, PlanUsage } from '../lib/plan'
 import { projectQuotaWindow, projectWindow, earliestReset } from '../lib/plan'
-import { displayLabel, refreshQuota, summaryFor, tabSummaries, type QuotaState, type QuotaSummary, type QuotaWindow } from '../lib/quota'
+import { displayLabel, refreshQuota, summaryFor, summaryForAccount, tabSummaries, type QuotaState, type QuotaSummary, type QuotaWindow } from '../lib/quota'
 import { ALL_PROVIDER, type Provider } from './AgentTabStrip'
 import { BulbIcon, ChevronRight, KeySlashIcon, PersonDashedIcon, WarningIcon, ArrowUpRight } from './Icons'
 
@@ -33,6 +33,8 @@ type Props = {
   payload: MenubarPayload | null
   currency: CurrencyState
   provider: Provider
+  /// One login or key of `provider`, whose own limit is the plan to show.
+  account?: string | null
   quota: QuotaState
   onOpenTerminal: (args: string[]) => void
   onConnectClaude: () => void
@@ -42,15 +44,19 @@ type Props = {
 /// on the mac, so the pill is hidden there. Claude always qualifies even before the quota
 /// store has answered: its tier and prior-cycle baseline come from the credential file, not
 /// from the CLI's quota answer.
-export function planTarget(quota: QuotaState, provider: Provider): QuotaSummary[] | 'claude' | null {
+export function planTarget(quota: QuotaState, provider: Provider, account: string | null = null): QuotaSummary[] | 'claude' | null {
   if (provider === ALL_PROVIDER) return null
+  if (account) {
+    const summary = summaryForAccount(quota, provider, account)
+    return summary ? [summary] : null
+  }
   const summaries = tabSummaries(quota, provider)
   if (summaries.length > 0) return summaries
   return provider === 'claude' ? 'claude' : null
 }
 
-export function PlanInsight({ payload, currency, provider, quota, onOpenTerminal, onConnectClaude }: Props) {
-  const target = planTarget(quota, provider)
+export function PlanInsight({ payload, currency, provider, account = null, quota, onOpenTerminal, onConnectClaude }: Props) {
+  const target = planTarget(quota, provider, account)
   if (target === null) return null
   if (target === 'claude' || provider === 'claude') {
     return (

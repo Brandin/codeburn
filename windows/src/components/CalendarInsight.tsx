@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { DailyEntry } from '../lib/payload'
 import type { CurrencyState } from '../lib/currency'
-import { formatCompactCurrency, formatCurrency, formatTokens } from '../lib/currency'
+import { formatCompactCurrency, formatCurrency, formatTokens, plural } from '../lib/currency'
 import { addDays, formatDateKey, monthDay, prettyDate, startOfDay } from '../lib/dates'
 
 /// Port of ContributionHeatmapInsight in mac/.../Views/HeatmapSection.swift: a GitHub-style
@@ -93,7 +93,8 @@ type Stats = {
 export function computeStats(weeks: Week[]): Stats {
   const days = weeks.flatMap(w => w.days).filter(d => !d.isFuture)
   const active = days.filter(d => d.cost > 0)
-  const total = active.reduce((s, d) => s + d.cost, 0)
+  // Credits reduce net spend without counting as days of activity.
+  const activeTotal = active.reduce((s, d) => s + d.cost, 0)
   const peak = active.reduce<Day | null>((best, d) => (best && best.cost >= d.cost ? best : d), null)
   let streak = 0
   for (let i = days.length - 1; i >= 0; i--) {
@@ -101,9 +102,9 @@ export function computeStats(weeks: Week[]): Stats {
     streak++
   }
   return {
-    total,
+    total: days.reduce((sum, day) => sum + day.cost, 0),
     activeDays: active.length,
-    avgActive: active.length === 0 ? 0 : total / active.length,
+    avgActive: active.length === 0 ? 0 : activeTotal / active.length,
     peak,
     streak,
   }
@@ -140,7 +141,7 @@ export function CalendarInsight({ days, currency }: { days: DailyEntry[]; curren
           <div className="insight-sublabel">Daily activity</div>
           <div className="insight-hero">{formatCurrency(stats.total, currency)}</div>
         </div>
-        <div className="heat-active">{stats.activeDays} active days</div>
+        <div className="heat-active">{plural(stats.activeDays, 'active day')}</div>
       </div>
 
       <div className="heat-body">
@@ -217,12 +218,12 @@ function cellClass(day: Day, isHovered: boolean): string {
 function detailValue(day: Day | null, currency: CurrencyState): string {
   if (!day) return 'Hover a day'
   if (day.isFuture) return 'Future day'
-  if (day.cost <= 0 && day.calls === 0) return 'No tracked usage'
+  if (day.cost === 0 && day.calls === 0) return 'No tracked usage'
   return formatCompactCurrency(day.cost, currency)
 }
 
 function helpText(day: Day, currency: CurrencyState): string {
   if (day.isFuture) return `${prettyDate(day.date)}: future day`
-  if (day.cost <= 0 && day.calls === 0) return `${prettyDate(day.date)}: no tracked usage`
+  if (day.cost === 0 && day.calls === 0) return `${prettyDate(day.date)}: no tracked usage`
   return `${prettyDate(day.date)}: ${formatCompactCurrency(day.cost, currency)}, ${day.calls} calls, ${formatTokens(day.tokens)} tokens`
 }

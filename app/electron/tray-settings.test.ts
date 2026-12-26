@@ -193,6 +193,9 @@ describe('sanitizeDockPatch', () => {
   it('refuses anything that is not a provider id, and the rail placement', () => {
     expect(sanitizeDockPatch({ placement: { docked: 'left' } })).toEqual({})
     expect(sanitizeDockPatch({ preferred: '../../etc' })).toEqual({ preferred: null })
+    expect(sanitizeDockPatch({ preferred: 'grok:login:cli' })).toEqual({ preferred: null })
+    expect(sanitizeDockPatch({ providers: ['grok', 'grok:p1'] }))
+      .toEqual({ providers: ['grok'], manualSelection: true })
     expect(sanitizeDockPatch({ providers: ['claude', 'Bad Id', 42] }))
       .toEqual({ providers: ['claude'], manualSelection: true })
     // An unknown profiles mode is repaired to the default rather than written where the tray
@@ -225,7 +228,10 @@ describe('a patch that is not an object at all', () => {
 describe('the rail always has something to show', () => {
   it('moves the resting provider when it leaves the set', () => {
     expect(normalizedPreferred('claude', ['claude', 'codex'])).toBe('claude')
+    expect(normalizedPreferred('grok', ['claude', 'grok'])).toBe('grok')
     expect(normalizedPreferred('gemini', ['claude', 'codex'])).toBe('claude')
+    expect(normalizedPreferred('grok:p1', ['claude', 'grokbot'])).toBe('claude')
+    expect(normalizedPreferred('openai-platform:business', [])).toBeNull()
     expect(normalizedPreferred('claude', [])).toBeNull()
   })
 

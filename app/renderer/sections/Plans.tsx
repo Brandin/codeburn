@@ -3,6 +3,7 @@ import { useRef, useState } from 'react'
 import { CliErrorPanel } from '../components/CliErrorPanel'
 import { ConnectAffordance } from '../components/ConnectAffordance'
 import { Panel } from '../components/Panel'
+import { ProviderAccountGlyph } from '../components/ProviderAccountGlyph'
 import { ProviderLogo, hasProviderLogo } from '../components/ProviderLogo'
 import { SectionSkeleton } from '../components/Skeleton'
 import type { Section } from '../components/Sidebar'
@@ -11,11 +12,13 @@ import { BarNav } from '../components/TopBar'
 import { usePolled } from '../hooks/usePolled'
 import { localeTag, t } from '../i18n'
 import { formatConverted, formatResetTime } from '../lib/format'
+import { accountBadges } from '../lib/accountBadge'
 import { codeburn } from '../lib/ipc'
 import { motionClass } from '../lib/motion'
+import { entryDay, PLATFORM_BILLING_URL, platformUsd, ringLabel, ringUsedPct } from '../lib/openaiPlatform'
 import { PROVIDER_NAMES, PROVIDER_OWNERS, readDisabledProviders } from '../lib/providers'
 import { reportMemoKey } from '../lib/reportMemoKey'
-import type { JsonPlanSummary, Period, PlanId, PlanProvider, QuotaProvider, QuotaWindow, StatusJson } from '../lib/types'
+import type { JsonPlanSummary, Period, PlanId, PlanProvider, PlatformAccountReport, QuotaProvider, QuotaWindow, StatusJson } from '../lib/types'
 import type { SettingsPane } from './Settings'
 
 const PROVIDER_ORDER: PlanProvider[] = ['all', 'claude', 'codex', 'cursor', 'grok', 'antigravity']
@@ -99,13 +102,19 @@ function isWaiting(quota: QuotaProvider): boolean {
   return (quota.connection === 'transientFailure' || quota.connection === 'stale') && !quota.rateLimited
 }
 
+// The Platform row summarizes only the first key. Each returned card has
+// its own result, even if the first key timed out or every key failed.
+function hasReading(quota: QuotaProvider): boolean {
+  return quota.connection === 'connected' || (quota.provider === 'openai-platform' && !!quota.platformAccounts?.length)
+}
+
 export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['provider'], QuotaKnown>, now: number): QuotaProvider[] {
   const out: QuotaProvider[] = []
   const seen = new Set<QuotaProvider['provider']>()
   for (const provider of raw) {
     seen.add(provider.provider)
     const prev = known.get(provider.provider)
-    if (provider.connection === 'connected') {
+    if (hasReading(provider)) {
       known.set(provider.provider, { last: provider, strikes: 0 })
       out.push(provider)
       continue
@@ -124,7 +133,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
       // A provider that has already shown real numbers keeps them through a
       // transient miss (e.g. a manual Refresh where the serve was busy bringing
       // another provider online): never blank connected bars back to "Waiting…".
-      if (prev?.last.connection === 'connected') {
+      if (prev && hasReading(prev.last)) {
         known.set(provider.provider, { last: prev.last, strikes: 0 })
         out.push(prev.last)
         continue
@@ -198,14 +207,16 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
       </div>
       <div className={motionClass('body', 'section-fade')}>
         {budgetReport.data && budgetReport.error && <StaleBanner error={budgetReport.error} />}
-        {renderQuota(stableQuota, quota.error, reconnect)}
+        {renderQuota(stableQuota, quota.error, reconnect, onNavigate)}
         {renderBudgetPlans(budgetReport.data, budgetReport.error, manualPlans)}
       </div>
     </>
   )
 }
 
-function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof usePolled<QuotaProvider[]>>['error'], onReconnect: () => void) {
+type Navigate = (section: Section, pane?: SettingsPane) => void
+
+function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof usePolled<QuotaProvider[]>>['error'], onReconnect: () => void, onNavigate?: Navigate) {
   if (!data) {
     if (error) {
       return (
@@ -227,7 +238,9 @@ function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof useP
 
   return (
     <div className="plans-grid">
-      {data.map(provider => <QuotaPanel key={provider.provider} quota={provider} onReconnect={onReconnect} />)}
+      {data.map(provider => provider.provider === 'openai-platform' && provider.platformAccounts?.length
+        ? <PlatformPanels key={provider.provider} accounts={provider.platformAccounts} onNavigate={onNavigate} />
+        : <QuotaPanel key={provider.provider} quota={provider} onReconnect={onReconnect} />)}
     </div>
   )
 }
@@ -286,8 +299,7 @@ const CONNECTION_LABEL_KEYS: Record<QuotaProvider['connection'], string> = {
   terminalFailure: 'plans.quota.status.error',
 }
 
-function ConnectionIndicator({ connection }: { connection: QuotaProvider['connection'] }) {
-  const label = t(CONNECTION_LABEL_KEYS[connection])
+function ConnectionIndicator({ connection, label = t(CONNECTION_LABEL_KEYS[connection]) }: { connection: QuotaProvider['connection']; label?: string }) {
   return <span className={`quota-connection quota-connection-${connection}`}><i />{label}</span>
 }
 
@@ -334,20 +346,112 @@ function QuotaContent({ quota, onReconnect }: { quota: QuotaProvider; onReconnec
   )
 }
 
-function QuotaMeter({ window }: { window: QuotaWindow }) {
+/** `estimate` caps the colour at a warning and marks the figure ≈: a ring drawn
+ *  from the user's own balance entry is a guess, and a guess never reads as
+ *  exhausted. Its caller also holds the fill short of full (ringUsedPct). */
+function QuotaMeter({ window, estimate = false }: { window: QuotaWindow; estimate?: boolean }) {
   const percent = Math.round(window.percent * 100)
-  const severity = window.percent >= 0.9 ? 'bad' : window.percent >= 0.7 ? 'warn' : 'accent'
+  const severity = window.percent >= 0.9 && !estimate ? 'bad' : window.percent >= 0.7 ? 'warn' : 'accent'
   const reset = formatResetTime(window.resetsAt)
   return (
     <div className="quota-window">
       <div className="quota-window-labels">
         <span>{window.label}</span>
-        <span>{reset ? t('plans.quota.usedWithReset', { percent, reset }) : t('plans.quota.used', { percent })}</span>
+        <span>{estimate ? t('platform.ring.usedEstimate', { percent }) : reset ? t('plans.quota.usedWithReset', { percent, reset }) : t('plans.quota.used', { percent })}</span>
       </div>
       <div className="track" data-testid={`quota-track-${window.label}`}>
         <i className={severity} style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} />
       </div>
     </div>
+  )
+}
+
+// One card per OpenAI Platform key, each glyph lettered like its account rows.
+function PlatformPanels({ accounts, onNavigate }: { accounts: PlatformAccountReport[]; onNavigate?: Navigate }) {
+  const badges = accountBadges(accounts)
+  return <>{accounts.map(account => <PlatformAccountPanel key={account.id} account={account} badge={badges[account.id]!} onNavigate={onNavigate} />)}</>
+}
+
+const PLATFORM_CONNECTION: Record<PlatformAccountReport['connection'], { connection: QuotaProvider['connection']; label: string }> = {
+  connected: { connection: 'connected', label: 'plans.quota.status.connected' },
+  accessDenied: { connection: 'accessDenied', label: 'platform.status.accessDenied' },
+  unreachable: { connection: 'transientFailure', label: 'platform.status.unreachable' },
+}
+
+function PlatformAccountPanel({ account, badge, onNavigate }: { account: PlatformAccountReport; badge: string; onNavigate?: Navigate }) {
+  const state = PLATFORM_CONNECTION[account.connection]
+  return (
+    <Panel
+      className="quota-card platform-card"
+      title={<span className="quota-title"><ProviderAccountGlyph provider="openai-platform" badge={badge} />{PROVIDER_NAMES['openai-platform']}<small>{account.label}</small></span>}
+      right={<ConnectionIndicator connection={state.connection} label={t(state.label)} />}
+    >
+      <CardEmboss provider="openai-platform" />
+      <PlatformAccountContent account={account} onNavigate={onNavigate} />
+    </Panel>
+  )
+}
+
+function PlatformAccountContent({ account, onNavigate }: { account: PlatformAccountReport; onNavigate?: Navigate }) {
+  const openSettings = () => onNavigate?.('settings', 'openai-platform')
+  // The CLI only ever names OpenAI's own billing page; anything else is not opened.
+  const billingUrl = account.billingUrl.startsWith('https://platform.openai.com/') ? account.billingUrl : PLATFORM_BILLING_URL
+  const billing = <button type="button" className="set-text-button" onClick={() => { void codeburn.openExternal(billingUrl) }}>{t('platform.action.billing')}</button>
+
+  if (account.connection === 'accessDenied') {
+    return (
+      <div className="quota-connect">
+        <span className="quota-connection-note quota-terminal">{t('platform.accessDenied')}</span>
+        <span className="platform-actions">
+          <button type="button" className="btnp btnp-primary" onClick={openSettings}>{t('platform.action.settings')}</button>
+          {billing}
+        </span>
+      </div>
+    )
+  }
+  if (account.connection === 'unreachable') {
+    return (
+      <>
+        <p className="quota-connection-note">{account.error ? t('platform.unreachableWith', { error: account.error }) : t('platform.unreachable')}</p>
+        {account.notes?.length ? <div className="quota-footer">{account.notes.map((note, index) => <span key={`${note}-${index}`}>{note}</span>)}</div> : null}
+        <div className="platform-actions">{billing}</div>
+      </>
+    )
+  }
+
+  const ring = account.windows[0]
+  const usedPct = ringUsedPct(account)
+  const { spend, limit, credits } = account
+  // Older CLIs and stored snapshots only carry the failure in the notes.
+  const limitUnread = account.limitUnread || account.notes?.some(note =>
+    /^(?:This key cannot|Could not) read the organization's spend limit\b/.test(note))
+  return (
+    <>
+      {ring && usedPct !== null ? (
+        <div className="quota-windows">
+          <QuotaMeter window={{ label: ringLabel(ring.label), percent: usedPct / 100, resetsAt: ring.resetsAt ?? null }} estimate={account.ringKind === 'credits-estimate'} />
+        </div>
+      ) : null}
+      <div className="quota-footer platform-lines">
+        {limit && spend ? <span>{t('platform.limit.line', { spent: platformUsd(spend.monthToDateUsd), limit: platformUsd(limit.thresholdUsd) })}</span> : null}
+        {credits ? (
+          <>
+            <span className="platform-credits">{t('platform.credits.left', { remaining: platformUsd(credits.remainingUsd), anchor: platformUsd(credits.anchorUsd) })}</span>
+            <span>{t('platform.credits.basis', { date: entryDay(credits.asOf), spent: platformUsd(credits.spentSinceUsd) })}</span>
+            {credits.expiresAt ? <span>{t('platform.credits.expires', { date: entryDay(credits.expiresAt) })}</span> : null}
+            <span>{t('platform.credits.estimate')}</span>
+          </>
+        ) : null}
+        <span>{spend ? t('platform.spend.line', { month: platformUsd(spend.monthToDateUsd), today: platformUsd(spend.todayUsd) }) : t('platform.issue.unread')}</span>
+        {limitUnread ? <span className="platform-warn">{t('platform.limit.unread')}</span>
+          : account.available && spend && !limit && !ring && !credits ? <span>{t('platform.noRing')}</span> : null}
+        {spend ? <span>{t('platform.spend.utc')}</span> : null}
+      </div>
+      <div className="platform-actions">
+        {!ring ? <button type="button" className="set-text-button" onClick={openSettings}>{t('platform.action.setBalance')}</button> : null}
+        {billing}
+      </div>
+    </>
   )
 }
 

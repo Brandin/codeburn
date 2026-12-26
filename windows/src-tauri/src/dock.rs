@@ -174,7 +174,7 @@ impl Default for Placement {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -229,6 +229,9 @@ pub struct LayoutRequest {
     pub total_rows: u32,
     pub expanded: bool,
     pub detail: Option<DetailRequest>,
+    /// The page measures the ring's context menu in window-local logical pixels.
+    /// Like the rail and detail, only the painted rectangle should receive clicks.
+    pub menu: Option<Rect>,
     /// The rail draws a caption line under each ring (one ring per Claude config
     /// directory), so every row is taller by the caption metrics. Absent on a page
     /// that predates the field, which reads as a plain uncaptioned rail.
@@ -740,8 +743,14 @@ struct DockState {
     drag: Option<Drag>,
 }
 
-const INITIAL_REQUEST: LayoutRequest =
-    LayoutRequest { rows: 1, total_rows: 1, expanded: false, detail: None, captioned: false };
+const INITIAL_REQUEST: LayoutRequest = LayoutRequest {
+    rows: 1,
+    total_rows: 1,
+    expanded: false,
+    detail: None,
+    menu: None,
+    captioned: false,
+};
 
 static STATE: Mutex<DockState> = Mutex::new(DockState {
     placement: None,
@@ -940,6 +949,7 @@ enum LayoutOutcome {
 fn record_request(state: &mut DockState, request: LayoutRequest) -> LayoutOutcome {
     state.request = request;
     if state.drag.is_some() {
+        state.request.menu = None;
         LayoutOutcome::Deferred(state.frame)
     } else {
         LayoutOutcome::Relayout
@@ -970,6 +980,7 @@ fn settle(app: &AppHandle, window: &tauri::WebviewWindow, placement: Placement, 
         let mut state = lock();
         state.placement = Some(placement);
         state.request.detail = None;
+        state.request.menu = None;
         state.drag = None;
     }
     publish(app, window, Some(from_rail));
@@ -1032,6 +1043,7 @@ pub fn begin_drag(app: &AppHandle, anchor: (i32, i32)) {
         last: None,
     });
     state.request.detail = None;
+    state.request.menu = None;
     drop(state);
     // Recorded the same way the tick does it, so a call that fails here leaves the state unknown
     // and the next tick asks again rather than trusting a window that never took the change.
@@ -1218,8 +1230,44 @@ fn pointer_tick(app: &AppHandle, window: &tauri::WebviewWindow) -> u64 {
 
     let scale = state.scale;
     let cursor = ((cx as f64 / scale).round() as i32, (cy as f64 / scale).round() as i32);
+    let update = update_pointer(&mut state, &frame, cursor, primary_button_down());
+    let needs_call = ignore_needs_call(state.ignoring, update.ignore);
+    // An open menu needs to catch a short press even far outside the dock. The
+    // desktop still receives that press through the transparent window.
+    let engaged = !update.ignore || state.request.menu.is_some();
+    // Measured against the window rather than the rail: the window is the whole region the
+    // dock can paint into, bubble included, so a pointer outside it cannot be hovering
+    // anything and one just inside it is about to be.
+    let distance = distance_to(&frame.window, cursor.0, cursor.1);
+    drop(state);
+
+    if needs_call {
+        let ok = window.set_ignore_cursor_events(update.ignore).is_ok();
+        lock().ignoring = ignore_after_call(update.ignore, ok);
+    }
+    if let Some(pointer) = update.changed {
+        let _ = app.emit_to(DOCK_LABEL, "codeburn://dock-pointer", pointer);
+    }
+    if update.dismiss_menu {
+        let _ = app.emit_to(DOCK_LABEL, "codeburn://dock-menu-dismiss", ());
+    }
+    poll_interval_ms(distance, engaged)
+}
+
+struct PointerUpdate {
+    changed: Option<Pointer>,
+    ignore: bool,
+    dismiss_menu: bool,
+}
+
+fn update_pointer(state: &mut DockState, frame: &DockFrame, cursor: (i32, i32), down: bool) -> PointerUpdate {
+    // The menu can overlap the rail or bubble. A menu item must not hover the
+    // row behind it, even when part of that item lies over a transparent gap.
+    let menu_hovered = state.request.menu.is_some_and(|menu| {
+        menu.contains(cursor.0 - frame.window.x, cursor.1 - frame.window.y)
+    });
     let rail = frame.rail.offset(frame.window.x, frame.window.y);
-    let rail_hovered = rail.contains(cursor.0, cursor.1);
+    let rail_hovered = !menu_hovered && rail.contains(cursor.0, cursor.1);
     let metrics = state.metrics;
     let row = rail_hovered.then(|| {
         let along = if frame.vertical { cursor.1 } else { cursor.0 } - frame.rows_start;
@@ -1230,36 +1278,23 @@ fn pointer_tick(app: &AppHandle, window: &tauri::WebviewWindow) -> u64 {
         let slot = along / period;
         (slot < frame.rows as i32 && along - slot * period < frame.row_extent).then_some(slot as u32)
     }).flatten();
-    let detail_hovered = frame
-        .detail
-        .map(|d| Rect { x: d.x, y: d.y, w: d.w, h: d.h }.offset(frame.window.x, frame.window.y).contains(cursor.0, cursor.1))
-        .unwrap_or(false);
+    let detail_hovered = !menu_hovered && frame.detail.is_some_and(|d| {
+        Rect { x: d.x, y: d.y, w: d.w, h: d.h }
+            .contains(cursor.0 - frame.window.x, cursor.1 - frame.window.y)
+    });
     let pointer = Pointer { rail_hovered, row, detail_hovered };
-    let pointer_changed = pointer != state.pointer;
+    let changed = (pointer != state.pointer).then_some(pointer);
     state.pointer = pointer;
     // A press that began on the rail keeps the window's input while the button is held, so
     // the page sees the moves that decide whether it became a drag. A press that began
     // anywhere else on the desktop is none of this window's business.
-    let on_dock = rail_hovered || detail_hovered;
-    let press = press_state(state.press, primary_button_down(), on_dock);
-    state.press = press;
-    let engaged = on_dock || press == Some(true);
-    let ignore = !engaged;
-    let needs_call = ignore_needs_call(state.ignoring, ignore);
-    // Measured against the window rather than the rail: the window is the whole region the
-    // dock can paint into, bubble included, so a pointer outside it cannot be hovering
-    // anything and one just inside it is about to be.
-    let distance = distance_to(&frame.window, cursor.0, cursor.1);
-    drop(state);
-
-    if needs_call {
-        let ok = window.set_ignore_cursor_events(ignore).is_ok();
-        lock().ignoring = ignore_after_call(ignore, ok);
-    }
-    if pointer_changed {
-        let _ = app.emit_to(DOCK_LABEL, "codeburn://dock-pointer", pointer);
-    }
-    poll_interval_ms(distance, engaged)
+    let on_dock = rail_hovered || detail_hovered || menu_hovered;
+    // DOM pointerdown closes the menu over the dock. Only a new press in a
+    // click-through area needs a native dismissal.
+    let dismiss_menu = state.request.menu.is_some() && state.press.is_none() && down && !on_dock;
+    state.press = press_state(state.press, down, on_dock);
+    let ignore = !on_dock && state.press != Some(true);
+    PointerUpdate { changed, ignore, dismiss_menu }
 }
 
 /// A fingerprint of the desktop: how many displays there are, how large the virtual screen is,
@@ -1370,7 +1405,7 @@ fn spawn_pointer_tracking(app: AppHandle) {
 /// native window still fits the rail. Always drop the old frame and drag state so relayout
 /// can position the window again, even when the new frame has the same dimensions.
 fn reset_for_show(state: &mut DockState, metrics: Metrics, created: bool) {
-    let request = if created { INITIAL_REQUEST } else { state.request };
+    let request = if created { INITIAL_REQUEST } else { LayoutRequest { menu: None, ..state.request } };
     *state = DockState { metrics, request, scale: 1.0, ..DockState::default() };
 }
 
@@ -1529,6 +1564,7 @@ pub fn hide(app: &AppHandle) {
     let Some(window) = app.get_webview_window(DOCK_LABEL) else {
         return;
     };
+    lock().request.menu = None;
     let generation = next_generation();
     #[cfg(debug_assertions)]
     {
@@ -1630,7 +1666,7 @@ mod tests {
     }
 
     fn request(rows: u32, expanded: bool, detail: Option<DetailRequest>) -> LayoutRequest {
-        LayoutRequest { rows, total_rows: rows, expanded, detail, captioned: false }
+        LayoutRequest { rows, total_rows: rows, expanded, detail, ..INITIAL_REQUEST }
     }
 
     fn rail_on_screen(frame: &DockFrame) -> Rect {
@@ -1689,7 +1725,7 @@ mod tests {
         let captioned = layout(
             AREA,
             &Placement::default(),
-            &LayoutRequest { rows: 2, total_rows: 2, expanded: true, detail: None, captioned: true },
+            &LayoutRequest { captioned: true, ..request(2, true, None) },
             &full,
         );
         // 84 + 4 gap + 13 line = 101 per row against the plain 84; two rows, one spacing.
@@ -1701,7 +1737,7 @@ mod tests {
         let resting = layout(
             AREA,
             &Placement::default(),
-            &LayoutRequest { rows: 1, total_rows: 1, expanded: false, detail: None, captioned: true },
+            &LayoutRequest { captioned: true, ..INITIAL_REQUEST },
             &full,
         );
         assert_eq!(resting.row_extent, 101);
@@ -1724,13 +1760,13 @@ mod tests {
         let rest = layout(
             AREA,
             &Placement::default(),
-            &LayoutRequest { rows: 1, total_rows: 3, expanded: false, detail: None, captioned: false },
+            &LayoutRequest { total_rows: 3, ..INITIAL_REQUEST },
             &m,
         );
         let expanded = layout(
             AREA,
             &Placement::default(),
-            &LayoutRequest { rows: 3, total_rows: 3, expanded: true, detail: Some(DetailRequest { row: 0, height: 200 }), captioned: false },
+            &request(3, true, Some(DetailRequest { row: 0, height: 200 })),
             &m,
         );
         assert_eq!(rest.window, expanded.window);
@@ -1803,7 +1839,7 @@ mod tests {
             let frame = layout(
                 AREA,
                 &placement,
-                &LayoutRequest { rows: 1, total_rows: 1, expanded, detail: None, captioned: false },
+                &LayoutRequest { expanded, ..INITIAL_REQUEST },
                 &m,
             );
             let rail = rail_on_screen(&frame);
@@ -1922,6 +1958,49 @@ mod tests {
     }
 
     #[test]
+    fn the_ring_menu_receives_clicks_without_hovering_the_rail_under_it() {
+        let mut state = DockState { metrics: small(), ..DockState::default() };
+        let frame = layout(AREA, &Placement::default(), &INITIAL_REQUEST, &state.metrics);
+        let rail = rail_on_screen(&frame);
+        let popup = Rect { x: frame.rail.x - 180, y: frame.rail.y, w: 220, h: 196 };
+        let inside = (rail.x - 100, frame.rows_start + 1);
+        let overlap = (rail.x + 1, frame.rows_start + 1);
+        assert!(update_pointer(&mut state, &frame, inside, false).ignore);
+        assert!(!update_pointer(&mut state, &frame, overlap, false).ignore);
+        assert_eq!(state.pointer.row, Some(0));
+
+        state.request.menu = Some(popup);
+        let over = update_pointer(&mut state, &frame, overlap, false);
+        assert_eq!(over.changed, Some(Pointer::default()));
+        assert!(!over.ignore);
+        let click = update_pointer(&mut state, &frame, inside, true);
+        assert!(!click.ignore && !click.dismiss_menu);
+        assert_eq!(state.press, Some(true));
+
+        state.request.menu = None;
+        assert!(update_pointer(&mut state, &frame, inside, false).ignore);
+    }
+
+    #[test]
+    fn an_outside_press_dismisses_the_menu_once_and_passes_through() {
+        let mut state = DockState { metrics: small(), ..DockState::default() };
+        let page: LayoutRequest = serde_json::from_str(
+            r#"{"rows":1,"totalRows":1,"expanded":false,"menu":{"x":8,"y":8,"w":220,"h":196}}"#,
+        ).unwrap();
+        record_request(&mut state, page);
+        let frame = layout(AREA, &Placement::default(), &page, &state.metrics);
+        let outside = (frame.window.x + 7, frame.window.y + 8);
+        let click = update_pointer(&mut state, &frame, outside, true);
+        assert!(click.ignore && click.dismiss_menu);
+        let held = update_pointer(&mut state, &frame, outside, true);
+        assert!(held.ignore && !held.dismiss_menu);
+
+        reset_for_show(&mut state, small(), false);
+        assert!(state.request.menu.is_none());
+        assert!(!update_pointer(&mut state, &frame, outside, true).dismiss_menu);
+    }
+
+    #[test]
     fn only_a_press_that_began_on_the_dock_holds_the_window() {
         // Button up: nothing is held, wherever the pointer happens to be.
         assert_eq!(press_state(None, false, true), None);
@@ -2024,13 +2103,17 @@ mod tests {
         // Mid-drag the window belongs to the pointer, so the page is answered with the frame it
         // is already painting into rather than one computed from where the rail used to live.
         state.drag = Some(Drag { ax: 0.5, ay: 0.5, last: None });
-        let taller = request(4, true, None);
+        let taller = LayoutRequest {
+            menu: Some(Rect { x: 8, y: 8, w: 220, h: 196 }),
+            ..request(4, true, None)
+        };
         assert_eq!(
             record_request(&mut state, taller),
             LayoutOutcome::Deferred(Some(resting))
         );
         // Kept, so the settle after the drop lays out from it.
         assert_eq!((state.request.rows, state.request.total_rows), (4, 4));
+        assert!(state.request.menu.is_none());
 
         state.drag = None;
         assert_eq!(record_request(&mut state, taller), LayoutOutcome::Relayout);

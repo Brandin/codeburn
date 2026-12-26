@@ -56,6 +56,11 @@
 
 .provider-logo { display: inline-flex; object-fit: contain; flex: 0 0 auto; border-radius: 4px; }
 .provider-mono { align-items: center; justify-content: center; background: var(--fill); color: var(--mut); border: 1px solid var(--line); font-size: var(--fs-micro); font-weight: 600; line-height: 1; text-transform: uppercase; }
+/* One login's letter in the glyph's bottom-right corner (ProviderAccountGlyph).
+   Drawn from data-badge so it stays out of the row's text and selection; the
+   ring in the panel colour lifts it off any logo. */
+.provider-glyph { position: relative; display: inline-flex; flex: 0 0 auto; }
+.provider-glyph::after { content: attr(data-badge); position: absolute; right: -4px; bottom: -3px; min-width: 9px; height: 9px; padding: 0 2px; box-sizing: border-box; border-radius: 3px; background: var(--ink); color: var(--panel); box-shadow: 0 0 0 1.5px var(--panel); font-size: 7px; font-weight: 700; line-height: 9px; letter-spacing: 0; text-align: center; pointer-events: none; }
 .pl-dark { display: none; }
 
 @media (prefers-color-scheme: dark) {
@@ -467,6 +472,7 @@ body { overflow: hidden; background: var(--bg); color: var(--ink); }
 .set-status { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-meta); color: var(--mut); font-weight: 520; }
 .set-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mut2); flex: 0 0 auto; }
 .set-dot.ok { background: var(--ok); }
+.set-dot.warn { background: var(--warn); }
 .set-mono { font-family: var(--mono); font-size: var(--fs-meta); color: var(--ink); }
 .set-alias { display: grid; grid-template-columns: 1fr 16px 1fr auto; gap: 10px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line2); }
 .set-alias:first-of-type { border-top: 0; }
@@ -674,6 +680,16 @@ td:first-child { font-size: var(--fs-body); font-weight: var(--fw-medium); }
 .quota-card .pbody > :not(.plan-card-art), .plan-card .pbody > :not(.plan-card-art) { position: relative; z-index: 1; }
 .plan-card-art { position: absolute; right: -12px; bottom: -16px; z-index: 0; pointer-events: none; opacity: .06; filter: grayscale(1); }
 .plan-card-art .provider-logo { width: 132px; height: 132px; border-radius: 0; }
+/* OpenAI Platform: one card per admin key (Plans), and its Settings pane. */
+.quota-title .provider-glyph { align-self: center; }
+.platform-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 10px; }
+.quota-connect .platform-actions { flex-basis: 100%; margin-top: 4px; }
+.platform-lines .platform-credits { color: var(--ink); font-size: var(--fs-body); font-weight: var(--fw-medium); }
+.platform-warn { color: var(--warn); }
+.about-row .tx small.platform-warn { color: var(--warn); }
+.platform-key + .platform-key { border-top: 1px solid var(--line2); }
+.platform-key-form .platform-key-label { flex: 0 1 140px; }
+.platform-date { display: inline-flex; align-items: center; gap: 6px; color: var(--mut); font-size: var(--fs-meta); }
 
 .ov-dashboard { display: grid; width: 100%; gap: 12px; }
 .ov-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--card-shadow); }
@@ -730,10 +746,15 @@ td:first-child { font-size: var(--fs-body); font-weight: var(--fw-medium); }
 .ov-saved-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 7px; margin-top: 5px; padding-top: 9px; border-top: 1px solid var(--line2); color: var(--mut2); font-size: var(--fs-label); }
 .ov-saved-line strong { color: var(--ok); font-family: var(--mono); font-size: var(--fs-subhead); font-weight: var(--fw-kpi); font-variant-numeric: tabular-nums; }
 .ov-saved-line small { color: var(--mut2); font-size: var(--fs-label); }
-.ov-combined-devices { width: 100%; margin-top: 5px; padding-top: 9px; border-top: 1px solid var(--line2); display: flex; flex-direction: column; gap: 3px; }
+/* The account split under a provider-filtered hero reads as the same short list. */
+.ov-combined-devices, .ov-accounts { width: 100%; margin-top: 5px; padding-top: 9px; border-top: 1px solid var(--line2); display: flex; flex-direction: column; gap: 3px; }
 .ov-combined-head { color: var(--mut2); font-size: var(--fs-eyebrow); font-weight: 560; text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 2px; }
 .ov-combined-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: var(--fs-meta); color: var(--mut); }
 .ov-combined-row .ov-combined-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-account-id { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+/* A key the CLI could not read, under the provider-filtered hero. */
+.ov-issues { width: 100%; margin-top: 5px; display: flex; flex-direction: column; gap: 3px; }
+.ov-issue { margin: 0; color: var(--warn); font-size: var(--fs-meta); }
 .ov-combined-row .ov-combined-val { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); }
 .ov-combined-row.err .ov-combined-val { color: var(--warn); font-family: inherit; }
 .ov-hero-split .ov-heatmap-bare { display: flex; flex-direction: column; justify-content: flex-start; gap: var(--sp-3); }

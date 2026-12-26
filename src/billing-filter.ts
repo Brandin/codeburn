@@ -1,5 +1,6 @@
 import { callBillingMode, effectiveRouteId, parseBillingMode, registeredRouteIds } from './models.js'
 import { filterProjectsByCall } from './parser.js'
+import { resolveProviderAccount } from './provider-accounts.js'
 import type { ParsedApiCall, ProjectSummary } from './types.js'
 
 // The call-level half of #1451: `--route` picks the door a call was billed
@@ -25,6 +26,10 @@ export type BillingRouteFilter = {
   route?: string
   /// A value from BILLING_FILTER_VALUES; already validated by the CLI.
   billing?: string
+  /// `--account`: a resolved account id or label (`personal`, `Business`,
+  /// `unattributed`), matched case-insensitively. Resolution reads the loaded
+  /// account resolvers, so the caller awaits prepareProviderAccounts first.
+  account?: string
 }
 
 function callMatches(call: ParsedApiCall, filter: BillingRouteFilter): boolean {
@@ -35,13 +40,18 @@ function callMatches(call: ParsedApiCall, filter: BillingRouteFilter): boolean {
   // An unknown mode answers to neither `metered` nor `subscription`; it is
   // never coerced into one to make a filter produce a row.
   if (filter.billing && callBillingMode(call) !== parseBillingMode(filter.billing)) return false
+  if (filter.account) {
+    const wanted = filter.account.trim().toLowerCase()
+    const account = resolveProviderAccount(call.provider, call.account)
+    if (account.id.toLowerCase() !== wanted && account.label.toLowerCase() !== wanted) return false
+  }
   return true
 }
 
-/// Apply `--route` / `--billing` to a parsed corpus, rebuilding every nested
-/// total from the retained calls. Returns the input unchanged when neither
-/// filter is set, so the unfiltered path pays nothing.
+/// Apply `--route` / `--billing` / `--account` to a parsed corpus, rebuilding
+/// every nested total from the retained calls. Returns the input unchanged
+/// when no filter is set, so the unfiltered path pays nothing.
 export function filterProjectsByBillingRoute(projects: ProjectSummary[], filter: BillingRouteFilter): ProjectSummary[] {
-  if (!filter.route && !filter.billing) return projects
+  if (!filter.route && !filter.billing && !filter.account) return projects
   return filterProjectsByCall(projects, call => callMatches(call, filter))
 }

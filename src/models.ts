@@ -995,6 +995,11 @@ export function getLocalSavingsBaseline(rawModel: string): string | undefined {
   return plain !== rawModel && Object.hasOwn(userLocalModelSavings, plain) ? userLocalModelSavings[plain] : undefined
 }
 
+export function getPricedLocalSavingsBaseline(rawModel: string): string | undefined {
+  const baseline = getLocalSavingsBaseline(rawModel)
+  return baseline && getModelCosts(baseline) ? baseline : undefined
+}
+
 /// Compute the hypothetical baseline cost for a local call. The baseline
 /// model is priced through the normal `calculateCost` pipeline (so it can
 /// be aliased / canonicalized). Returns `null` when the source model has
@@ -1011,9 +1016,8 @@ export function calculateLocalModelSavings(
   speed: 'standard' | 'fast' | 'flex' | 'ultrafast' = 'standard',
   oneHourCacheCreationTokens = 0,
 ): { savingsUSD: number; baselineModel: string } | null {
-  const baseline = getLocalSavingsBaseline(rawModel)
+  const baseline = getPricedLocalSavingsBaseline(rawModel)
   if (!baseline) return null
-  if (!getModelCosts(baseline)) return null
   const savingsUSD = calculateCost(
     baseline,
     inputTokens,

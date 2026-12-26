@@ -1,5 +1,6 @@
 import type { SavedTotal } from './claude-background.js'
 import type { BillingMode } from './models.js'
+import type { PlatformCharge } from './providers/openai-platform-pricing.js'
 
 export const SPEEDS = ['standard', 'fast', 'flex', 'ultrafast'] as const
 export type Speed = typeof SPEEDS[number]
@@ -222,6 +223,15 @@ export type ParsedApiCall = {
   /// effective route's default; absent here means the provider stated no
   /// fact, never that the call is unbilled.
   billing?: BillingMode
+  /// Opaque login/key the call was billed to (see ParsedProviderCall.account).
+  /// Resolved to a label at report time; the raw key never leaves local caches.
+  account?: string
+  /// See the Platform billing fields on ParsedProviderCall.
+  platformAliases?: string[]
+  platformCostsOnly?: true
+  platformCharges?: PlatformCharge[]
+  /// What the usage would cost without its current bill.
+  platformUsageEstimate?: number
   /// Reasoning effort the provider recorded for this call (see
   /// ParsedProviderCall.effort). Display metadata only; absent means the
   /// log recorded no usable level for this call.

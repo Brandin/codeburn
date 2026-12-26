@@ -85,7 +85,11 @@ import { isWslUncPath } from './wsl.js'
 // metadata; v25 entries hold no effort, so they must reparse to gain it.
 // v27: a turn_context larger than the compact head reads its payload-level
 // effort; v26 entries can hold none, or the value of a nested object's key.
-export const CODEX_CACHE_VERSION = 27
+// v28: keep the billed login and its resume fields alongside recorded
+// effort. The local v26 carried only the login, and upstream v27 only effort.
+// v29: v28 could assign a response to the previous task's plan before its
+// token_count arrived. Both exact hits and resumed prefixes store that account.
+export const CODEX_CACHE_VERSION = 29
 export const CODEX_LEGACY_CACHE_FILE = 'codex-results.json'
 export function codexCacheFileName(version = CODEX_CACHE_VERSION): string {
   return `codex-results.v${version}.json`

@@ -275,7 +275,8 @@ async function runPluginExporter(
     const input = {
       calls: calls.map(c => ({
         key: c.call.deduplicationKey,
-        call: c.call,
+        // `account` is a raw login id (ParsedApiCall.account) and stays local.
+        call: { ...c.call, account: undefined },
         sessionId: c.sessionId,
         workingDirectory: c.workingDirectory,
         session: c.session ?? null,

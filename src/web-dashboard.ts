@@ -1,5 +1,4 @@
 import { createServer, type Server } from 'http'
-import { exec } from 'child_process'
 import { readFile } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join, normalize, extname, dirname, sep } from 'path'
@@ -8,6 +7,7 @@ import { AddressInfo } from 'net'
 
 import { hostname } from 'os'
 
+import { openBrowser } from './cli-helpers.js'
 import { loadPricing } from './models.js'
 import { toolOf } from './tools.js'
 import { buildMenubarPayloadForRange } from './usage-aggregator.js'
@@ -80,15 +80,6 @@ const NOT_BUILT_PAGE =
   '<p>Build the web UI once, then reload:</p>' +
   '<pre style="background:#141417;padding:12px 16px;border-radius:8px;color:#ff8c42">cd dash &amp;&amp; npm install &amp;&amp; npm run build</pre>' +
   '<p>The CLI keeps serving the live data API in the meantime.</p></body>'
-
-function openBrowser(url: string): void {
-  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start ""' : 'xdg-open'
-  try {
-    exec(`${cmd} ${url}`)
-  } catch {
-    /* user can open it manually */
-  }
-}
 
 export function injectDashboardBootstrap(html: string, payload: unknown): string {
   const json = JSON.stringify(payload)

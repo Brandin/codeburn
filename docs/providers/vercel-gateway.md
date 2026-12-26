@@ -64,6 +64,9 @@ codeburn gateway-totals include     # codeburn gateway-totals exclude to undo
 codeburn gateway-totals             # show the current setting
 ```
 
+`on` and `off` work too, as they do for `platform-totals`. [OpenAI Platform](openai-platform.md)
+org usage follows the same rule, with its own switch.
+
 The setting is read-side only. The daily cache always stores the gateway slice,
 so flipping it applies retroactively to sealed days without re-fetching.
 

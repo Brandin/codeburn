@@ -71,6 +71,7 @@ export const CLEARED = [
   // codeburn behavior toggles (set by the dev to tweak local runs)
   'CODEBURN_COPILOT_DISABLE_OTEL',
   'CODEBURN_TZ',
+  'CODEBURN_MISSION_CONTROL_EXPORT',
   'CODEBURN_VERBOSE',
   'CODEBURN_CURSOR_MAX_BUBBLES',
   'CODEBURN_FORCE_MACOS_MAJOR',
@@ -81,6 +82,11 @@ export const CLEARED = [
   // Read by detectBashBloat - a dev's real shell limit must not bleed in
   'BASH_MAX_OUTPUT_LENGTH',
 ] as const
+
+// Families cleared by prefix: the name itself and every `<prefix>_*`. A
+// developer's real admin key (OPENAI_ADMIN_KEY, OPENAI_ADMIN_KEY_BUSINESS...)
+// must never reach a test, under any suffix.
+export const CLEARED_PREFIXES = ['OPENAI_ADMIN_KEY', 'CURSOR_API_KEY'] as const
 
 // Snapshotted from the dev's shell and restored every test. These can't be
 // wiped (Node needs PATH for spawn / module resolution, dashboard/table layout

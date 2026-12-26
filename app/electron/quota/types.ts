@@ -4,8 +4,33 @@ export type QuotaWindow = {
   resetsAt: string | null
 }
 
+/** One `quota --format json` window as the CLI writes it: `usedPct` is 0-100. */
+export type QuotaCommandWindow = { label: string; usedPct: number; resetsAt?: string }
+
+/** One OpenAI Platform admin key's billing state, verbatim from the CLI's
+ *  `quota --format json` `platformAccounts` (src/quota). OpenAI has no
+ *  prepaid-balance API, so the one ring is the org's monthly spend limit when
+ *  it has one, else an estimate from a balance the user entered, else none.
+ *  Amounts are USD as OpenAI bills them. */
+export type PlatformAccountReport = {
+  id: string
+  label: string
+  available: boolean
+  connection: 'connected' | 'accessDenied' | 'unreachable'
+  /** 0 or 1 ring: 'Monthly hard limit' | 'Monthly spend limit' | 'Credits (est.)'. */
+  windows: QuotaCommandWindow[]
+  ringKind?: 'spend-limit' | 'credits-estimate'
+  spend: { monthToDateUsd: number; todayUsd: number } | null
+  limit?: { thresholdUsd: number; enforcing: boolean }
+  limitUnread?: true
+  credits?: { anchorUsd: number; asOf: string; spentSinceUsd: number; remainingUsd: number; expiresAt?: string }
+  error?: string
+  notes?: string[]
+  billingUrl: string
+}
+
 export type QuotaProvider = {
-  provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'zcode' | 'grokbot'
+  provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'zcode' | 'grokbot' | 'openai-platform'
   /** `keychainUnchecked` is darwin-only and distinct from `disconnected`: no
    *  credential file was found and the keychain has NOT been looked at yet
    *  (a keychain read raises a one-time macOS dialog, so only a user-initiated
@@ -25,7 +50,9 @@ export type QuotaProvider = {
    *  UI shows the Connect affordance only when this is set. On `disconnected`:
    *  the tool itself said it is signed out, so an earlier reading is not kept. */
   connectable?: boolean
+  /** OpenAI Platform only: every configured key, first one first. The row's own
+   *  windows and connection summarise that first key. */
+  platformAccounts?: PlatformAccountReport[]
 }
 
 export type ProviderName = QuotaProvider['provider']
-

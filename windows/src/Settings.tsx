@@ -3,11 +3,13 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
-import { EMPTY_QUOTA, subscribeQuota, summaryFor, type QuotaState } from './lib/quota'
+import { dockProviderAvailable, showOnRail } from './lib/dockPrefs'
+import { EMPTY_QUOTA, subscribeQuota, type QuotaState } from './lib/quota'
 import { cacheThemeAndAccent, subscribeSettings } from './lib/appSettings'
 import { accentById, applyAccent } from './lib/accent'
 import { applyTheme } from './lib/settings'
 import { ProviderGlyph } from './providerIcons'
+import { OPENAI_PLATFORM_ID, OPENAI_PLATFORM_NAME } from './lib/openaiPlatform'
 import { GeneralPane } from './settings/GeneralPane'
 import { ProviderPane } from './settings/ProviderPane'
 import { AboutPane } from './settings/AboutPane'
@@ -71,13 +73,25 @@ export function Settings() {
 
   const providers = useMemo(() => {
     const live = quota.providers.map(p => ({ id: p.id, name: p.name }))
-    return live.length > 0 ? live : KNOWN_PROVIDERS
-  }, [quota.providers])
+    const listed = live.length > 0 ? live : KNOWN_PROVIDERS
+    // The CLI reports OpenAI Platform only once a key is configured, and the key is entered
+    // on its pane, so the pane is listed before there is anything to report.
+    const withPlatform = listed.some(p => p.id === OPENAI_PLATFORM_ID)
+      ? listed
+      : [...listed, { id: OPENAI_PLATFORM_ID, name: OPENAI_PLATFORM_NAME }]
+    // Before the first answer, keep the known list so the sidebar does not flash empty.
+    // After that, a provider with no login or a hard refusal is omitted. OpenAI Platform
+    // stays, because its key is entered on its own page. A timeout stays too.
+    if (quota.fetchedAt === null) return withPlatform
+    return withPlatform.filter(p => {
+      if (p.id === OPENAI_PLATFORM_ID) return true
+      const row = quota.providers.find(q => q.id === p.id)
+      if (!row) return true
+      return showOnRail({ available: dockProviderAvailable(quota, p.id), error: row.error })
+    })
+  }, [quota])
 
-  const isConnected = (id: string) => {
-    const summary = summaryFor(quota, id)
-    return summary !== null && (summary.connection === 'connected' || summary.connection === 'stale')
-  }
+  const isConnected = (id: string) => !quota.retrying && dockProviderAvailable(quota, id)
 
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase()

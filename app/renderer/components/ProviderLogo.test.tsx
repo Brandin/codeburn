@@ -2,7 +2,7 @@
 import { render } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 
-import { ProviderLogo } from './ProviderLogo'
+import { ProviderLogo, hasProviderLogo } from './ProviderLogo'
 
 describe('ProviderLogo', () => {
   it('renders a single image mark for a known provider id', () => {
@@ -24,6 +24,19 @@ describe('ProviderLogo', () => {
     expect(marks('grok')).toEqual(marks('cursor'))
     expect(marks('cursor-agent')).toEqual(marks('cursor'))
     expect(marks('grokbot')).not.toEqual(marks('grok'))
+  })
+
+  it('gives OpenAI Platform the same themed OpenAI marks as Codex', () => {
+    const marks = (provider: string) => {
+      const { container, unmount } = render(<ProviderLogo provider={provider} />)
+      const srcs = [...container.querySelectorAll('img.provider-logo')].map(img => [img.className, img.getAttribute('src')])
+      unmount()
+      return srcs
+    }
+    const platform = marks('openai-platform')
+    expect(platform.map(([className]) => className)).toEqual(['provider-logo pl-light', 'provider-logo pl-dark'])
+    expect(platform).toEqual(marks('codex'))
+    expect(hasProviderLogo('openai-platform')).toBe(true)
   })
 
   it('renders a monogram badge (never null) for an unknown provider id', () => {

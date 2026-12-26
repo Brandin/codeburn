@@ -2,9 +2,9 @@
 
 OpenAI Codex CLI.
 
-- **Source:** `src/providers/codex.ts`
+- **Source:** `src/providers/codex.ts`; account names in `src/codex-accounts.ts` and `src/provider-accounts.ts`
 - **Loading:** eager (`src/providers/index.ts:2`)
-- **Test:** `tests/providers/codex.test.ts` (1075 lines)
+- **Test:** `tests/providers/codex.test.ts` (1075 lines); accounts in `tests/providers/codex-account.test.ts`, `tests/codex-accounts.test.ts`, `tests/codex-account-homes-walk.test.ts`, `tests/codex-account-cache.test.ts`, `tests/account-day-slice.test.ts` and `tests/cli-status-account.test.ts`
 
 ## Where it reads from
 
@@ -22,8 +22,19 @@ Archived sessions are stored in a flat directory and are included in usage repor
 
 The active-session discovery walk uses strict regex (`^\d{4}$`, `^\d{2}$`) on each path component.
 
+Codex compresses older rollouts to `rollout-*.jsonl.zst`, and those are read
+too (Node 22.15+ for built-in zstd). While both forms of one rollout exist, the
+plain file wins, because it may still be growing.
+
+Extra login homes are walked after the primary one: each sibling `~/.codex_*`
+or `~/.codex-*` that holds an `auth.json`, then every path in `codexHomes` in
+`~/.config/codeburn/config.json` (no `auth.json` needed). Only the production
+`codex` provider does this; a factory given an explicit directory does not. See
+[Homes and session files](#homes-and-session-files).
+
 Reports also read the optional `session_index.jsonl` in each discovered Codex
-home (`CODEX_HOME`, launcher/billed homes and supported WSL homes). The newest
+home (`CODEX_HOME`, launcher/billed homes, extra login homes with session trees
+of their own, and supported WSL homes). The newest
 valid `thread_name` for a session `id` supplies its display title, including
 archived sessions. `updated_at` orders names; ties and undated records use the
 last valid line. Names use the existing 200-character display bound and control
@@ -33,6 +44,89 @@ existing title/ID fallback. Non-files and indexes over 64 MiB are ignored.
 Names are overlaid when returning a report, so renames appear even on memory or
 disk usage-cache hits. The index and cached usage are never rewritten by this
 lookup; session IDs, token counts and costs remain unchanged.
+
+## Homes and session files
+
+A second Codex login lives in its own home: the Codex app and `codex login`
+write `~/.codex`, and pinned profiles live in `~/.codex_personal` and `~/.codex_business`. That
+home's rollouts can sit in one of two places, and both are counted once:
+
+- **A link back into `~/.codex`.** The second home's `sessions/` (or
+  `archived_sessions/`) is a symlink or junction to the default home's tree.
+  The primary walk already read it, so the extra home adds no sources. Trees
+  are compared by physical path (`physicalPathKey`, case-folded on Windows),
+  so a symlink or a junction counts as the tree it leads to.
+- **A tree of its own.** A real `sessions/` folder in the second home is walked
+  after the primary walk. The primary walk's paths key every cache, so a
+  rollout it already found (same file stem) is not found again; between the
+  extra homes, a plain `.jsonl` still beats its `.zst`.
+
+The extra homes are each sibling `~/.codex_*` or `~/.codex-*` that holds an
+`auth.json`, in name order, then every path in `codexHomes` (a leading `~`
+expands; no `auth.json` needed, since you named the folder). `CODEX_HOME` keeps
+the meaning above: it replaces `~/.codex` as the primary walk. `codeburn doctor
+--provider codex` lists every tree read, the extra homes' included.
+
+## Accounts
+
+Every Codex call carries the login it was billed to. The account comes from the
+rollout, not from the folder it sits in, so one shared `sessions/` tree still
+splits correctly:
+
+1. `session_meta.payload.creator_account_id` (newer Codex builds) is matched
+   to the home whose `auth.json` names that `tokens.account_id`.
+2. A rollout older than creator ids falls back to the latest `token_count`
+   `rate_limits.plan_type`: the one home on exactly that plan, else the one
+   home in the same family (Business, Team, Enterprise and Edu are workspace
+   plans; the rest are personal). No single match is **Other**.
+3. A call with neither is **Unattributed**. So is the part of a provider row no
+   account explains, such as days cached before the split existed.
+
+Labels come from the home folder and are resolved when a report is built:
+`~/.codex` is Personal (id `personal`) and `~/.codex_business` is Business (id
+`business`). A pinned `~/.codex_personal` (or `~/.codex-personal`) with its own
+`auth.json` is Personal instead, and `~/.codex` is then Desktop (id `desktop`):
+the Codex app rewrites `~/.codex` when the desktop account switches, and the
+pinned folder does not. Any other `~/.codex_<name>` or `codexHomes` folder is
+named after its suffix or folder name in title case (`~/.codex-side-project` is
+Side Project, id `side-project`). A label two homes would share gets a number
+(`Business 2`, id `business-2`). Two homes whose logins name the same ChatGPT
+workspace are one account, and the pinned sibling wins over `~/.codex`, so a
+desktop switch onto Business does not draw that limit twice. The caches keep
+the raw account key, so renaming a folder or logging in again relabels history
+without a re-parse.
+Payloads carry resolved ids and labels only, never the raw key.
+
+The split shows only when a period names at least two accounts besides
+Unattributed, and the rows always sum to the provider row:
+
+| Surface | Field |
+| --- | --- |
+| `status --format menubar-json` | `providerDetails[].accounts` |
+| `report --format json` | `providerAccounts`, keyed by provider |
+| Dashboard and `overview` | per-account rows under Codex |
+| `export` | the `account` column (the label) |
+| Windows tray | one tab per account, the Codex glyph with a letter badge |
+| Desktop app | the Overview split and the Settings provider card |
+
+Share, sync and telemetry payloads drop it.
+
+`--account <id or label>` (case-insensitive) filters `models`, `sessions`,
+`export` and `audit` to one login. On `status` it scopes the whole payload:
+
+```bash
+codeburn status --format menubar-json --provider codex --account business
+```
+
+The headline, history, models, projects and sessions all count only that
+login's calls, and the scoped `codex` row carries no `accounts` of its own.
+`--account` needs a specific `--provider` (without one, or with `all`, it exits
+1), and an id that matches no account gives an empty payload with exit 0. Cached
+days are sliced to the account before anything is compared with them. A cached
+day whose Codex slice mixes accounts has no per-account model split, so its
+`history.daily[].topModels` is empty under a scope; the headline models come
+from the scoped live parse. `codeburn serve` accepts the flag, and the status
+snapshot key includes it.
 
 ## Storage format
 
@@ -47,6 +141,13 @@ The first line read is capped at 1 MB (`FIRST_LINE_READ_CAP`). Codex CLI 0.128+ 
 ## Caching
 
 `src/codex-cache.ts` writes `~/.cache/codeburn/codex-results.v<n>.json` (or `$CODEBURN_CACHE_DIR/codex-results.v<n>.json`). The unsuffixed `codex-results.json` is left for older binaries; a matching-version copy is adopted once and never overwritten. Each entry is keyed by absolute file path and validated against `mtimeMs + sizeBytes`. Cached entries are returned wholesale.
+
+v23 (`CODEX_CACHE_VERSION`) added the call's `account` key and the two resume
+fields it comes from; the session cache moved with it (`codex-account-v1` on
+`PROVIDER_PARSE_VERSIONS.codex`), and the daily cache to v79 (v78 on a Node
+without zstd). The first run after updating re-parses every rollout once. On
+one machine, 120 days of history with 7 GB of decoded `.zst` took about 3.5
+minutes cold and 10 seconds warm.
 
 A session that yielded zero parseable lines does **not** write to the cache (`codex.ts:419`); this prevents a transient read failure from pinning an empty result against a fingerprint.
 
@@ -124,9 +225,21 @@ state so a resumed decode binds the same levels as a full one.
 
 ## Live quota (ChatGPT subscription)
 
-Separate from the log parser above: the desktop app and the macOS menubar read
-live quota from `GET https://chatgpt.com/backend-api/wham/usage` using the Codex
-OAuth token. Two independent implementations of the same decoder, which must be
+Separate from the log parser above: live quota is
+`GET https://chatgpt.com/backend-api/wham/usage` using the Codex OAuth token in
+`~/.codex/auth.json` (the Codex app login). That file is not replaced by
+`CODEX_HOME`. The CLI, the Windows tray, and the desktop Plans card also read a
+second login as its own limit when that home has an `auth.json`: `CODEX_HOME`
+when it points at a different directory, any sibling `~/.codex_*` or
+`~/.codex-*` (`~/.codex_personal` and `~/.codex_business` are the pinned
+Personal and Business logins), and every path in `codexHomes` in
+`~/.config/codeburn/config.json`. The CLI lists them as `codexAccounts` only
+when two or more distinct workspaces exist. The `codex` provider row stays the
+`~/.codex` login. Each login's usage is split out separately (see
+[Accounts](#accounts)), and the tray's Capacity Dock fills each Codex ring from
+its own login's day. The macOS menubar still reads only `~/.codex`.
+
+Two independent implementations of the same decoder, which must be
 kept in sync:
 
 - `app/electron/quota/codex.ts`: `decodeCodexUsage()` is the pure, exported decoder.

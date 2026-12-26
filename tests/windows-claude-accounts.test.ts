@@ -50,7 +50,7 @@ const quota = (claude: object = { available: true }, over: Partial<QuotaState> =
 const prefs = (over: Partial<DockPrefs> = {}): DockPrefs => ({ ...DEFAULT_DOCK_PREFS, enabled: true, ...over })
 
 /// The elements a tree of components without hooks draws, since the root has no react-dom.
-function drawn(node: ReactNode): ReactElement<{ className?: string; children?: ReactNode; style?: { height?: number } }>[] {
+function drawn(node: ReactNode): ReactElement<{ className?: string; children?: ReactNode; style?: { height?: number; clipPath?: string } }>[] {
   return Children.toArray(node).flatMap(child => {
     if (!isValidElement<{ children?: ReactNode }>(child)) return []
     if (typeof child.type === 'function') return drawn((child.type as (props: object) => ReactNode)(child.props))
@@ -329,5 +329,14 @@ describe('the drawn card', () => {
     expect(text).toContain('|Old team|Team · 3d ago|Unknown|12%|3d 8h|')
     expect(drawn(card).find(({ props }) => props.className === 'dock-accounts')?.props.style?.height).toBe(31 + 44 + 31 + 31 + 3 * 8)
     expect(accountListHeight(g, [1, 2])).toBe(83)
+
+    const remaining = Accounts({ g, accounts: store.cardAccounts(shown, quota()), now: NOW, percentMode: 'remaining' })
+    const left = `|${words(remaining).join('|')}|`
+    expect(left).toContain('|Work|Max 20x|0%|0%|2h 0m|37%|37%|3d 8h|Weekly · Opus 3%, Weekly · Sonnet 80%|')
+    const warning = drawn(remaining).find(({ props }) => props.className === 'dock-gauge-fill is-danger' && props.children === '0%')
+    expect(warning).toBeDefined()
+    expect(warning?.props.style?.clipPath).toBeUndefined()
+    expect(left).toContain('|Client|Team · 3h ago|92%|2h 0m|88%|3d 8h|')
+    expect(left).toContain('|Old team|Team · 3d ago|Unknown|88%|3d 8h|')
   })
 })

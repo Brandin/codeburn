@@ -14,9 +14,20 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import type { DockPercentMode, DockWindowMode } from './dockPrefs'
 import { windowSecondsForLabel } from './plan'
 import { subscribeSettings } from './appSettings'
 import { MS_PER_DAY, clockLabel } from './dates'
+import {
+  OPENAI_PLATFORM_ID,
+  accountProblem,
+  isEstimate,
+  platformWindows,
+  summaryLines,
+  type PlatformAccount,
+} from './openaiPlatform'
+
+export type { PlatformAccount } from './openaiPlatform'
 
 export type Severity = 'normal' | 'warning' | 'critical' | 'danger'
 
@@ -100,11 +111,11 @@ export function gaugeFor(windows: QuotaWindow[], fetchedAt: number | null, now =
   return waits.reduce((first, wait) => (until(wait) < until(first) ? wait : first))
 }
 
-// The rail has one slot per provider. Let the native wait, stale reading
-// or single gauge take precedence whenever a pair would be misleading.
-export function dockWindowPair(windows: QuotaWindow[], gauge: Gauge, now: number): [QuotaWindow, QuotaWindow] | null {
-  if (gauge.kind !== 'window') return null
-  const scope = scopeOf(gauge.window)
+// Settings must still offer the same choices while a full limit temporarily owns the rail.
+export function dockPeriods(windows: QuotaWindow[]): [QuotaWindow, QuotaWindow] | null {
+  const headline = headlineWindow(windows)
+  if (!headline) return null
+  const scope = scopeOf(headline)
   let short: QuotaWindow | undefined
   let long: QuotaWindow | undefined
   let min = Infinity
@@ -113,11 +124,39 @@ export function dockWindowPair(windows: QuotaWindow[], gauge: Gauge, now: number
     if (scopeOf(row) !== scope || !Number.isFinite(row.usedPct)) continue
     const seconds = windowSecondsForLabel(row.label)
     if (!seconds) continue
-    if (row.usedPct >= 100 || Date.parse(row.resetsAt ?? '') <= now) return null
     if (seconds < min) { min = seconds; short = row }
     if (seconds > max) { max = seconds; long = row }
   }
-  return short && long && min < max ? [short, long] : null
+  if (!short || !long || min === max) return null
+  // Codex also reports a credit balance. Keep its weekly quota alongside the short limit.
+  if (/^Monthly usage limit · .* credits/i.test(long.label) && (windowSecondsForLabel(headline.label) ?? 0) > min) {
+    long = headline
+  }
+  return [short, long]
+}
+
+export function dockGauge(windows: QuotaWindow[], mode: DockWindowMode, fetchedAt: number | null, now: number): {
+  gauge: Gauge
+  pair: [QuotaWindow, QuotaWindow] | null
+} {
+  // Check every limit before selecting a period. A full limit can block both periods.
+  const valid = windows.filter(row => Number.isFinite(row.usedPct))
+  const gauge = gaugeFor(valid, fetchedAt, now)
+  if (gauge.kind !== 'window') return { gauge, pair: null }
+  const periods = dockPeriods(valid)
+  if (!periods || periods.some(row => row.usedPct >= 100)) return { gauge, pair: null }
+
+  // One reset must not hide the other period's still-current reading.
+  const current = periods.filter(row => !(Date.parse(row.resetsAt ?? '') <= now))
+  if (mode === 'both' && current.length === 2) return { gauge, pair: periods }
+  const selected = mode === 'billing' ? current.at(-1) : current[0]
+  return { gauge: selected ? { kind: 'window', window: selected } : { kind: 'unknown' }, pair: null }
+}
+
+// Round only after conversion. A missing measurement cannot promise a full allowance.
+export function dockPercent(used: number, mode: DockPercentMode): number | null {
+  if (!Number.isFinite(used)) return null
+  return pct(mode === 'remaining' ? 100 - used : used)
 }
 
 // Keep forecast warnings legible even when two countdowns share a line.
@@ -237,8 +276,41 @@ export type ProfileToday = {
   cacheWriteTokens: number
 }
 
+/// One Codex login's live limit, from the quota payload's codexAccounts. Empty
+/// unless this machine has two or more Codex homes with their own auth.json.
+export type CodexAccount = {
+  exportKey?: string
+  checkedAt?: string
+  id: string
+  label: string
+  path?: string
+  available: boolean
+  plan?: string
+  windows: QuotaWindow[]
+  error?: string
+  notes?: string[]
+}
+
+/// One Grok Build API key's live limit. Empty when no key is configured.
+export type GrokBuildAccount = {
+  id: string
+  label: string
+  available: boolean
+  plan?: string
+  windows: QuotaWindow[]
+  error?: string
+  notes?: string[]
+}
+
 export type DockQuota =
-  | { state: 'ready'; providers: QuotaProvider[]; claudeProfiles?: ClaudeProfile[] }
+  | {
+      state: 'ready'
+      providers: QuotaProvider[]
+      claudeProfiles?: ClaudeProfile[]
+      codexAccounts?: CodexAccount[]
+      platformAccounts?: PlatformAccount[]
+      grokBuildAccounts?: GrokBuildAccount[]
+    }
   | { state: 'cliOutdated' }
   | { state: 'unavailable'; message: string }
 
@@ -271,6 +343,13 @@ export type QuotaState = {
   providers: QuotaProvider[]
   /// The CLI's per-config-directory Claude answers; empty when there is only one directory.
   claudeProfiles: ClaudeProfile[]
+  /// Per-login Codex limits. Empty when a single Codex home is all this machine has.
+  codexAccounts: CodexAccount[]
+  /// One answer per OpenAI Platform admin key, first (Personal or the unnamed key) first.
+  /// Empty when no key is configured.
+  platformAccounts: PlatformAccount[]
+  /// One answer per Grok Build API key. Empty when no key is configured.
+  grokBuildAccounts: GrokBuildAccount[]
   loading: boolean
   /// Set once a refresh has failed and the last good answer is what is on screen.
   retrying: boolean
@@ -282,6 +361,9 @@ export type QuotaState = {
 export const EMPTY_QUOTA: QuotaState = {
   providers: [],
   claudeProfiles: [],
+  codexAccounts: [],
+  platformAccounts: [],
+  grokBuildAccounts: [],
   loading: false,
   retrying: false,
   cliOutdated: false,
@@ -319,6 +401,7 @@ let timer: number | undefined
 let inFlight: Promise<void> | null = null
 let failures = 0
 let cadenceMs = DEFAULT_CADENCE_MS
+export const dockCadenceSeconds = () => cadenceMs / 1000
 /// Set while the session is locked or the displays are off, from session.rs. A poll then only
 /// re-arms: nobody could see the answer, and it is a whole CLI run.
 let unattended = false
@@ -389,6 +472,9 @@ async function run(): Promise<void> {
         publish({
           providers: answer.providers,
           claudeProfiles: answer.claudeProfiles ?? [],
+          codexAccounts: answer.codexAccounts ?? [],
+          platformAccounts: answer.platformAccounts ?? [],
+          grokBuildAccounts: answer.grokBuildAccounts ?? [],
           loading: false,
           retrying: false,
           cliOutdated: false,
@@ -435,6 +521,11 @@ export function subscribeQuota(listener: Listener): () => void {
       unattended = false
       void refreshQuotaIfDue(false)
     }).then(fn => stopWatching.push(fn))
+    // An admin key or a balance entry changed in some window. Rust has already dropped its
+    // coalesced answer, so the first window to ask runs the CLI and the rest share it.
+    void listen('codeburn://platform-keys-changed', () => {
+      void refreshQuota()
+    }).then(fn => stopWatching.push(fn))
     if (state.fetchedAt === null) void run()
     else schedule(Math.max(0, cadenceMs - (Date.now() - state.fetchedAt)))
   }
@@ -460,14 +551,138 @@ export function connectionFor(provider: QuotaProvider, quota: QuotaState): Conne
 
 /// The quota for one provider id, or null when the CLI does not read that provider at all --
 /// which is what keeps the capsule slot empty rather than drawing an empty bar.
-export function summaryFor(quota: QuotaState, id: string): QuotaSummary | null {
-  const provider = quota.providers.find(p => p.id === id)
-  if (!provider) return null
-  const windows = provider.windows
-  const worst = windows.reduce<QuotaWindow | null>(
+function worstWindow(windows: QuotaWindow[]): QuotaWindow | null {
+  return windows.reduce<QuotaWindow | null>(
     (acc, row) => (acc && acc.usedPct >= row.usedPct ? acc : row),
     null,
   )
+}
+
+/// Two Codex logins share one tab. The windows are labeled by account, and the
+/// capsule tracks whichever window is closest to its cap.
+function codexAccountsSummary(quota: QuotaState, provider: QuotaProvider): QuotaSummary {
+  const accounts = quota.codexAccounts
+  const windows = accounts.flatMap(account =>
+    (account.available ? account.windows : []).map(window => ({
+      ...window,
+      label: `${account.label} · ${window.label}`,
+    })),
+  )
+  const errors = accounts
+    .filter(account => !account.available)
+    .map(account => `${account.label}: ${account.error ?? 'Not connected'}`)
+  const plans = [...new Set(accounts.flatMap(account => account.plan ? [account.plan] : []))]
+  const any = accounts.some(account => account.available)
+  const worst = worstWindow(windows)
+  const footerLines = [
+    ...(quota.retrying && quota.error ? [`Refresh failed: ${quota.error}`] : []),
+    ...errors,
+  ]
+  return {
+    id: 'codex',
+    name: provider.name,
+    connection: connectionFor({ ...provider, available: any, error: any ? undefined : errors[0] }, quota),
+    planLabel: plans.length > 0 ? plans.join(', ') : null,
+    windows,
+    headline: worst,
+    worst,
+    reason: any ? null : errors[0] ?? null,
+    footerLines,
+  }
+}
+
+/// OpenAI Platform with its keys' own answers: each ring under its key's label when there
+/// are several, and the spend in the footer, since a key without a limit or a balance entry
+/// has nothing else to show. An estimate counts for the capsule but never for `worst`, which
+/// is what warns and tints the tray: a balance the reader typed in is not a limit OpenAI set.
+function platformSummary(
+  quota: QuotaState,
+  provider: QuotaProvider,
+  accounts: PlatformAccount[],
+  name = provider.name,
+): QuotaSummary {
+  const named = accounts.length > 1
+  const label = (account: PlatformAccount, text: string) => (named ? `${account.label} · ${text}` : text)
+  const windows = accounts.flatMap(account =>
+    (account.available ? platformWindows(account) : []).map(window => ({ ...window, label: label(account, window.label) })),
+  )
+  const firm = accounts.flatMap(account =>
+    account.available && !isEstimate(account) ? platformWindows(account) : [],
+  )
+  const problems = accounts.flatMap(account => {
+    const problem = accountProblem(account)
+    return problem ? [problem] : []
+  })
+  const any = accounts.some(account => account.available)
+  const reason = any ? null : problems[0] ?? null
+  // A key OpenAI refused needs a different key; one it could not reach only needs time, so
+  // that reads as a retry rather than as a reconnect.
+  const connection: Connection = !any && accounts.every(account => account.connection === 'unreachable')
+    ? 'transientFailure'
+    : connectionFor({ ...provider, available: any, error: reason ?? undefined }, quota)
+  const footerLines = [
+    ...(quota.retrying && quota.error ? [`Refresh failed: ${quota.error}`] : []),
+    ...accounts.flatMap(account => summaryLines(account).map(line => label(account, line))),
+  ]
+  return {
+    id: OPENAI_PLATFORM_ID,
+    name,
+    connection,
+    planLabel: null,
+    windows,
+    headline: worstWindow(windows),
+    worst: worstWindow(firm),
+    reason,
+    // A refused key's card leads with the reason, so the footer does not repeat it.
+    footerLines: connection === 'terminalFailure' ? visibleFooterLines(footerLines, reason) : footerLines,
+  }
+}
+
+/// The usage split's buckets for calls no Codex home on this machine is logged in as.
+const UNNAMED_CODEX_ACCOUNTS = new Set(['other', 'unattributed'])
+
+/// One login's or key's card, for an account tab: that account's windows alone.
+export function summaryForAccount(quota: QuotaState, providerId: string, accountId: string): QuotaSummary | null {
+  const provider = quota.providers.find(p => p.id === providerId)
+  if (!provider) return null
+  if (providerId === OPENAI_PLATFORM_ID) {
+    const account = quota.platformAccounts.find(a => a.id === accountId)
+    return account ? platformSummary(quota, provider, [account], `${provider.name} ${account.label}`) : null
+  }
+  if (providerId === 'codex') {
+    const account = quota.codexAccounts.find(a => a.id === accountId)
+    if (!account) {
+      // One Codex home still splits its usage when its rollouts name an earlier login, but the
+      // CLI reads per-login limits only past one home. The provider row is then the home's
+      // current login, which is the one named account; Other and Unattributed are not it.
+      if (quota.codexAccounts.length > 1 || UNNAMED_CODEX_ACCOUNTS.has(accountId)) return null
+      return summaryFor(quota, 'codex')
+    }
+    const windows = account.available ? account.windows : []
+    return {
+      id: 'codex',
+      name: `${provider.name} ${account.label}`,
+      connection: connectionFor({ ...provider, available: account.available, error: account.error }, quota),
+      planLabel: account.plan ?? null,
+      windows,
+      headline: headlineWindow(windows),
+      worst: worstWindow(windows),
+      reason: account.error ?? null,
+      footerLines: quota.retrying && quota.error ? [`Refresh failed: ${quota.error}`] : [],
+    }
+  }
+  return null
+}
+
+export function summaryFor(quota: QuotaState, id: string): QuotaSummary | null {
+  const provider = quota.providers.find(p => p.id === id)
+  if (!provider) return null
+  if (id === 'codex' && quota.codexAccounts.length > 1) return codexAccountsSummary(quota, provider)
+  if (id === OPENAI_PLATFORM_ID && quota.platformAccounts.length > 0) {
+    return platformSummary(quota, provider, quota.platformAccounts)
+  }
+  const windows = provider.windows
+  const worst = worstWindow(windows)
   const footerLines = quota.retrying && quota.error ? [`Refresh failed: ${quota.error}`] : []
   return {
     id: provider.id,

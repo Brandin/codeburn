@@ -13,6 +13,7 @@ import { SERVE_HYDRATION_ENV } from './usage-aggregator.js'
 import { suppressProjectFilterWarnings } from './project-filter-warnings.js'
 import { isPathBlocked } from './sqlite.js'
 import { codexSessionIndexFingerprint } from './codex-session-index.js'
+import { providerAccountsFingerprint } from './provider-accounts.js'
 
 // ---------------------------------------------------------------------------
 // codeburn serve --stdio: a resident query server for the desktop app.
@@ -292,7 +293,7 @@ const SERVE_OPTIONS: Readonly<Record<string, Readonly<Record<string, ServeOption
     '--format': 'value', '--scope': 'value', '--provider': 'value', '--project': 'value',
     '--exclude': 'value', '--period': 'value', '--day': 'value', '--from': 'value',
     '--to': 'value', '--days': 'value', '--no-optimize': 'flag', '--no-timeline': 'flag',
-    '--no-pull-requests': 'flag', '--claude-config-source': 'value',
+    '--no-pull-requests': 'flag', '--claude-config-source': 'value', '--account': 'value',
   },
   overview: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
@@ -300,14 +301,14 @@ const SERVE_OPTIONS: Readonly<Record<string, Readonly<Record<string, ServeOption
   },
   models: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
-    '--provider': 'value', '--route': 'value', '--billing': 'value',
+    '--provider': 'value', '--route': 'value', '--billing': 'value', '--account': 'value',
     '--task': 'value', '--by-task': 'flag', '--by-agent': 'flag',
     '--top': 'value', '--min-cost': 'value', '--no-totals': 'flag', '--format': 'value',
     '--project': 'value', '--exclude': 'value',
   },
   sessions: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
-    '--provider': 'value', '--route': 'value', '--billing': 'value',
+    '--provider': 'value', '--route': 'value', '--billing': 'value', '--account': 'value',
     '--format': 'value', '--by-pr': 'flag', '--no-pager': 'flag',
     '--project': 'value', '--exclude': 'value',
     '--contributions': 'flag', '--part': 'value',
@@ -335,7 +336,7 @@ const SERVE_OPTIONS: Readonly<Record<string, Readonly<Record<string, ServeOption
   },
   audit: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
-    '--provider': 'value', '--route': 'value', '--billing': 'value', '--format': 'value',
+    '--provider': 'value', '--route': 'value', '--billing': 'value', '--account': 'value', '--format': 'value',
     '--project': 'value', '--exclude': 'value',
   },
 }
@@ -531,13 +532,16 @@ async function runCaptured(
 async function getConfigFingerprint(): Promise<string | null> {
   const names = await codexSessionIndexFingerprint()
   if (names === null) return null
+  // Account rows are labelled from each login's auth.json, so a re-login must
+  // retire answers that named the old one.
+  const accounts = await providerAccountsFingerprint()
   const path = getConfigFilePath()
   try {
     const content = await readFile(path)
     const digest = createHash('sha256').update(content).digest('hex')
-    return `${path}\u0000sha256:${digest}\u0000codex-names:${names}`
+    return `${path}\u0000sha256:${digest}\u0000codex-names:${names}\u0000accounts:${accounts}`
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return `${path}\u0000missing\u0000codex-names:${names}`
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return `${path}\u0000missing\u0000codex-names:${names}\u0000accounts:${accounts}`
     return null
   }
 }

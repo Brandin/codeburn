@@ -13,10 +13,13 @@ export type Selection = {
   days: string[]
   scope: Scope
   claudeConfigSourceId: string | null
+  /// One login or key of `provider` (`--account`), from an account tab. Null for the whole
+  /// provider, and always null beside `all`, which the CLI refuses.
+  account: string | null
 }
 
 export function selectionKey(s: Selection): string {
-  return [s.scope, s.period, s.provider, s.days.join(','), s.claudeConfigSourceId ?? ''].join('|')
+  return [s.scope, s.period, s.provider, s.days.join(','), s.claudeConfigSourceId ?? '', s.account ?? ''].join('|')
 }
 
 export function sameSelection(a: Selection, b: Selection): boolean {

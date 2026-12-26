@@ -10,9 +10,12 @@ import { getAllProviders } from './providers/index.js'
 import { readersOf, toolOf } from './tools.js'
 import type { Provider } from './providers/types.js'
 import { dailyCachePath, isTurnResidueOnly, type DailyEntry } from './daily-cache.js'
+import { getOpenAIPlatformKeys } from './providers/openai-platform-keys.js'
 import {
+  PROVIDER_ENV_FAMILIES,
   PROVIDER_ENV_VARS,
   PROVIDER_PARSE_VERSIONS,
+  isEnvFamilyMember,
   loadCache,
   type SessionCache,
 } from './session-cache.js'
@@ -64,6 +67,15 @@ export type DoctorProviderReport = {
   verdict: string
   /** Message when the provider itself threw (status 'error'). */
   error?: string
+  /** OpenAI Platform only: each configured key by label, kind and where it
+   *  comes from (an env var or the encrypted key store). Never a value or hash. */
+  platformKeys?: DoctorPlatformKey[]
+}
+
+export type DoctorPlatformKey = {
+  label: string
+  kind: 'admin' | 'project' | 'other'
+  source: 'store' | 'env'
 }
 
 export type ClaudeRetentionNote = {
@@ -170,20 +182,49 @@ const AMBIENT_ENV_VARS = new Set(['APPDATA', 'LOCALAPPDATA'])
 // Redact at collect time so BOTH the text render and the JSON report are
 // covered, and doctor can never leak a key into a bug report or a paste.
 const SECRET_ENV_VARS = new Set(['AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN'])
+// Prefix families whose every member is a credential: OPENAI_ADMIN_KEY and
+// each OPENAI_ADMIN_KEY_<SUFFIX> (src/providers/openai-platform-keys.ts).
+const SECRET_ENV_PREFIXES = ['OPENAI_ADMIN_KEY']
+
+function isSecretEnvVar(name: string): boolean {
+  return SECRET_ENV_VARS.has(name) || SECRET_ENV_PREFIXES.some(prefix => isEnvFamilyMember(name, prefix))
+}
 
 // ── Collect (pure, testable) ─────────────────────────────────────────────
 
 function collectEnvOverrides(providerName: string): DoctorEnvOverride[] {
-  const vars = PROVIDER_ENV_VARS[providerName] ?? []
+  const vars = [...(PROVIDER_ENV_VARS[providerName] ?? [])]
+  const family = PROVIDER_ENV_FAMILIES[providerName]
+  if (family) {
+    vars.push(...Object.keys(process.env).filter(name => isEnvFamilyMember(name, family.prefix)).sort())
+  }
   const out: DoctorEnvOverride[] = []
   for (const name of vars) {
     if (AMBIENT_ENV_VARS.has(name)) continue
     const value = process.env[name]
     if (value !== undefined && value !== '') {
-      out.push(SECRET_ENV_VARS.has(name) ? { name, value: '<set>' } : { name, value })
+      out.push(isSecretEnvVar(name) ? { name, value: '<set>' } : { name, value })
     }
   }
   return out
+}
+
+// What a network provider's discovery found, for the NETWORK verdict. OpenAI
+// Platform names its keys by label (never value or hash), and says when one
+// is not an admin key: the Admin API refuses project and other keys.
+function networkVerdict(provider: Provider, candidatesFound: number): string {
+  if (provider.name === 'openai-platform') {
+    const keys = getOpenAIPlatformKeys()
+    if (keys.length === 0) return 'NETWORK (not configured; no admin key)'
+    const labels = keys.map(k => k.label).join(', ')
+    const notAdmin = keys.filter(k => k.kind !== 'admin').length
+    const noun = notAdmin === 0 ? 'admin key' : 'key'
+    const warning = notAdmin === 0 ? '' : `; ${notAdmin} not an Admin key (sk-admin-…)`
+    return `NETWORK (${keys.length} ${noun}${keys.length === 1 ? '' : 's'} configured: ${labels}${warning}; parse skipped offline)`
+  }
+  return candidatesFound > 0
+    ? `NETWORK (${candidatesFound} source configured; parse skipped offline)`
+    : 'NETWORK (not configured; no API key)'
 }
 
 async function collectProbePaths(provider: Provider): Promise<DoctorProbePath[]> {
@@ -287,18 +328,22 @@ async function collectOneProvider(
     const sources = await provider.discoverSessions(() => { skippedVersionCount++ })
     if (skippedVersionCount > 0) base.skippedVersionCount = skippedVersionCount
     base.candidatesFound = sources.length
-    if (base.probePaths.length === 0) {
+    // A network source path names an API report, not a file (OpenAI
+    // Platform's carries a key hash), so there is nothing on disk to probe.
+    if (base.probePaths.length === 0 && !provider.network) {
       base.probePaths = derivePathsFromSources(sources.map(s => s.path))
     }
 
     // Network providers fetch on parse; doctor runs offline, so we never parse
-    // them. Discovery for the one network provider is offline (it only checks
+    // them. Discovery for the network providers is offline (it only checks
     // for a configured API key), so the count above still means something.
     if (provider.network) {
       base.status = 'network'
-      base.verdict = base.candidatesFound > 0
-        ? `NETWORK (${base.candidatesFound} source configured; parse skipped offline)`
-        : 'NETWORK (not configured; no API key)'
+      base.verdict = networkVerdict(provider, base.candidatesFound)
+      if (provider.name === 'openai-platform') {
+        const keys = getOpenAIPlatformKeys().map(({ label, kind, source }) => ({ label, kind, source }))
+        if (keys.length > 0) base.platformKeys = keys
+      }
       return base
     }
 
@@ -520,6 +565,7 @@ export function renderDoctorTable(
       r.status === 'errors' ||
       r.envOverrides.length > 0 ||
       r.cachedFailed > 0 ||
+      (r.platformKeys?.length ?? 0) > 0 ||
       r.probePaths.some(p => p.label !== 'discovered'),
   )
   if (detail.length > 0) {
@@ -529,6 +575,10 @@ export function renderDoctorTable(
       out.push('  ' + c.bold(r.displayName))
       for (const o of r.envOverrides) {
         out.push('    ' + c.dim('override ') + `${o.name}=${o.value}`)
+      }
+      for (const k of r.platformKeys ?? []) {
+        const where = k.source === 'store' ? 'stored with codeburn platform-key' : 'from the environment'
+        out.push('    ' + c.dim('key ') + `${k.label} (${k.kind} key, ${where})`)
       }
       for (const p of r.probePaths) {
         const mark = p.exists ? c.green('exists') : c.red('missing')

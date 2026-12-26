@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
 
 import { afterAll, expect, it, vi } from 'vitest'
@@ -23,14 +23,15 @@ vi.mock('child_process', async () => {
     ...actual,
     execFileSync: (file: string, args: string[], options: object) => {
       const subcommand = args.find((arg, i) => !arg.startsWith('-') && args[i - 1] !== '-c') ?? ''
-      if (gitCalls.counting && file === 'git') {
+      const git = isAbsolute(file) && /^git(?:\.exe)?$/i.test(basename(file))
+      if (gitCalls.counting && git) {
         gitCalls.count++
         gitCalls.subcommands.push(subcommand)
       }
       const patch = (subcommand === 'log' && args.includes('-p')) || (subcommand === 'diff' && !args.includes('--name-only'))
       const out = actual.execFileSync(file, args, (gitCalls.timeOutListing && args.includes('--batch-all-objects')) || (gitCalls.timeOutPatch && patch) ? { ...options, timeout: 1 } : options)
-      if (file === 'git') gitCalls.largestString = Math.max(gitCalls.largestString, out?.length ?? 0, (options as { input?: string }).input?.length ?? 0)
-      if (file === 'git' && (args.includes('--batch-all-objects') || (subcommand === 'rev-list' && args.includes('--reflog')))) gitCalls.largestListing = Math.max(gitCalls.largestListing, out?.length ?? 0)
+      if (git) gitCalls.largestString = Math.max(gitCalls.largestString, out?.length ?? 0, (options as { input?: string }).input?.length ?? 0)
+      if (git && (args.includes('--batch-all-objects') || (subcommand === 'rev-list' && args.includes('--reflog')))) gitCalls.largestListing = Math.max(gitCalls.largestListing, out?.length ?? 0)
       return out
     },
   }
@@ -188,6 +189,7 @@ it('gives the same verdicts from saved git answers as from an empty cache, as th
   gitCalls.counting = false
   // Per repository its identity and fingerprint, once the git version, and a
   // failed origin/HEAD lookup in the repository without one.
+  expect(gitCalls.count).toBeGreaterThan(0)
   expect(gitCalls.count).toBeLessThanOrEqual(13)
 
   const files = readdirSync(join(warm, STORE))

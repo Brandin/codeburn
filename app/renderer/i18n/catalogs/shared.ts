@@ -115,6 +115,12 @@ export const shared: SectionCatalog = {
     'shared.usd.calls': 'Calls',
     'shared.usd.estimated': '~ estimated cost (priced from estimated tokens)',
 
+    'shared.account.byAccount': 'By account',
+    'shared.account.other': 'Other',
+    'shared.account.otherHint': 'Usage from an account CodeBurn could not match to a login on this machine.',
+    'shared.account.unattributed': 'Unattributed',
+    'shared.account.unattributedHint': 'Usage not tied to an account, such as days recorded before CodeBurn tracked accounts.',
+
     'shared.aboutModal.closeAria': 'Close About',
     'shared.aboutModal.tagline': 'Know where every token goes, across every AI coding tool.',
     'shared.aboutModal.linksTitle': 'Links',
@@ -253,6 +259,12 @@ export const shared: SectionCatalog = {
     'shared.usd.cacheWrite': 'Écriture cache',
     'shared.usd.calls': 'Appels',
     'shared.usd.estimated': '~ coût estimé (calculé à partir de jetons estimés)',
+
+    'shared.account.byAccount': 'Par compte',
+    'shared.account.other': 'Autre',
+    'shared.account.otherHint': "Utilisation d'un compte que CodeBurn n'a pu associer à aucune connexion sur cette machine.",
+    'shared.account.unattributed': 'Non attribué',
+    'shared.account.unattributedHint': 'Utilisation rattachée à aucun compte, par exemple les jours enregistrés avant que CodeBurn ne suive les comptes.',
 
     'shared.aboutModal.closeAria': 'Fermer À propos',
     'shared.aboutModal.tagline': 'Sachez où va chaque token, sur tous vos outils de codage IA.',
@@ -393,6 +405,12 @@ export const shared: SectionCatalog = {
     'shared.usd.calls': '呼び出し',
     'shared.usd.estimated': '~ 推定コスト(推定トークン数から算出)',
 
+    'shared.account.byAccount': 'アカウント別',
+    'shared.account.other': 'その他',
+    'shared.account.otherHint': 'このマシンのどのログインとも一致しなかったアカウントの利用分です。',
+    'shared.account.unattributed': '未割り当て',
+    'shared.account.unattributedHint': 'どのアカウントにも紐付かない利用分です(CodeBurnがアカウントを記録する前の日など)。',
+
     'shared.aboutModal.closeAria': '「概要」を閉じる',
     'shared.aboutModal.tagline': 'あらゆるAIコーディングツールで、トークンの行方をすべて把握。',
     'shared.aboutModal.linksTitle': 'リンク',
@@ -531,6 +549,12 @@ export const shared: SectionCatalog = {
     'shared.usd.cacheWrite': '캐시 쓰기',
     'shared.usd.calls': '호출',
     'shared.usd.estimated': '~ 추정 비용(추정 토큰 수로 산출)',
+
+    'shared.account.byAccount': '계정별',
+    'shared.account.other': '기타',
+    'shared.account.otherHint': '이 기기의 어떤 로그인과도 일치하지 않은 계정의 사용량입니다.',
+    'shared.account.unattributed': '미지정',
+    'shared.account.unattributedHint': '어떤 계정에도 연결되지 않은 사용량입니다(CodeBurn이 계정을 기록하기 전의 날짜 등).',
 
     'shared.aboutModal.closeAria': '정보 닫기',
     'shared.aboutModal.tagline': '모든 AI 코딩 도구에서 모든 토큰의 사용처를 확인하세요.',
@@ -671,6 +695,12 @@ export const shared: SectionCatalog = {
     'shared.usd.calls': '调用',
     'shared.usd.estimated': '~ 估算成本(按估算的 token 数计价)',
 
+    'shared.account.byAccount': '按账户',
+    'shared.account.other': '其他',
+    'shared.account.otherHint': '无法与本机任何登录匹配的账户的用量。',
+    'shared.account.unattributed': '未归属',
+    'shared.account.unattributedHint': '未关联到任何账户的用量，例如 CodeBurn 开始记录账户之前的日期。',
+
     'shared.aboutModal.closeAria': '关闭关于',
     'shared.aboutModal.tagline': '掌握每个 Token 的去向，覆盖所有 AI 编程工具。',
     'shared.aboutModal.linksTitle': '链接',
@@ -809,6 +839,12 @@ export const shared: SectionCatalog = {
     'shared.usd.cacheWrite': '快取寫入',
     'shared.usd.calls': '呼叫',
     'shared.usd.estimated': '~ 估算成本(依估算的 token 數計價)',
+
+    'shared.account.byAccount': '依帳戶',
+    'shared.account.other': '其他',
+    'shared.account.otherHint': '無法與本機任何登入相符的帳戶用量。',
+    'shared.account.unattributed': '未歸屬',
+    'shared.account.unattributedHint': '未關聯到任何帳戶的用量，例如 CodeBurn 開始記錄帳戶之前的日期。',
 
     'shared.aboutModal.closeAria': '關閉關於',
     'shared.aboutModal.tagline': '掌握每個 Token 的去向，涵蓋所有 AI 程式設計工具。',

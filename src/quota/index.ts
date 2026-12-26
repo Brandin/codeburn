@@ -9,7 +9,9 @@ import { existsSync } from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
 
-import { renderTable } from '../text-table.js'
+import type { CodexAccountHome } from '../codex-accounts.js'
+
+import { renderTable, type TableRow } from '../text-table.js'
 import { filterProjectsByClaudeConfigSource, parseAllSessions } from '../parser.js'
 import { getClaudeConfigDirs, type ClaudeConfigSource } from '../providers/claude.js'
 import { buildPeriodData } from '../usage-aggregator.js'
@@ -28,6 +30,8 @@ import { fetchGeminiQuota } from './gemini.js'
 import { fetchGrokQuota } from './grok.js'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot.js'
 import { fetchKimiQuota } from './kimi.js'
+import type { PlatformAccountReport } from './openai-platform.js'
+import type { GrokBuildAccountReport } from './grok-build.js'
 import { CLAUDE_ACCOUNT_KEY, MAX_READING_AGE_MS, loadLastReadings, lockLastReadings, saveLastReadings, toLastReading, type LastReading } from './last-reading.js'
 import { KEYCHAIN_TIMEOUT_MS, readKeychainPassword, type KeychainOutcome } from './security.js'
 import { footerHasStep, type ProviderName, type QuotaProvider } from './types.js'
@@ -104,11 +108,35 @@ export type ClaudeProfileToday = {
  *  account is known to be signed in, or CodeBurn cannot tell which one is. */
 export type RememberedAccount = { id: string; label: string; state: 'otherAccountSignedIn' | 'signedInAccountUnknown'; lastReading: LastReading }
 
+/** One Codex login's live limit. Present only for multiple distinct logins.
+ *  `providers[]` still carries the ~/.codex login as `codex`. */
+export type CodexAccountReport = {
+  exportKey?: string
+  checkedAt?: string
+  id: string
+  label: string
+  path: string
+  available: boolean
+  plan?: string
+  windows: QuotaCommandWindow[]
+  error?: string
+  notes?: string[]
+}
+
+export type { PlatformAccountReport } from './openai-platform.js'
+export type { GrokBuildAccountReport } from './grok-build.js'
+
 export type QuotaReport = {
   providers: QuotaCommandProvider[]
   claudeProfiles?: ClaudeProfileReport[]
   /** Claude accounts seen live before that no folder is signed in to now, each with its last reading. */
   claudeAccounts?: RememberedAccount[]
+  codexAccounts?: CodexAccountReport[]
+  /** One report per OpenAI Platform key, present whenever a key is configured.
+   *  `providers[]` carries the first (personal/default) as `openai-platform`. */
+  platformAccounts?: PlatformAccountReport[]
+  /** One report per Grok Build API key. The Grok CLI login stays in `providers[]`. */
+  grokBuildAccounts?: GrokBuildAccountReport[]
 }
 export type ProviderReader = (signal: AbortSignal, readCursorKeychain: CursorKeychainReader) => Promise<QuotaProvider>
 
@@ -135,8 +163,8 @@ const READERS: { id: ProviderName; name: string; read: ProviderReader }[] = [
   { id: 'commandcode', name: 'Command Code', read: async signal => (await fetchCommandCodeQuota({ signal })).quota },
 ]
 
-/** What `codeburn quota --provider` takes. */
-export const QUOTA_PROVIDER_IDS: string[] = READERS.map(entry => entry.id)
+/** Quota readers and the two key-based account sources. */
+export const QUOTA_PROVIDER_IDS: readonly string[] = [...READERS.map(entry => entry.id), 'openai-platform', 'grok-build']
 
 /** Grok Bot is an optional desktop app rather than a signed-in account. With
  *  the app absent its reader would still answer — with the Cursor allowance of
@@ -324,6 +352,65 @@ export async function claudeTodayBySource(sources: ClaudeConfigSource[]): Promis
   return bySource
 }
 
+function readCodexAccount(home: CodexAccountHome, signal: AbortSignal): Promise<QuotaProvider> {
+  return fetchCodexQuota({
+    signal,
+    allowKeychain: false,
+    authPath: home.authPath,
+    // App-support auth is a different product login. A path Codex does not write
+    // keeps a missing file from being filled in with that other account.
+    openaiAuthPath: join(home.path, 'auth.openai-app.json'),
+  }).then(result => result.quota)
+}
+
+function accountFromProvider(home: CodexAccountHome, row: QuotaCommandProvider): CodexAccountReport {
+  return {
+    id: home.id,
+    label: home.label,
+    path: home.path,
+    available: row.available,
+    ...(row.plan ? { plan: row.plan } : {}),
+    windows: row.windows,
+    ...(row.error ? { error: row.error } : {}),
+    ...(row.notes?.length ? { notes: row.notes } : {}),
+  }
+}
+
+async function collectCodexQuota(
+  homes: CodexAccountHome[],
+  readDefault: () => Promise<QuotaCommandProvider>,
+  readHome: typeof readCodexAccount,
+  timeoutMs: number,
+): Promise<{ provider: QuotaCommandProvider; accounts?: CodexAccountReport[] }> {
+  // Only a known workspace match can replace the default read. Without
+  // ~/.codex/auth.json, discovery can also return just the pinned homes.
+  const pinnedIndex = homes.findIndex(home => home.matchesPrimary)
+  const primary = pinnedIndex < 0 ? await readDefault() : undefined
+  if (primary && homes.length < 2) return { provider: primary }
+  const primaryCheckedAt = new Date().toISOString()
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const timedOut = new Promise<'timeout'>(resolve => { controller.signal.addEventListener('abort', () => resolve('timeout')) })
+  try {
+    const readings = await Promise.all(homes.map(async home => {
+      if (home.primary && primary) return { home, row: primary, checkedAt: primaryCheckedAt }
+      const quota = await Promise.race([readHome(home, controller.signal), timedOut])
+      const row = quota === 'timeout' ? timedOutRow('codex', 'Codex') : toCommandProvider('codex', 'Codex', quota)
+      return { home, row, checkedAt: new Date().toISOString() }
+    }))
+    const provider = primary ?? readings[pinnedIndex]!.row
+    if (homes.length < 2) return { provider }
+    const accounts = readings.map(({ home, row, checkedAt }) => {
+      const account = accountFromProvider(home, row)
+      return home.exportKey ? { ...account, exportKey: home.exportKey, checkedAt } : account
+    })
+    return { provider, accounts }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function toProfileRow(source: ClaudeConfigSource, quota: QuotaProvider | 'timeout'): ClaudeProfileReport {
   const row: QuotaCommandProvider = quota === 'timeout'
     ? timedOutRow('claude', 'Claude')
@@ -353,16 +440,40 @@ export async function collectQuota(options: {
   claudeProfileReader?: (source: ClaudeConfigSource, signal: AbortSignal) => Promise<QuotaProvider>
   /** Overridable so tests can answer today totals without a parse. */
   claudeToday?: (sources: ClaudeConfigSource[]) => Promise<Map<string, ClaudeProfileToday>>
+  /** Real scan from `codeburn quota`. Absent in tests, so a machine with two
+   *  Codex logins is not contacted while another provider is under test. */
+  codexAccountHomes?: () => Promise<CodexAccountHome[]>
+  codexAccountReader?: (home: CodexAccountHome, signal: AbortSignal) => Promise<QuotaProvider>
+  /** Real reader from `codeburn quota` (collectOpenAIPlatformAccounts). Absent
+   *  in tests, so no admin key is ever used while another provider is under test. */
+  openaiPlatformAccounts?: (opts: { timeoutMs: number }) => Promise<PlatformAccountReport[]>
+  /** Real reader from `codeburn quota` (collectGrokBuildAccounts). Absent in tests. */
+  grokBuildAccounts?: (opts: { timeoutMs: number }) => Promise<GrokBuildAccountReport[]>
+  /** One provider id (QUOTA_PROVIDER_IDS) or 'all' (default). Any other
+   *  provider is not read at all, its credentials included; the payload keeps
+   *  its shape with only that provider's rows. */
+  provider?: string
   /** Keep each live reading in the cache folder and show the kept one when a live read fails. */
   remember?: boolean
   now?: () => Date
 } = {}): Promise<QuotaReport> {
-  const readers = options.readers ?? availableReaders()
+  const only = options.provider && options.provider !== 'all' ? options.provider : null
+  const wants = (id: string) => only === null || only === id
+  const readers = (options.readers ?? availableReaders()).filter(entry => wants(entry.id))
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const detail = options.claudeProfileDetail ?? 'list'
+  const platformTask = options.openaiPlatformAccounts && wants('openai-platform')
+    ? options.openaiPlatformAccounts({ timeoutMs }).catch(() => [] as PlatformAccountReport[])
+    : Promise.resolve([] as PlatformAccountReport[])
+  const grokBuildTask = options.grokBuildAccounts && (wants('grok') || wants('grok-build'))
+    ? options.grokBuildAccounts({ timeoutMs }).catch(() => [] as GrokBuildAccountReport[])
+    : Promise.resolve([] as GrokBuildAccountReport[])
+  const homesTask = options.codexAccountHomes && wants('codex')
+    ? options.codexAccountHomes().catch(() => [] as CodexAccountHome[])
+    : Promise.resolve([] as CodexAccountHome[])
   // Profiles exist only when two or more config directories are really on disk; a missing
   // directory in CLAUDE_CONFIG_DIRS is not a profile.
-  const discovered = detail === 'none' ? [] : await claudeAccounts().catch(() => [])
+  const discovered = detail === 'none' || !wants('claude') ? [] : await claudeAccounts().catch(() => [])
   const sources = discovered.filter(source => existsSync(source.path))
   const profileSources = sources.length > 1 ? sources : []
   const firstSource = sources[0] ?? discovered[0]
@@ -378,7 +489,7 @@ export async function collectQuota(options: {
   let cursorKeychain: Promise<KeychainOutcome> | undefined
   const readCursorKeychain: CursorKeychainReader = (service, accounts) =>
     (cursorKeychain ??= readKeychainPassword(service, accounts))
-  const providersTask = Promise.all(readers.map(async entry => {
+  const readProvider = async (entry: typeof readers[number]) => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const timedOut = new Promise<'timeout'>(resolve => { controller.signal.addEventListener('abort', () => resolve('timeout')) })
@@ -391,6 +502,15 @@ export async function collectQuota(options: {
     } finally {
       clearTimeout(timer)
     }
+  }
+  let codexAccounts: CodexAccountReport[] | undefined
+  const providersTask = Promise.all(readers.map(async entry => {
+    if (entry.id !== 'codex' || !options.codexAccountHomes) return readProvider(entry)
+    const { provider, accounts } = await collectCodexQuota(
+      await homesTask, () => readProvider(entry), options.codexAccountReader ?? readCodexAccount, timeoutMs,
+    )
+    codexAccounts = accounts
+    return provider
   }))
   const profilesTask: Promise<{ rows: ClaudeProfileReport[]; today: Map<string, ClaudeProfileToday> } | undefined> = profileSources.length === 0
     ? Promise.resolve(undefined)
@@ -471,14 +591,35 @@ export async function collectQuota(options: {
     }
   }
   let remembered: RememberedAccount[] = []
-  if (options.remember) {
+  if (options.remember && providers.length > 0) {
     const lock = await lockLastReadings()
     remembered = await rememberReadings(providers, claudeProfiles ?? [], rowSource, loginsBefore, profileSources.length > 0, options.now?.() ?? new Date(), lock !== null).catch(() => [])
     await lock?.release()
   }
-  const report: QuotaReport = claudeProfiles === undefined ? { providers } : { providers, claudeProfiles }
-  if (remembered.length > 0) report.claudeAccounts = remembered
-  return report
+  const platformAccounts = await platformTask
+  if (platformAccounts.length > 0) providers.push(platformProviderRow(platformAccounts[0]!))
+  const grokBuildAccounts = await grokBuildTask
+
+  return {
+    providers,
+    ...(claudeProfiles === undefined ? {} : { claudeProfiles }),
+    ...(remembered.length > 0 ? { claudeAccounts: remembered } : {}),
+    ...(codexAccounts === undefined ? {} : { codexAccounts }),
+    ...(platformAccounts.length > 0 ? { platformAccounts } : {}),
+    ...(grokBuildAccounts.length > 0 ? { grokBuildAccounts } : {}),
+  }
+}
+
+/** The providers[] row for OpenAI Platform: the first account's ring. */
+function platformProviderRow(account: PlatformAccountReport): QuotaCommandProvider {
+  return {
+    id: 'openai-platform',
+    name: 'OpenAI Platform',
+    available: account.available,
+    windows: account.windows,
+    ...(account.error ? { error: account.error } : {}),
+    ...(account.notes?.length ? { notes: account.notes } : {}),
+  }
 }
 
 /** What `codeburn quota` asks for. Each Claude folder's own login is read for the table only when a person
@@ -487,7 +628,7 @@ export function quotaCommandOptions(opts: { json: boolean; claudeProfiles?: bool
   const { provider, ...rest } = opts
   if (provider && provider !== 'all') {
     const readers = availableReaders().filter(entry => entry.id === provider)
-    return { ...quotaCommandOptions(rest), readers, ...(provider === 'claude' ? {} : { claudeProfileDetail: 'none' as const }) }
+    return { ...quotaCommandOptions(rest), provider, readers, ...(provider === 'claude' ? {} : { claudeProfileDetail: 'none' as const }) }
   }
   if (opts.json) return { claudeProfileDetail: opts.claudeProfiles ? 'full' : 'list', remember: true }
   return opts.tty
@@ -635,6 +776,36 @@ function resetLabel(iso: string | undefined): string {
   return Number.isNaN(at.getTime()) ? '' : at.toLocaleString()
 }
 
+// Notes and errors run across the Window, Used and Resets columns and wrap
+// there, never wider than the window rows make the table or this, whichever
+// is wider: wide enough for the billing link on one line.
+const NOTE_WIDTH = 76
+
+function pushProviderRows(rows: TableRow[], title: string, windows: QuotaCommandWindow[], error: string | undefined, notes: string[] | undefined): void {
+  if (windows.length === 0) {
+    rows.push({ lead: [title], span: error ?? 'Not connected' })
+    for (const note of notes ?? []) rows.push({ lead: [''], span: note })
+    return
+  }
+  windows.forEach((window, index) => {
+    rows.push([index === 0 ? title : '', window.label, `${window.usedPct}%`, resetLabel(window.resetsAt)])
+  })
+  for (const note of notes ?? []) rows.push({ lead: [''], span: note })
+}
+
+// A connected account without a ring still has its spend to say, so its first
+// note leads the block instead of "Not connected".
+function pushPlatformRows(rows: TableRow[], account: PlatformAccountReport): void {
+  const title = `OpenAI Platform ${account.label}`
+  const notes = [...(account.notes ?? []), `Billing: ${account.billingUrl}`]
+  if (account.windows.length === 0 && account.available) {
+    rows.push({ lead: [title], span: notes[0]! })
+    for (const note of notes.slice(1)) rows.push({ lead: [''], span: note })
+    return
+  }
+  pushProviderRows(rows, title, account.windows, account.error, notes)
+}
+
 /** Message lines short enough that one long message does not widen the whole column. */
 function wrap(text: string, width = 60): string[] {
   const lines: string[] = []
@@ -660,7 +831,8 @@ function firstPerAccount<T extends { account?: ClaudeAccountRef; available?: boo
 }
 
 export function renderQuotaTable(report: QuotaReport, opts: { color?: boolean; now?: Date } = {}): string {
-  const rows: string[][] = []
+  const rows: TableRow[] = []
+  const codexAccounts = report.codexAccounts && report.codexAccounts.length > 1 ? report.codexAccounts : undefined
   const now = opts.now ?? new Date()
   // Profiles carry windows only once each account was read; then they replace the single claude row.
   // The same account signed in through two folders is shown once.
@@ -678,8 +850,32 @@ export function renderQuotaTable(report: QuotaReport, opts: { color?: boolean; n
       : [provider.account ? { ...provider, name: `Claude · ${cleanLabel(provider.account.label)}` } : provider]
     return [...live, ...remembered]
   })
+  // API keys have their own limits. Keep them beside the CLI login when
+  // present and show them alone for --provider grok-build.
+  if (report.grokBuildAccounts?.length) {
+    const cli = blocks.findIndex(row => row.id === 'grok')
+    blocks.splice(cli + 1, 0, { id: 'grok-build', name: 'Grok Build', windows: [] })
+  }
   const noLogin: string[] = []
   for (const provider of blocks) {
+    if (provider.id === 'openai-platform' && report.platformAccounts?.length) {
+      for (const account of report.platformAccounts) pushPlatformRows(rows, account)
+      continue
+    }
+    if (provider.id === 'grok-build' && report.grokBuildAccounts?.length) {
+      for (const account of report.grokBuildAccounts) {
+        const title = account.plan ? `Grok ${account.label} (${account.plan})` : `Grok ${account.label}`
+        pushProviderRows(rows, title, account.windows, account.error, account.notes)
+      }
+      continue
+    }
+    if (provider.id === 'codex' && codexAccounts) {
+      for (const account of codexAccounts) {
+        const title = account.plan ? `Codex ${account.label} (${account.plan})` : `Codex ${account.label}`
+        pushProviderRows(rows, title, account.windows, account.error, account.notes)
+      }
+      continue
+    }
     const last = provider.windows.length === 0 ? provider.lastReading : undefined
     if (last) {
       const at = new Date(last.at)
@@ -711,7 +907,7 @@ export function renderQuotaTable(report: QuotaReport, opts: { color?: boolean; n
     for (const note of provider.notes ?? []) noteLines(note).forEach(line => rows.push(['', line, '', '']))
   }
   const columns = [{ header: 'Provider' }, { header: 'Window' }, { header: 'Used', right: true }, { header: 'Resets' }]
-  const table = renderTable(columns, rows, { color: opts.color })
+  const table = renderTable(columns, rows, { color: opts.color, minSpanWidth: NOTE_WIDTH })
   return noLogin.length === 0 ? table
     : `${table}\nNo login found for ${noLogin.join(', ')}. Run codeburn quota --format json to see where CodeBurn looked.`
 }

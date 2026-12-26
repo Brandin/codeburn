@@ -37,8 +37,10 @@ import zerostack from '../assets/providers/zerostack.png'
 
 /* Keys are CLI provider ids (`src/providers`, `allProviderNames()`), not brand
    names: `kimicode` and `cline-cli` ship the same artwork as the sibling id they
-   are a flavour of, and Grok Build kept the logo it had as Cursor. Codebuff, DeepSeek Harness, LingTai TUI, OMP, Open Design,
-   OpenClaude and Quick Desktop have no artwork yet and fall back to the initial. */
+   are a flavour of, Grok Build keeps the Cursor logo, and
+   `openai-platform` shares OpenAI's mark with `codex`.
+   Codebuff, DeepSeek Harness, LingTai TUI, OMP, Open Design, OpenClaude and
+   Quick Desktop have no artwork yet and fall back to the initial. */
 const SINGLE_LOGOS: Record<string, string> = {
   antigravity,
   claude,
@@ -75,6 +77,7 @@ const THEMED_LOGOS: Record<string, { light: string; dark: string }> = {
   'cursor-agent': { light: cursorLight, dark: cursorDark },
   grok: { light: cursorLight, dark: cursorDark },
   grokbot: { light: grokLight, dark: grokDark },
+  'openai-platform': { light: openaiLight, dark: openaiDark },
   opencode: { light: opencodeLight, dark: opencodeDark },
   qwen: { light: qwenLight, dark: qwenDark },
 }

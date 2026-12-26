@@ -9,6 +9,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { USD, formatCurrency } from './currency'
+import type { ProviderAccountRow } from './payload'
 
 export type LiveSession = {
   id: string
@@ -44,8 +45,23 @@ export type GlanceToday = {
 
 /// Both halves are absent for different reasons: no live-session block means the CLI never
 /// said (so the section hides rather than claiming nothing is running), no today means no
-/// today payload has come back yet.
-export type Glance = { liveSessions: LiveSessionsBlock | null; today: GlanceToday | null }
+/// today payload has come back yet. `providerAccounts` is today's per-login split of each
+/// provider whose row carried one, keyed by provider id; absent on older tray builds and on
+/// a day no provider split.
+export type ProviderToday = {
+  cost: number
+  calls: number
+  sessions: number
+  hasUsage?: boolean
+}
+
+export type Glance = {
+  liveSessions: LiveSessionsBlock | null
+  today: GlanceToday | null
+  providerAccounts?: Record<string, ProviderAccountRow[]> | null
+  /// Today's own activity for each CLI provider id. Absent on older tray builds.
+  providerToday?: Record<string, ProviderToday> | null
+}
 
 export const EMPTY_GLANCE: Glance = { liveSessions: null, today: null }
 
@@ -107,6 +123,85 @@ export function sessionsForSource(glance: Glance, sourceId: string): LiveSession
   )
 }
 
+const NO_SPEND: GlanceToday = {
+  cost: 0,
+  calls: 0,
+  sessions: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+}
+
+/// One login's share of today, for a ring that stands for that login alone. Null when today's
+/// row for the provider named no split, since there is then no telling whose day it was. Once
+/// a split is present its rows sum to the provider's day, so a login with no row of its own
+/// spent nothing today and reads as zero rather than unknown.
+export function todayForAccount(glance: Glance, providerId: string, accountId: string): GlanceToday | null {
+  const rows = glance.providerAccounts?.[providerId]
+  if (!rows || rows.length < 2) return null
+  const row = rows.find((r) => r.id === accountId)
+  if (!row) return NO_SPEND
+  return {
+    cost: row.cost,
+    calls: row.calls,
+    sessions: row.sessions,
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
+    cacheReadTokens: row.cacheReadTokens,
+    cacheWriteTokens: row.cacheWriteTokens,
+  }
+}
+
+function dayHasActivity(row: { cost: number; calls: number; sessions: number; hasUsage?: boolean } | null | undefined): boolean {
+  return !!row && (row.hasUsage === true || row.cost > 0 || row.calls > 0 || row.sessions > 0)
+}
+
+/// Cursor's dock ring stands for the editor and the agent CLI. T3 Code Grok Build
+/// sessions land under `cursor-agent`, so that row is this ring's day too.
+function providerTodayIds(providerId: string): string[] {
+  return providerId === 'cursor' ? ['cursor', 'cursor-agent'] : [providerId]
+}
+
+/// Whether this rail row is in use right now or spent on its own today.
+/// The glance `today` block is every provider combined, so it is not a reason to keep one
+/// provider's ring: Codex spend must not read as Claude still being used.
+export function railRowInUse(
+  glance: Glance,
+  row: {
+    providerId: string
+    accountId?: string
+    profileSourceId?: string
+    ownToday?: { cost: number; calls: number; sessions: number } | null
+    platformTodayUsd?: number
+  },
+): boolean {
+  if ((row.platformTodayUsd ?? 0) > 0 || dayHasActivity(row.ownToday)) return true
+  if (row.profileSourceId) {
+    return (sessionsForSource(glance, row.profileSourceId)?.length ?? 0) > 0
+  }
+  if ((sessionsFor(glance, row.providerId)?.length ?? 0) > 0) return true
+  if (providerTodayIds(row.providerId).some((id) => dayHasActivity(glance.providerToday?.[id]))) return true
+  const accounts = glance.providerAccounts?.[row.providerId]
+  if (!accounts) return false
+  const mine = row.accountId ? accounts.filter((account) => account.id === row.accountId) : accounts
+  return mine.some((account) => dayHasActivity(account))
+}
+
+/// The today block one Dock ring draws. A ring that stands for one login draws that login's
+/// share or none: every provider's total under a login's name would read as that login's day,
+/// and would turn into its own share the moment a second login spent. A day only one login
+/// has used names no split (the CLI splits a row only between two named accounts), so neither
+/// login's ring draws a day then. A Claude profile ring draws its own totals when it has
+/// them; every other ring draws the glance's.
+export function ringToday(
+  glance: Glance,
+  ring: { providerId: string; accountId?: string; profileToday?: GlanceToday | null },
+): GlanceToday | null {
+  if (ring.accountId !== undefined) return todayForAccount(glance, ring.providerId, ring.accountId)
+  return ring.profileToday ?? glance.today
+}
+
 export function runningLabel(count: number): string {
   if (count === 0) return 'none running'
   return count === 1 ? '1 running' : `${count} running`
@@ -138,6 +233,7 @@ const TODAY_ALL = {
   days: [] as string[],
   scope: 'local',
   claudeConfigSource: null,
+  account: null,
   includeOptimize: false,
 }
 

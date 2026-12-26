@@ -1,0 +1,25 @@
+{
+  "object": "page",
+  "data": [
+    {
+      "object": "bucket",
+      "start_time": 1793059200,
+      "end_time": 1793145600,
+      "results": [
+        { "object": "organization.usage.completions.result", "model": "gpt-5.6-2026-08-01", "input_tokens": 100000, "input_cached_tokens": 40000, "input_uncached_tokens": 55000, "input_cache_write_tokens": 5000, "output_tokens": 20000, "num_model_requests": 12, "project_id": null, "user_id": null, "api_key_id": null, "batch": null, "service_tier": null },
+        { "object": "organization.usage.completions.result", "model": "gpt-4o-mini-2024-07-18", "input_tokens": 1000, "input_cached_tokens": 0, "output_tokens": 200, "num_model_requests": 1, "project_id": null, "user_id": null, "api_key_id": null, "batch": null, "service_tier": null }
+      ]
+    },
+    {
+      "object": "bucket",
+      "start_time": 1793145600,
+      "end_time": 1793232000,
+      "results": [
+        { "object": "organization.usage.completions.result", "model": "gpt-5.6-2026-08-01", "input_tokens": 30000, "input_cached_tokens": 10000, "input_uncached_tokens": 20000, "input_cache_write_tokens": 0, "output_tokens": 7000, "num_model_requests": 4, "project_id": null, "user_id": null, "api_key_id": null, "batch": null, "service_tier": null },
+        { "object": "organization.usage.completions.result", "model": "gpt-4.1-2025-04-14", "input_tokens": 5000, "input_cached_tokens": 1000, "output_tokens": 300, "num_model_requests": 2, "project_id": null, "user_id": null, "api_key_id": null, "batch": null, "service_tier": null }
+      ]
+    }
+  ],
+  "has_more": true,
+  "next_page": "page_usage_2"
+}

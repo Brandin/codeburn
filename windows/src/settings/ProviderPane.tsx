@@ -6,6 +6,8 @@ import { QUOTA_CADENCES, subscribeSettings, writeSettings, type AppSettings } fr
 import { homePath } from '../lib/platform'
 import { Field, Group, Note, Pane, Row, Select, Switch } from './controls'
 import { CheckCircleIcon, KeySlashIcon, RetryIcon, WarningIcon, XIcon } from '../components/Icons'
+import { OPENAI_PLATFORM_ID } from '../lib/openaiPlatform'
+import { OpenAIPlatformPane } from './OpenAIPlatformPane'
 
 /// One pane per provider the CLI has a live quota adapter for, from the mac's
 /// ClaudeSettingsTab / CodexSettingsTab / ... and GenericProviderSettingsTab.
@@ -36,7 +38,7 @@ const GUIDANCE: Record<string, string> = {
 /// read-only: nothing is copied into a store of CodeBurn's own.
 const HOW_IT_WORKS: Record<string, string> = {
   claude: 'Claude quota is read from the Claude Code credentials already on this machine, then checked against Anthropic. Only the plan and the rate-limit windows come back; no conversation content is read.',
-  codex: 'Codex quota follows the authoritative %USERPROFILE%\\.codex\\auth.json session directly. Only ChatGPT-mode auth (Plus, Pro, Team, Business, Edu, Enterprise) reports rate-limit windows; API-key users are billed per request and have a different reporting surface. Credit-metered workspaces report their monthly credit allowance instead.',
+  codex: 'Codex quota follows the ChatGPT login in %USERPROFILE%\\.codex\\auth.json, which is the account the Codex app is signed into. A sibling folder such as %USERPROFILE%\\.codex_personal or %USERPROFILE%\\.codex_business, or any folder listed as codexHomes in the CodeBurn config, is read on its own, so each workspace shows its own limit. The app rewrites .codex when you switch accounts there; a .codex_personal login stays Personal. A folder signed into a workspace another folder already covers is not shown again. Only ChatGPT-mode auth (Plus, Pro, Team, Business, Edu, Enterprise) reports rate-limit windows. API-key users are billed per request. Credit-metered workspaces report their monthly credit allowance instead.',
   gemini: 'Gemini quota reads %USERPROFILE%\\.gemini\\oauth_creds.json read-only and asks Google Code Assist. Tokens stay in memory. If it shows as expired, run the Gemini CLI once to refresh your login, then click Retry.',
   copilot: 'Copilot quota reads a GitHub token that is already on this machine, read-only: the editor plugin files under %LOCALAPPDATA%\\github-copilot first, then the Copilot CLI files. Usage tracking works without any of this; only the live quota bars need a token.',
   antigravity: 'Antigravity quota talks to the local Antigravity language server on 127.0.0.1 only. Nothing leaves the machine and no credential files are read. If it shows as disconnected, start the Antigravity app, then click Retry.',
@@ -56,6 +58,8 @@ type Props = {
 }
 
 export function ProviderPane({ id, name, quota }: Props) {
+  // The one provider with a credential to enter here rather than one to go and sign in to.
+  if (id === OPENAI_PLATFORM_ID) return <OpenAIPlatformPane quota={quota} />
   const summary = summaryFor(quota, id)
   const connection: Connection | null = summary?.connection ?? null
   const guidance = GUIDANCE[id] ?? 'Sign in with the provider app or CLI, then click Retry.'
@@ -106,12 +110,14 @@ export function ProviderPane({ id, name, quota }: Props) {
             </button>
           </div>
         </div>
-        {summary && summary.windows.length > 0 && (
+        {summary && summary.windows.length > 0 && !(id === 'codex' && quota.codexAccounts.length > 1) && (
           <Note>
             {summary.windows.map(window => `${window.label} ${Math.round(window.usedPct)}%`).join('  ·  ')}
           </Note>
         )}
       </Group>
+
+      {id === 'codex' && quota.codexAccounts.length > 1 && <CodexAccounts quota={quota} />}
 
       {id === 'claude' && <ClaudeConfigDirs />}
 
@@ -125,6 +131,28 @@ export function ProviderPane({ id, name, quota }: Props) {
         <Note>{HOW_IT_WORKS[id] ?? `${name} quota comes from the codeburn CLI, which reads the credential the provider's own tools left on this machine.`}</Note>
       </Group>
     </Pane>
+  )
+}
+
+function CodexAccounts({ quota }: { quota: QuotaState }) {
+  return (
+    <Group
+      title="Accounts"
+      footer="Each folder is a separate Codex login. The Codex app writes the one in .codex and replaces it when you switch accounts. .codex_personal and .codex_business stay put. Add any other folder as codexHomes in the CodeBurn config."
+    >
+      {quota.codexAccounts.map(account => {
+        const usage = account.available
+          ? [account.plan, ...account.windows.map(window => `${window.label} ${Math.round(window.usedPct)}%`)].filter(Boolean).join('  ·  ')
+          : account.error ?? 'Not connected'
+        return (
+          <Row
+            key={account.id}
+            label={account.label}
+            hint={<span className="stg-path">{account.path ? `${account.path} · ${usage}` : usage}</span>}
+          />
+        )
+      })}
+    </Group>
   )
 }
 

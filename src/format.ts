@@ -49,6 +49,27 @@ export function excludedGatewayNote(excludedGatewayCostUSD: number): string | nu
     : null
 }
 
+/// Same footnote for OpenAI Platform org usage: local tools that call the API
+/// with a key from the same org record those requests themselves.
+export function excludedOpenAIPlatformNote(excludedCostUSD: number): string | null {
+  return excludedCostUSD !== 0
+    ? `excludes ${formatCost(excludedCostUSD)} of OpenAI Platform org usage (local tools using an API key from that org may already count it). To include it, run codeburn platform-totals on`
+    : null
+}
+
+/// The footnote for one held-out aggregate-only provider, or null when it
+/// excluded nothing (or is not one of them).
+export function excludedProviderNote(provider: string, excludedCostUSD: number): string | null {
+  if (provider === 'vercel-gateway') return excludedGatewayNote(excludedCostUSD)
+  if (provider === 'openai-platform') return excludedOpenAIPlatformNote(excludedCostUSD)
+  return null
+}
+
+/// Every footnote for a period's held-out providers, in the given order.
+export function excludedProviderNotes(excluded: ReadonlyArray<{ provider: string; costUSD: number }>): string[] {
+  return excluded.flatMap(e => excludedProviderNote(e.provider, e.costUSD) ?? [])
+}
+
 export function formatTokens(n: number): string {
   // Guard against Infinity / NaN / negatives that would otherwise leak into
   // the UI as "Infinity" or "NaN" strings when an upstream calculation glitches.

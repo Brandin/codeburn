@@ -56,12 +56,14 @@ function QuotaRow({ window }: { window: QuotaWindow }) {
 }
 
 function disconnectedMessage(quota: QuotaSummary): string {
+  if (quota.id === 'openai-platform') return 'Add an organization Admin key in Settings to read OpenAI Platform spend.'
   if (quota.id === 'codex') return 'Sign in with `codex` (ChatGPT mode) to track quota.'
   if (quota.id === 'claude') return 'Sign in to Claude Code to track quota.'
   return 'Sign in to track quota.'
 }
 
 function reconnectTitle(quota: QuotaSummary): string {
+  if (quota.id === 'openai-platform') return `${quota.name} key refused`
   return `Reconnect ${quota.name}`
 }
 
@@ -72,6 +74,7 @@ function reconnectReason(quota: QuotaSummary): string {
 }
 
 function reconnectInstruction(quota: QuotaSummary): string {
+  if (quota.id === 'openai-platform') return 'Add an organization Admin key in Settings, under OpenAI Platform.'
   if (quota.id === 'codex') return 'Run `codex login` in your terminal, then click Reconnect.'
   if (quota.id === 'claude') return 'Open Claude Code in your terminal and type `/login`, then click Reconnect.'
   return `Sign in to ${quota.name} again in your terminal, then click Reconnect.`

@@ -24,6 +24,14 @@ export function sameCodexHome(a: string, b: string): boolean {
   return resolveHome(a) === resolveHome(b)
 }
 
+/** Identity of a path on disk: its realpath (the resolved path when it does not
+ *  exist), case-folded on win32, where paths compare case-insensitively. Two
+ *  paths with the same key are one tree, however many links lead to it. */
+export function physicalPathKey(path: string): string {
+  const real = resolveHome(path)
+  return process.platform === 'win32' ? real.toLowerCase() : real
+}
+
 /** True when `dir` is a Codex home nested under a launcher nest, and a distinct
  *  primary Codex home exists. Gate for overlap-only filtering — it does not by
  *  itself drop sessions. The production no-arg factory uses this to walk both

@@ -37,6 +37,15 @@ pub struct Glance {
     /// reaches the page without a change here.
     pub live_sessions: Option<Value>,
     pub today: Option<Today>,
+    /// Today's per-login split of each provider whose row carried one (Codex Personal /
+    /// Business), keyed by provider id, so a ring that stands for one login can draw its own
+    /// day. The rows hold resolved ids and labels only, passed through untouched.
+    pub provider_accounts: Option<Value>,
+    /// Today's per-provider activity, keyed by CLI provider id. The combined `today`
+    /// block cannot keep one unread ring: Codex spend must not read as Cursor still
+    /// being used. Cursor's ring also reads `cursor-agent`, which is the same
+    /// subscription under the agent CLI and T3 Code.
+    pub provider_today: Option<Value>,
 }
 
 fn number(block: &Value, key: &str) -> f64 {
@@ -73,6 +82,65 @@ pub fn today_of(payload: &Value) -> Option<Today> {
     })
 }
 
+/// `current.providerDetails[].accounts` keyed by provider id, or None when no row carried a
+/// split. The CLI only emits a split that names two accounts; one row is not a split.
+pub fn provider_accounts_of(payload: &Value) -> Option<Value> {
+    let details = payload.get("current")?.get("providerDetails")?.as_array()?;
+    let mut split = serde_json::Map::new();
+    for detail in details {
+        let Some(id) = detail.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(rows) = detail.get("accounts").and_then(Value::as_array) else {
+            continue;
+        };
+        if rows.len() > 1 {
+            split.insert(id.to_string(), Value::Array(rows.clone()));
+        }
+    }
+    if split.is_empty() {
+        None
+    } else {
+        Some(Value::Object(split))
+    }
+}
+
+/// Today's activity for each provider row, or None when the payload named none.
+/// Idle $0 rows stay out: they are not a reason to keep an unread ring.
+pub fn provider_today_of(payload: &Value) -> Option<Value> {
+    let details = payload.get("current")?.get("providerDetails")?.as_array()?;
+    let mut today = serde_json::Map::new();
+    for detail in details {
+        let Some(id) = detail.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let cost = number(detail, "cost");
+        let calls = count(detail, "calls");
+        let sessions = count(detail, "sessions");
+        let has_usage = detail
+            .get("hasUsage")
+            .and_then(Value::as_bool)
+            .unwrap_or(cost > 0.0 || calls > 0);
+        if !has_usage && cost <= 0.0 && calls == 0 && sessions == 0 {
+            continue;
+        }
+        today.insert(
+            id.to_string(),
+            serde_json::json!({
+                "cost": cost,
+                "calls": calls,
+                "sessions": sessions,
+                "hasUsage": has_usage,
+            }),
+        );
+    }
+    if today.is_empty() {
+        None
+    } else {
+        Some(Value::Object(today))
+    }
+}
+
 /// Whether this request is the one whose `current` block is today's. The popover fetches
 /// several keys and only this one answers "what has today cost": a week's totals under a
 /// heading that says Today would be a lie.
@@ -102,6 +170,10 @@ impl GlanceCache {
         if is_today {
             if let Some(today) = today_of(payload) {
                 next.today = Some(today);
+                // Read with today's totals and replaced with them, so a day that stopped
+                // splitting drops yesterday's rows rather than keeping them.
+                next.provider_accounts = provider_accounts_of(payload);
+                next.provider_today = provider_today_of(payload);
             }
         }
         if guard.as_ref() == Some(&next) {
@@ -195,6 +267,75 @@ mod tests {
         assert!(cache.record(&payload(Some(live(1)), 9.0), true).is_none());
         assert!(cache.record(&payload(Some(live(2)), 9.0), true).is_some());
         assert!(cache.record(&payload(Some(live(2)), 9.5), true).is_some());
+    }
+
+    fn split(payload: &mut Value, rows: Value) {
+        payload["current"]["providerDetails"] = json!([
+            { "id": "claude", "label": "Claude", "cost": 4.0 },
+            { "id": "codex", "label": "Codex", "cost": 5.0, "accounts": rows },
+        ]);
+    }
+
+    fn account(id: &str, cost: f64) -> Value {
+        json!({ "id": id, "label": id, "cost": cost, "calls": 1, "sessions": 1 })
+    }
+
+    #[test]
+    fn only_a_split_of_two_or_more_accounts_is_kept() {
+        let mut two = payload(None, 9.0);
+        split(&mut two, json!([account("personal", 3.0), account("business", 2.0)]));
+        let accounts = provider_accounts_of(&two).unwrap();
+        assert_eq!(accounts["codex"][1]["id"], "business");
+        assert!(accounts.get("claude").is_none());
+
+        let mut one = payload(None, 9.0);
+        split(&mut one, json!([account("personal", 5.0)]));
+        assert!(provider_accounts_of(&one).is_none());
+        assert!(provider_accounts_of(&payload(None, 9.0)).is_none());
+    }
+
+    #[test]
+    fn the_split_rides_with_todays_totals_and_leaves_with_them() {
+        let cache = GlanceCache::new();
+        let mut today = payload(None, 9.0);
+        split(&mut today, json!([account("personal", 3.0), account("business", 2.0)]));
+        let mut week = payload(None, 40.0);
+        split(&mut week, json!([account("personal", 30.0), account("business", 10.0)]));
+
+        cache.record(&today, true);
+        // Another key's split is a different span, so it never replaces today's.
+        assert!(cache.record(&week, false).is_none());
+        let held = cache.snapshot().unwrap().provider_accounts.unwrap();
+        assert_eq!(held["codex"][0]["cost"], 3.0);
+
+        // A later today that no longer splits drops the rows instead of keeping stale ones.
+        assert!(cache.record(&payload(None, 9.0), true).is_some());
+        assert!(cache.snapshot().unwrap().provider_accounts.is_none());
+    }
+
+    #[test]
+    fn today_keeps_each_provider_own_activity() {
+        let mut today = payload(None, 9.0);
+        today["current"]["providerDetails"] = json!([
+            { "id": "claude", "cost": 4.0, "calls": 2, "sessions": 1, "hasUsage": true },
+            { "id": "cursor-agent", "cost": 0.4, "calls": 3, "sessions": 1, "hasUsage": true },
+            { "id": "cursor", "cost": 0.0, "calls": 0, "sessions": 0, "hasUsage": false },
+        ]);
+        let rows = provider_today_of(&today).unwrap();
+        assert_eq!(rows["cursor-agent"]["calls"], 3);
+        assert!(rows.get("cursor").is_none());
+
+        let cache = GlanceCache::new();
+        cache.record(&today, true);
+        let held = cache.snapshot().unwrap().provider_today.unwrap();
+        assert_eq!(held["claude"]["cost"], 4.0);
+
+        let mut week = payload(None, 40.0);
+        week["current"]["providerDetails"] = json!([
+            { "id": "cursor-agent", "cost": 9.0, "calls": 20, "sessions": 4, "hasUsage": true },
+        ]);
+        assert!(cache.record(&week, false).is_none());
+        assert_eq!(cache.snapshot().unwrap().provider_today.unwrap()["cursor-agent"]["calls"], 3);
     }
 
     #[test]

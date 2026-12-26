@@ -65,6 +65,7 @@ One line per file in this directory, recursively.
 - [providers/mux.md](providers/mux.md) — [coder/mux](https://github.com/coder/mux), Coder's desktop/CLI app for parallel agentic development.
 - [providers/omp.md](providers/omp.md) — OMP CLI.
 - [providers/open-design.md](providers/open-design.md) — Open Design coding agent.
+- [providers/openai-platform.md](providers/openai-platform.md) - Organization usage and billed cost from the OpenAI Platform Admin API, one source per admin key.
 - [providers/openclaude.md](providers/openclaude.md) — OpenClaude (npm `@gitlawb/openclaude`) is a Claude Code fork that runs the same agent loop against any LLM backend.
 - [providers/openclaw.md](providers/openclaw.md) — OpenClaw, plus the older Clawdbot / Moltbot / Moldbot lineage.
 - [providers/opencode.md](providers/opencode.md) — OpenCode (sst/opencode).

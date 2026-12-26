@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 
 import { afterAll, expect, it, vi } from 'vitest'
 
@@ -16,7 +16,7 @@ vi.mock('child_process', async () => {
   return {
     ...actual,
     execFileSync: (file: string, args: string[], options: object) => {
-      if (gitCalls.counting && file === 'git') {
+      if (gitCalls.counting && isAbsolute(file) && /^git(?:\.exe)?$/i.test(basename(file))) {
         const subcommand = args.find((arg, i) => !arg.startsWith('-') && args[i - 1] !== '-c')!
         gitCalls.bySubcommand.set(subcommand, (gitCalls.bySubcommand.get(subcommand) ?? 0) + 1)
         gitCalls.timeouts.push((options as { timeout?: number }).timeout)
@@ -142,6 +142,8 @@ it('judges a repository with 40 branches in a bounded number of git processes', 
   const total = [...gitCalls.bySubcommand.values()].reduce((sum, n) => sum + n, 0)
   // 326 git processes before branch tips were listed together and repeats reused.
   expect(total, JSON.stringify(Object.fromEntries(gitCalls.bySubcommand))).toBeLessThanOrEqual(110)
+  expect(gitCalls.bySubcommand.get('cat-file')).toBeGreaterThan(0)
+  expect(gitCalls.bySubcommand.get('patch-id')).toBeGreaterThan(0)
   expect(gitCalls.bySubcommand.get('rev-list')).toBeLessThanOrEqual(6)
 }, 300_000)
 

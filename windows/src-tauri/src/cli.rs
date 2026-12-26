@@ -126,6 +126,224 @@ fn is_safe_arg(value: &str) -> bool {
         })
 }
 
+/// A resolved account id from `providerDetails[].accounts[].id` (`personal`, `business`,
+/// `unattributed`): `^[a-z0-9-]{1,64}$`. The first character must not be a dash, so the value
+/// can never be read as another option by the CLI's argument parser.
+pub fn is_account_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0] != b'-'
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// An OpenAI Platform key label as the settings window sends it ("Personal", "Org 2"):
+/// `^[A-Za-z0-9 _-]{1,32}$`, starting with a letter or digit for the same reason as above.
+/// The CLI turns it into the id itself.
+pub fn is_platform_label(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
+}
+
+/// A dollar amount as typed: digits, optionally a point and up to six decimals, above zero
+/// as the CLI requires. No sign, exponent or grouping, so what reaches the CLI is exactly
+/// what was checked.
+pub fn is_usd_amount(value: &str) -> bool {
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (value, None),
+    };
+    (1..=9).contains(&whole.len())
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.map_or(true, |f| (1..=6).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
+        && value.bytes().any(|b| (b'1'..=b'9').contains(&b))
+}
+
+/// `YYYY-MM-DD` with a month and a day that can exist, which is what `--as-of` and
+/// `--expires` take. The CLI still owns the calendar; this only keeps junk off the argv.
+pub fn is_calendar_day(value: &str) -> bool {
+    if !is_iso_day(value) {
+        return false;
+    }
+    let month: u32 = value[5..7].parse().unwrap_or(0);
+    let day: u32 = value[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// The argv for `status --format menubar-json`, kept apart from the spawn so every rule about
+/// which flags go together can be tested without a CLI.
+#[allow(clippy::too_many_arguments)]
+fn payload_args(
+    period: &str,
+    provider: &str,
+    days: &[String],
+    scope: &str,
+    claude_config_source: Option<&str>,
+    account: Option<&str>,
+    include_optimize: bool,
+) -> Result<Vec<String>> {
+    if !is_safe_arg(period) || !is_safe_arg(provider) || !is_safe_arg(scope) {
+        bail!("invalid period/provider/scope argument");
+    }
+    if !days.iter().all(|d| is_iso_day(d)) {
+        bail!("invalid day argument");
+    }
+    if claude_config_source.is_some_and(|id| !is_safe_arg(id)) {
+        bail!("invalid claude config argument");
+    }
+    if let Some(id) = account {
+        if !is_safe_arg(id) || !is_account_id(id) {
+            bail!("invalid account argument");
+        }
+        // The CLI refuses an account without one provider to scope it to; saying so here
+        // spares a Node process.
+        if provider == "all" {
+            bail!("an account needs a specific provider");
+        }
+    }
+
+    let mut args: Vec<String> = ["status", "--format", "menubar-json", "--provider", provider, "--scope", scope]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // A picked day overrides the period, so the CLI gets one or the other, never both kinds
+    // of range. `--day` is the single-day form; `--days` takes a comma-separated list.
+    match days.len() {
+        0 => args.extend(["--period".to_string(), period.to_string()]),
+        1 => args.extend(["--day".to_string(), days[0].clone()]),
+        _ => args.extend(["--days".to_string(), days.join(",")]),
+    }
+    // The CLI rejects a config source alongside combined scope, since a Claude config scopes
+    // Claude usage on this machine only. The page never sends both.
+    if let Some(id) = claude_config_source {
+        args.extend(["--claude-config-source".to_string(), id.to_string()]);
+    }
+    if let Some(id) = account {
+        args.extend(["--account".to_string(), id.to_string()]);
+    }
+    if !include_optimize {
+        args.push("--no-optimize".to_string());
+    }
+    Ok(args)
+}
+
+pub const PLATFORM_KEY_LIST_ARGS: [&str; 4] = ["platform-key", "list", "--format", "json"];
+pub const PLATFORM_BALANCE_LIST_ARGS: [&str; 4] = ["platform-balance", "list", "--format", "json"];
+
+fn checked_label(label: &str) -> Result<String> {
+    if !is_platform_label(label) {
+        bail!("A label is 1 to 32 letters, digits, spaces, dashes or underscores, starting with a letter or digit.");
+    }
+    Ok(label.to_string())
+}
+
+/// A listed key is addressed by the id `platform-key list` gave it, never by its label: two
+/// env keys can share a label (`acme`, `acme-2`), and a label saved from a terminal can run
+/// past the 32 characters a new one may have here. An id is its own slug, so the CLI reads
+/// it back as the same key.
+fn checked_key_id(id: &str) -> Result<String> {
+    if !is_account_id(id) {
+        bail!("That key is not one the codeburn CLI lists. Reopen this page and try again.");
+    }
+    Ok(id.to_string())
+}
+
+/// `platform-key set <label>`. The key is not an argument: it goes to the child's stdin.
+pub fn platform_key_set_args(label: &str) -> Result<Vec<String>> {
+    Ok(vec!["platform-key".into(), "set".into(), checked_label(label)?])
+}
+
+pub fn platform_key_remove_args(id: &str) -> Result<Vec<String>> {
+    Ok(vec!["platform-key".into(), "remove".into(), checked_key_id(id)?])
+}
+
+pub fn platform_balance_set_args(
+    id: &str,
+    amount: &str,
+    as_of: Option<&str>,
+    expires: Option<&str>,
+) -> Result<Vec<String>> {
+    let id = checked_key_id(id)?;
+    if !is_usd_amount(amount) {
+        bail!("Enter a balance above zero in dollars, for example 25 or 18.40.");
+    }
+    let mut args = vec!["platform-balance".into(), "set".into(), id, amount.to_string()];
+    for (flag, value) in [("--as-of", as_of), ("--expires", expires)] {
+        if let Some(day) = value {
+            if !is_calendar_day(day) {
+                bail!("Dates are YYYY-MM-DD.");
+            }
+            args.extend([flag.to_string(), day.to_string()]);
+        }
+    }
+    Ok(args)
+}
+
+pub fn platform_balance_remove_args(id: &str) -> Result<Vec<String>> {
+    Ok(vec!["platform-balance".into(), "remove".into(), checked_key_id(id)?])
+}
+
+/// Overwrites a buffer that held a secret before it is freed. Volatile writes, so the
+/// compiler cannot drop them as stores to memory nobody reads again.
+pub fn wipe(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference into the slice.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Hides anything shaped like an OpenAI secret (`sk-` and a long run of key characters) in
+/// text bound for the page. The CLI never prints a key; this is the backstop should a future
+/// message quote one, and it leaves the CLI's own `sk-admin-…` wording alone.
+pub fn redact_secrets(text: &str) -> String {
+    const MIN_TAIL: usize = 12;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("sk-") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 3..];
+        let run = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        if run >= MIN_TAIL {
+            out.push_str("sk-…");
+        } else {
+            out.push_str(&rest[at..at + 3 + run]);
+        }
+        rest = &tail[run..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a platform-key or platform-balance run said: the CLI's stdout line, and the warning
+/// it printed on stderr (a key that is not an `sk-admin-` key) when there was one.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PlatformOutcome {
+    pub message: String,
+    pub warning: Option<String>,
+}
+
+/// The reason a platform-key or platform-balance run failed, as the page shows it: the CLI's
+/// own words, or what to do about a CLI too old to have the command.
+fn platform_failure(stderr: &str, status: &str) -> String {
+    let text = redact_secrets(&without_progress_lines(stderr));
+    if text.contains("unknown command") {
+        return "This codeburn CLI cannot manage OpenAI Platform keys yet. Update it with npm install -g codeburn, then try again.".into();
+    }
+    if text.is_empty() {
+        return format!("codeburn CLI exited {status}");
+    }
+    text.chars().take(600).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct CodeburnCli {
     program: String,
@@ -154,6 +372,18 @@ pub enum DockQuota {
         /// `rename_all` above only covers the variant tag, not this field.
         #[serde(rename = "claudeProfiles")]
         claude_profiles: Option<Value>,
+        /// Per-login Codex limits. None on a CLI that predates the field, or
+        /// when this machine has a single Codex login.
+        #[serde(rename = "codexAccounts")]
+        codex_accounts: Option<Value>,
+        /// One OpenAI Platform answer per admin key (spend, the layered ring, the
+        /// connection). None on a CLI that predates the field or with no key configured.
+        #[serde(rename = "platformAccounts")]
+        platform_accounts: Option<Value>,
+        /// One Grok Build answer per API key. None on a CLI that predates the
+        /// field or with no key configured.
+        #[serde(rename = "grokBuildAccounts")]
+        grok_build_accounts: Option<Value>,
     },
     CliOutdated,
     Unavailable {
@@ -266,6 +496,8 @@ impl CodeburnCli {
 
     /// Spawns `codeburn status --format menubar-json --period X --provider Y` and decodes the
     /// output. Pipes are drained concurrently so a chatty stderr cannot deadlock stdout.
+    /// `account` scopes the payload to one login or key of that provider (`--account`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_menubar_payload(
         &self,
         period: &str,
@@ -273,44 +505,19 @@ impl CodeburnCli {
         days: &[String],
         scope: &str,
         claude_config_source: Option<&str>,
+        account: Option<&str>,
         include_optimize: bool,
     ) -> Result<Value> {
-        if !is_safe_arg(period) || !is_safe_arg(provider) || !is_safe_arg(scope) {
-            bail!("invalid period/provider/scope argument");
-        }
-        if !days.iter().all(|d| is_iso_day(d)) {
-            bail!("invalid day argument");
-        }
-        if claude_config_source.is_some_and(|id| !is_safe_arg(id)) {
-            bail!("invalid claude config argument");
-        }
-
-        // A picked day overrides the period, so the CLI gets one or the other, never
-        // both kinds of range. `--day` is the single-day form; `--days` takes a
-        // comma-separated list.
-        let joined = days.join(",");
-        let mut args = vec![
-            "status",
-            "--format",
-            "menubar-json",
-            "--provider",
+        let args = payload_args(
+            period,
             provider,
-            "--scope",
+            days,
             scope,
-        ];
-        match days.len() {
-            0 => args.extend(["--period", period]),
-            1 => args.extend(["--day", joined.as_str()]),
-            _ => args.extend(["--days", joined.as_str()]),
-        }
-        // The CLI rejects a config source alongside combined scope, since a Claude
-        // config scopes Claude usage on this machine only. The page never sends both.
-        if let Some(id) = claude_config_source {
-            args.extend(["--claude-config-source", id]);
-        }
-        if !include_optimize {
-            args.push("--no-optimize");
-        }
+            claude_config_source,
+            account,
+            include_optimize,
+        )?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
         // Cold, the session cache can be empty and a full hydration has silent stretches
         // before the first keepalive; warm, 45 s of silence is a wedged child.
@@ -329,8 +536,9 @@ impl CodeburnCli {
     /// rejects it, so it is passed only when the preference asks for it.
     ///
     /// Provider keys pasted into the settings window ride along as environment variables on
-    /// the child, which is the only credential channel the CLI has. They are never put on a
-    /// command line and never logged.
+    /// the child, for the adapters that read one from there. They are never put on a command
+    /// line and never logged. OpenAI Platform admin keys are not among them: the CLI keeps
+    /// those in its own encrypted store (`platform-key`) and reads them itself.
     pub async fn fetch_quota(&self, claude_profiles: bool) -> DockQuota {
         let started = std::time::Instant::now();
         crate::log_line!("quota poll started");
@@ -377,6 +585,9 @@ impl CodeburnCli {
                     .cloned()
                     .unwrap_or_else(|| Value::Array(vec![])),
                 claude_profiles: payload.get("claudeProfiles").cloned(),
+                codex_accounts: payload.get("codexAccounts").cloned(),
+                platform_accounts: payload.get("platformAccounts").cloned(),
+                grok_build_accounts: payload.get("grokBuildAccounts").cloned(),
             },
             Err(err) => DockQuota::Unavailable {
                 message: format!("CLI returned invalid JSON: {err}"),
@@ -468,12 +679,64 @@ impl CodeburnCli {
         silence_secs: u64,
         env: &[(String, String)],
     ) -> Result<String> {
+        let finished = self.run_watched(args, silence_secs, env, None).await?;
+        if !finished.success {
+            bail!("codeburn CLI exited {}: {}", finished.status, without_progress_lines(&finished.stderr));
+        }
+        Ok(finished.stdout)
+    }
+
+    /// `platform-key list` / `platform-balance list`: the CLI's JSON, or the reason there is
+    /// none in words the settings window can show as they are.
+    pub async fn platform_json(&self, args: &[&str]) -> std::result::Result<Value, String> {
+        let finished = self
+            .run_watched(args, SILENCE_SECS, &[], None)
+            .await
+            .map_err(|err| redact_secrets(&err.to_string()))?;
+        if !finished.success {
+            return Err(platform_failure(&finished.stderr, &finished.status));
+        }
+        serde_json::from_str(&finished.stdout).map_err(|err| format!("CLI returned invalid JSON: {err}"))
+    }
+
+    /// A platform-key or platform-balance change. `stdin` is the one way a key reaches the
+    /// child: written to its standard input and the pipe closed, never an argument, never in
+    /// the environment, never logged. The caller owns the buffer and wipes it.
+    pub async fn platform_run(
+        &self,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> std::result::Result<PlatformOutcome, String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let finished = self
+            .run_watched(&args, SILENCE_SECS, &[], stdin)
+            .await
+            .map_err(|err| redact_secrets(&err.to_string()))?;
+        if !finished.success {
+            return Err(platform_failure(&finished.stderr, &finished.status));
+        }
+        let warning = redact_secrets(&without_progress_lines(&finished.stderr));
+        Ok(PlatformOutcome {
+            message: redact_secrets(finished.stdout.trim()),
+            warning: (!warning.is_empty()).then_some(warning),
+        })
+    }
+
+    /// The spawn every capture goes through. A non-zero exit is not an error here: the caller
+    /// decides what the exit code means and which pipe carries the words for it.
+    async fn run_watched(
+        &self,
+        args: &[&str],
+        silence_secs: u64,
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+    ) -> Result<Finished> {
         let mut full_args = self.extra_args.clone();
         full_args.extend(args.iter().map(|s| s.to_string()));
 
         let mut cmd = Command::new(&self.program);
         cmd.args(&full_args)
-            .stdin(Stdio::null())
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // The heartbeat that gives a silence window its meaning: under this the CLI's
@@ -494,6 +757,23 @@ impl CodeburnCli {
         let mut child = cmd
             .spawn()
             .map_err(|err| anyhow!("{}", spawn_failure_message(&self.program, &err)))?;
+
+        // One line and then end of file, which is what the CLI reads a piped key as. A secret
+        // a few dozen bytes long fits the pipe's buffer, so this cannot block on a child that
+        // never reads. A child that exits first (a CLI without the command) breaks the pipe;
+        // that is not this write's error to report, the exit code and stderr say what happened.
+        if let Some(bytes) = stdin {
+            if let Some(mut pipe) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = async {
+                    pipe.write_all(bytes).await?;
+                    pipe.write_all(b"\n").await?;
+                    pipe.flush().await
+                }
+                .await;
+                drop(pipe);
+            }
+        }
 
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
@@ -552,12 +832,21 @@ impl CodeburnCli {
                 .context("codeburn CLI output remained open after exit")?,
         };
 
-        if !status.success() {
-            let msg = without_progress_lines(&String::from_utf8_lossy(&stderr_bytes));
-            bail!("codeburn CLI exited {}: {}", status, msg);
-        }
-        Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+        Ok(Finished {
+            success: status.success(),
+            status: status.to_string(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
     }
+}
+
+/// A child that ran to completion, successfully or not.
+struct Finished {
+    success: bool,
+    status: String,
+    stdout: String,
+    stderr: String,
 }
 
 fn preferred_order(
@@ -1377,10 +1666,201 @@ mod tests {
         let answer = DockQuota::Ready {
             providers: serde_json::json!([]),
             claude_profiles: Some(serde_json::json!([{"id": "x"}])),
+            codex_accounts: Some(serde_json::json!([{"id": "business"}])),
+            platform_accounts: Some(serde_json::json!([{"id": "personal"}])),
+            grok_build_accounts: Some(serde_json::json!([{"id": "p1"}])),
         };
         let value = serde_json::to_value(&answer).unwrap();
         assert!(value.get("claudeProfiles").is_some());
         assert!(value.get("claude_profiles").is_none());
+        assert!(value.get("codexAccounts").is_some());
+        assert!(value.get("codex_accounts").is_none());
+        assert!(value.get("platformAccounts").is_some());
+        assert!(value.get("platform_accounts").is_none());
+        assert!(value.get("grokBuildAccounts").is_some());
+        assert!(value.get("grok_build_accounts").is_none());
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_account_rides_on_the_payload_argv_only_beside_one_provider() {
+        let args = payload_args("today", "codex", &[], "local", None, Some("business"), false).unwrap();
+        assert_eq!(
+            args,
+            strings(&[
+                "status", "--format", "menubar-json", "--provider", "codex", "--scope", "local",
+                "--period", "today", "--account", "business", "--no-optimize",
+            ])
+        );
+        // Without one the argv is what it always was.
+        let plain = payload_args("week", "all", &["2026-10-30".into()], "local", None, None, true).unwrap();
+        assert_eq!(
+            plain,
+            strings(&["status", "--format", "menubar-json", "--provider", "all", "--scope", "local", "--day", "2026-10-30"])
+        );
+        assert!(payload_args("today", "all", &[], "local", None, Some("personal"), true).is_err());
+        for bad in ["", "Business", "busi ness", "-x", "a/b", "x;y", &"a".repeat(65)] {
+            assert!(payload_args("today", "codex", &[], "local", None, Some(bad), true).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn account_ids_are_lowercase_slugs() {
+        for good in ["personal", "business", "unattributed", "org-2", "a", &"a".repeat(64)] {
+            assert!(is_account_id(good), "{good:?}");
+        }
+        for bad in ["", "-lead", "Personal", "org_2", "org 2", "é", &"a".repeat(65)] {
+            assert!(!is_account_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn platform_labels_take_letters_digits_spaces_dashes_and_underscores() {
+        for good in ["Personal", "Business", "Org 2", "team_a", "x-y", "7", &"A".repeat(32)] {
+            assert!(is_platform_label(good), "{good:?}");
+        }
+        for bad in ["", " Personal", "-Personal", "_x", "Org.2", "a;b", "a\"b", "Ünicode", &"A".repeat(33)] {
+            assert!(!is_platform_label(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn amounts_are_plain_decimals_and_dates_are_calendar_days() {
+        for good in ["25", "18.4", "18.40", "123456789", "1.123456", "0.01", "0.000001", "10"] {
+            assert!(is_usd_amount(good), "{good:?}");
+        }
+        // The CLI refuses a balance of zero or less, so none of these may reach it.
+        for bad in ["", "-5", "+5", "1e3", "1,000", ".5", "5.", "5.1234567", "1234567890", " 5", "NaN", "0", "0.0", "000", "0.000000"] {
+            assert!(!is_usd_amount(bad), "{bad:?}");
+        }
+        assert!(is_calendar_day("2026-10-31"));
+        for bad in ["2026-13-01", "2026-00-10", "2026-10-32", "2026-10-00", "2026/10/31", "26-10-31", "2026-10-3a"] {
+            assert!(!is_calendar_day(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn platform_commands_build_their_argv_without_the_key() {
+        assert_eq!(platform_key_set_args("Personal").unwrap(), strings(&["platform-key", "set", "Personal"]));
+        assert_eq!(platform_key_remove_args("org-2").unwrap(), strings(&["platform-key", "remove", "org-2"]));
+        assert_eq!(platform_balance_remove_args("business").unwrap(), strings(&["platform-balance", "remove", "business"]));
+        assert_eq!(
+            platform_balance_set_args("personal", "25.50", Some("2026-10-01"), Some("2027-10-01")).unwrap(),
+            strings(&["platform-balance", "set", "personal", "25.50", "--as-of", "2026-10-01", "--expires", "2027-10-01"])
+        );
+        assert_eq!(
+            platform_balance_set_args("personal", "25", None, None).unwrap(),
+            strings(&["platform-balance", "set", "personal", "25"])
+        );
+        assert!(platform_key_set_args("--format").is_err());
+        assert!(platform_balance_set_args("personal", "-1", None, None).is_err());
+        assert!(platform_balance_set_args("personal", "0", None, None).is_err());
+        assert!(platform_balance_set_args("personal", "5", Some("2026-02-30x"), None).is_err());
+        assert!(platform_balance_set_args("personal", "5", None, Some("tomorrow")).is_err());
+    }
+
+    /// Remove and the balance commands take the id `platform-key list` gave a key, so a key
+    /// whose label is past 32 characters, or a second env key sharing a label, is the one
+    /// the CLI acts on.
+    #[test]
+    fn listed_keys_are_addressed_by_id_not_label() {
+        let long = "research-and-development-organization";
+        assert_eq!(platform_key_remove_args(long).unwrap(), strings(&["platform-key", "remove", long]));
+        assert_eq!(
+            platform_balance_set_args("acme-2", "25", None, None).unwrap(),
+            strings(&["platform-balance", "set", "acme-2", "25"])
+        );
+        assert_eq!(platform_balance_remove_args("acme-2").unwrap(), strings(&["platform-balance", "remove", "acme-2"]));
+        let longest = "a".repeat(64);
+        assert!(platform_key_remove_args(&longest).is_ok());
+        for bad in ["", "Acme", "Org 2", "-format", "acme_2", "a;b", &"a".repeat(65)] {
+            assert!(platform_key_remove_args(bad).is_err(), "{bad:?}");
+            assert!(platform_balance_set_args(bad, "25", None, None).is_err(), "{bad:?}");
+            assert!(platform_balance_remove_args(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(PLATFORM_KEY_LIST_ARGS, ["platform-key", "list", "--format", "json"]);
+        assert_eq!(PLATFORM_BALANCE_LIST_ARGS, ["platform-balance", "list", "--format", "json"]);
+    }
+
+    #[test]
+    fn anything_shaped_like_a_secret_is_hidden_and_the_cli_wording_is_not() {
+        let text = "bad key sk-admin-test-0123456789abcdef and sk-proj-test-ABCDEFGHIJKLmn rejected";
+        let hidden = redact_secrets(text);
+        assert!(!hidden.contains("0123456789abcdef"), "{hidden}");
+        assert!(!hidden.contains("ABCDEFGHIJKL"), "{hidden}");
+        assert_eq!(hidden, "bad key sk-… and sk-… rejected");
+        let wording = "Needs an organization Admin key (sk-admin-…) with Usage API: Read";
+        assert_eq!(redact_secrets(wording), wording);
+        assert_eq!(redact_secrets("not an sk-admin- key"), "not an sk-admin- key");
+    }
+
+    #[test]
+    fn a_wiped_buffer_holds_only_zeroes() {
+        let mut secret = b"sk-admin-test-0123456789abcdef".to_vec();
+        wipe(&mut secret);
+        assert!(secret.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_platform_failure_reads_as_the_clis_own_words() {
+        assert_eq!(
+            platform_failure("CODEBURN_PROGRESS {\"x\":1}\nKeys start with sk-.\n", "exit code: 1"),
+            "Keys start with sk-."
+        );
+        assert!(platform_failure("error: unknown command 'platform-key'", "exit code: 1").contains("npm install -g codeburn"));
+        assert_eq!(platform_failure("", "exit code: 1"), "codeburn CLI exited exit code: 1");
+    }
+
+    /// The whole key path end to end against a stand-in CLI: the key arrives on stdin and
+    /// nowhere else, the stdout line and the stderr warning come back, and a failure that
+    /// quotes the key has it hidden before the page sees it.
+    #[tokio::test]
+    async fn a_key_reaches_the_child_on_stdin_and_never_comes_back_out() {
+        let dir = std::env::temp_dir().join(format!("codeburn-stdin-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = "sk-admin-test-0123456789abcdef";
+        #[cfg(windows)]
+        let program = {
+            let path = dir.join("codeburn-stand-in.cmd");
+            std::fs::write(
+                &path,
+                format!(
+                    "@echo off\r\nset /p KEY=\r\nif \"%KEY%\"==\"{expected}\" (\r\n  echo saved %1 %2 %3\r\n  echo warn: not an admin key 1>&2\r\n  exit /b 0\r\n)\r\necho rejected %KEY% 1>&2\r\nexit /b 1\r\n"
+                ),
+            )
+            .unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        #[cfg(unix)]
+        let program = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("codeburn-stand-in");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nread KEY\nif [ \"$KEY\" = \"{expected}\" ]; then echo \"saved $1 $2 $3\"; echo 'warn: not an admin key' >&2; exit 0; fi\necho \"rejected $KEY\" >&2\nexit 1\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let cli = CodeburnCli::at(program);
+        let args = platform_key_set_args("Personal").unwrap();
+
+        let saved = cli.platform_run(&args, Some(expected.as_bytes())).await.unwrap();
+        assert_eq!(saved.message, "saved platform-key set Personal");
+        assert_eq!(saved.warning.as_deref(), Some("warn: not an admin key"));
+
+        let wrong = "sk-admin-test-ZYXWVUTSRQPONMLK";
+        let refused = cli.platform_run(&args, Some(wrong.as_bytes())).await.unwrap_err();
+        assert!(refused.starts_with("rejected"), "{refused}");
+        assert!(!refused.contains("ZYXWVUTSRQPONMLK"), "{refused}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

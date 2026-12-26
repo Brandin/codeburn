@@ -16,7 +16,7 @@ import { ProviderLogo } from '../components/ProviderLogo'
 import { usePolled } from '../hooks/usePolled'
 import { t } from '../i18n'
 import { codeburn } from '../lib/ipc'
-import { PROVIDER_NAMES, QUOTA_PROVIDERS } from '../lib/providers'
+import { PROVIDER_NAMES, QUOTA_PROVIDERS, providerLabel } from '../lib/providers'
 import type { QuotaProvider, TrayPrefs } from '../lib/types'
 
 /** The Windows Settings page that owns launch at login for the Store build. The same value
@@ -255,7 +255,9 @@ export function CapacityDockPane({ refreshToken }: { refreshToken?: number }) {
   }
 
   const restingOptions = (dock.providers.length > 0 ? dock.providers : manageable)
-    .map(id => ({ value: id, label: PROVIDER_NAMES[id as keyof typeof PROVIDER_NAMES] ?? id }))
+    .map(id => ({ value: id, label: PROVIDER_NAMES[id as keyof typeof PROVIDER_NAMES] ?? providerLabel(id) }))
+  const preferredProvider = dock.preferred?.split(':', 1)[0]
+  const resting = restingOptions.find(option => option.value === preferredProvider) ?? restingOptions[0]
 
   return (
     <section className="set-p on">
@@ -270,8 +272,8 @@ export function CapacityDockPane({ refreshToken }: { refreshToken?: number }) {
             <Switch on={dock.enabled} label={t('settings.dock.showRailAriaLabel')} onToggle={() => setDock({ enabled: !dock.enabled })} />
           </span></div>
           <div className="about-row"><label className="tx" htmlFor="dock-resting">{t('settings.dock.restingLabel')}<small>{t('settings.dock.restingHint')}</small></label><span className="r">
-            {restingOptions.length > 0
-              ? <Dropdown id="dock-resting" ariaLabel={t('settings.dock.restingLabel')} value={dock.preferred ?? restingOptions[0]!.value} options={restingOptions} onChange={value => setDock({ preferred: value })} width={140} />
+            {resting
+              ? <Dropdown id="dock-resting" ariaLabel={t('settings.dock.restingLabel')} value={resting.value} options={restingOptions} onChange={value => setDock({ preferred: value })} width={140} />
               : <span className="set-cap">{t('settings.dock.noProvidersYet')}</span>}
           </span></div>
           <div className="about-row"><label className="tx" htmlFor="dock-scale">{t('settings.dock.sizeLabel')}<small>{t('settings.dock.sizePercent', { percent: Math.round(dock.scale * 100) })}</small></label><span className="r">

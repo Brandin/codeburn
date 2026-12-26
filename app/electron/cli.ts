@@ -1,7 +1,8 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess, type ChildProcessByStdio } from 'node:child_process'
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
+import type { Readable, Writable } from 'node:stream'
 
 // Runs entirely in the Electron main process. This module must NOT import
 // `electron` so it stays unit-testable in a plain node environment.
@@ -239,12 +240,29 @@ function pumpSlots(): void {
 }
 
 /** Resolve once a run slot is free. The per-call timeout starts only after this
- *  resolves (i.e. at real spawn time), never while queued. */
-function acquireSlot(priority: SpawnPriority): Promise<void> {
+ *  resolves (i.e. at real spawn time), never while queued. An abort while queued
+ *  leaves the queue without ever taking a slot. */
+function acquireSlot(priority: SpawnPriority, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    ;(priority === 'background' ? backgroundQueue : interactiveQueue).push({ resolve, reject })
+    const queue = priority === 'background' ? backgroundQueue : interactiveQueue
+    const onAbort = () => {
+      const at = queue.indexOf(waiter)
+      if (at < 0) return
+      queue.splice(at, 1)
+      reject(cancelled())
+    }
+    const waiter: SlotWaiter = {
+      resolve: () => { signal?.removeEventListener('abort', onAbort); resolve() },
+      reject: err => { signal?.removeEventListener('abort', onAbort); reject(err) },
+    }
+    queue.push(waiter)
+    signal?.addEventListener('abort', onAbort, { once: true })
     pumpSlots()
   })
+}
+
+function cancelled(): CliError {
+  return new CliError('nonzero', 'codeburn cancelled')
 }
 
 function releaseSlot(): void {
@@ -265,7 +283,7 @@ function takeAllChildren(): ChildProcess[] {
   interactiveQueue.length = 0
   backgroundQueue.length = 0
   running = 0
-  for (const waiter of waiting) waiter.reject(new CliError('nonzero', 'codeburn cancelled'))
+  for (const waiter of waiting) waiter.reject(cancelled())
   return [...children]
 }
 
@@ -652,7 +670,7 @@ function runCli(spec: SpawnSpec, cmdLabel: string, timeoutMs: number, onStderr?:
     }
     const stop = () => finish(() => {
       killGracefully(child)
-      reject(new Superseded())
+      reject(signal?.reason instanceof Superseded ? signal.reason : cancelled())
     })
     signal?.addEventListener('abort', stop, { once: true })
 
@@ -728,11 +746,14 @@ async function runScheduledCli(
   timeoutMs: number,
   priority: SpawnPriority,
   onStderr?: (chunk: string) => void,
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  await acquireSlot(priority)
+  if (signal?.aborted) throw cancelled()
+  await acquireSlot(priority, signal)
   try {
     if (shuttingDown) throw new CliError('nonzero', 'codeburn is shutting down')
-    return await runCli(spec, cmdLabel, timeoutMs, onStderr)
+    if (signal?.aborted) throw cancelled()
+    return await runCli(spec, cmdLabel, timeoutMs, onStderr, signal)
   } finally {
     releaseSlot()
   }
@@ -1210,7 +1231,7 @@ export function reapOrphanServe(pidFile: string): void {
 let yieldRun: AbortController | null = null
 
 export function stopYield(): void {
-  yieldRun?.abort()
+  yieldRun?.abort(new Superseded())
   yieldRun = null
 }
 
@@ -1239,7 +1260,7 @@ function isServeCompatibleEnv(extraEnv?: NodeJS.ProcessEnv): boolean {
 
 export function spawnCli(
   args: string[],
-  opts: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; stale?: () => boolean } = {},
+  opts: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; stale?: () => boolean; signal?: AbortSignal } = {},
 ): Promise<unknown> {
   if (shuttingDown) return Promise.reject(new CliError('nonzero', 'codeburn is shutting down'))
   const target = resolveTarget()
@@ -1250,6 +1271,13 @@ export function spawnCli(
   // (spawnCliAction) keep their plain total-runtime cap.
   spec.env = { ...spec.env, CODEBURN_PROGRESS: '1' }
   if (opts.extraEnv) spec.env = { ...spec.env, ...opts.extraEnv }
+
+  // A cancellable read gets a child of its own, never the resident or a
+  // coalesced one: aborting it kills that child, which must not take down an
+  // answer some other caller is still waiting on.
+  if (opts.signal) {
+    return runScheduledCli(spec, args[0] ?? '', opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, opts.priority ?? 'interactive', opts.onStderr, opts.signal)
+  }
 
   const generation = readGeneration
   const key = JSON.stringify([generation, spec.bin, ...spec.args])
@@ -1323,8 +1351,11 @@ export function spawnCli(
 
 /** Spawn a config-mutating CLI command and return its text output verbatim.
  *  Mutations count as interactive, so they take a run slot ahead of any queued
- *  background warm — a Settings save is never stuck behind speculative prefetch. */
-export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extraEnv?: NodeJS.ProcessEnv; onStdout?: (chunk: string) => void } = {}): Promise<ActionResult> {
+ *  background warm — a Settings save is never stuck behind speculative prefetch.
+ *  `stdin` is written to the child and closed: the one way a secret (an OpenAI
+ *  admin key) reaches the CLI, since argv is visible to every process on the
+ *  machine. It is never logged, and no result echoes it back. */
+export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extraEnv?: NodeJS.ProcessEnv; onStdout?: (chunk: string) => void; stdin?: string } = {}): Promise<ActionResult> {
   if (shuttingDown) return Promise.resolve({ ok: false, stdout: '', stderr: 'codeburn is shutting down', code: null })
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const target = resolveTarget()
@@ -1343,7 +1374,7 @@ export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extra
     }
     try {
       if (shuttingDown) return { ok: false, stdout: '', stderr: 'codeburn is shutting down', code: null }
-      return await runAction(spec, args, timeoutMs, opts.onStdout)
+      return await runAction(spec, args, timeoutMs, opts.onStdout, opts.stdin)
     } finally {
       releaseSlot()
     }
@@ -1353,10 +1384,17 @@ export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extra
 // Mutations keep a plain total-runtime cap and no progress env: they are short
 // by design (a config write, an export), never a full-history parse, so there is
 // no long silent stretch for a watchdog to misread.
-function runAction(spec: SpawnSpec, args: string[], timeoutMs: number, onStdout?: (chunk: string) => void): Promise<ActionResult> {
+function runAction(spec: SpawnSpec, args: string[], timeoutMs: number, onStdout?: (chunk: string) => void, stdin?: string): Promise<ActionResult> {
   return new Promise<ActionResult>(resolve => {
-    const child = spawn(spec.bin, spec.args, { stdio: ['ignore', 'pipe', 'pipe'], ...spawnOptionsFor(spec) })
+    const stdio: ['ignore' | 'pipe', 'pipe', 'pipe'] = [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe']
+    const child = spawn(spec.bin, spec.args, { stdio, ...spawnOptionsFor(spec) }) as ChildProcessByStdio<Writable | null, Readable, Readable>
     activeChildren.add(child)
+    if (stdin !== undefined && child.stdin) {
+      // A child that exits before reading raises EPIPE here; its exit code is
+      // the answer, so the write error must not become an uncaught exception.
+      child.stdin.on('error', () => {})
+      child.stdin.end(stdin)
+    }
     let stdout = ''
     let stderr = ''
     let settled = false

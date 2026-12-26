@@ -1,7 +1,8 @@
-import type { CombinedUsage, CursorSyncStatus, MenubarPayload } from '../lib/payload'
+import type { CombinedUsage, CursorSyncStatus, MenubarPayload, ProviderAccountRow, ProviderIssue } from '../lib/payload'
 import type { CurrencyState } from '../lib/currency'
-import { headlineEstimatedUSD } from '../lib/providerDetails'
 import { formatCurrency, formatTokens, isEstimatedCost } from '../lib/currency'
+import { headlineEstimatedUSD } from '../lib/providerDetails'
+import { issueLines } from '../lib/accounts'
 import { prettyDate, relativePast, todayKey } from '../lib/dates'
 import { SectionCaption } from './CollapsibleSection'
 import { ArrowDownRight, ArrowUpRight, LeafIcon, MonitorIcon, WarningIcon } from './Icons'
@@ -29,9 +30,19 @@ type Props = {
   combinedScope: boolean
   /// Passed only on the Grok Build tab.
   cursorSync?: CursorSyncStatus
+  /// Passed only on a provider tab whose spend splits across two or more logins or keys.
+  accounts?: ProviderAccountRow[] | null
+  /// Passed only on a provider tab the CLI leaves out of the All total.
+  excludedFromTotal?: boolean
+  /// The login or key an account tab scopes the view to, for the caption.
+  accountLabel?: string | null
+  /// That login's or key's id, so its own issues go unnamed and any other key's are named.
+  accountId?: string | null
+  /// OpenAI Platform keys whose usage could not be read this run.
+  issues?: ProviderIssue[]
 }
 
-export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudget, metric, combinedScope, cursorSync }: Props) {
+export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudget, metric, combinedScope, cursorSync, accounts, excludedFromTotal, accountLabel, accountId = null, issues }: Props) {
   const todayLabel = prettyDate(todayKey())
   // Pulling the peers is best effort in the CLI, so combined scope can come back with local
   // totals and no `combined` block. The hero then reads as a plain local view, plus a note.
@@ -60,7 +71,8 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
     : `${estimated ? '~' : ''}${shownCost}`
 
   const label = payload?.current.label || periodLabel
-  const caption = combined ? `Combined · ${label}` : isToday ? `Today · ${todayLabel}` : label
+  const span = combined ? `Combined · ${label}` : isToday ? `Today · ${todayLabel}` : label
+  const caption = accountLabel ? `${span} · ${accountLabel}` : span
   // The spend limit is stored in the display currency, as the CLI's own budget.daily is, and
   // reaches this component already converted to the dollars the payload is measured in. It is
   // printed back in the display currency, which is what the reader typed. Combined totals are
@@ -113,6 +125,22 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
           <span>Combined unavailable · showing local</span>
         </div>
       ) : null}
+      {/* A key OpenAI refused or could not be reached reads $0, which says nothing on its
+          own: the reason goes right under the figure. */}
+      {issues && issues.length > 0 && payload !== null && issueLines(issues, accountId).map(line => (
+        <div key={line} className="hero-note hero-note-caution">
+          <WarningIcon size={10} />
+          <span>{line}</span>
+        </div>
+      ))}
+      {excludedFromTotal && payload !== null && (
+        <div className="hero-note hero-note-muted">
+          <span>Not counted in the All total · local tools may already report it</span>
+        </div>
+      )}
+      {!combined && accounts && payload !== null && (
+        <AccountBreakdown rows={accounts} currency={currency} tokens={isTokenMetric} />
+      )}
       {/* Actual spend above, hypothetical avoided spend here: kept apart so the two are
           never read as one number. */}
       {savings > 0 && (
@@ -134,6 +162,30 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
         )
       )}
     </section>
+  )
+}
+
+/// One line per login or key the provider's spend went to, as `codeburn report` lists them.
+/// The rows sum to the headline above, so the second figure follows the metric the hero is
+/// showing: tokens on the token metrics, calls otherwise.
+function AccountBreakdown({ rows, currency, tokens }: { rows: ProviderAccountRow[]; currency: CurrencyState; tokens: boolean }) {
+  return (
+    <div className="account-breakdown" aria-label="By account">
+      {rows.map(row => {
+        const shown = formatCurrency(row.cost, currency)
+        return (
+          <div key={row.id} className="account-row">
+            <span className="account-name" title={row.plan}>{row.label}</span>
+            <span className="account-cost">{isEstimatedCost(row.cost, row.estimatedCostUSD, shown) ? '~' : ''}{shown}</span>
+            <span className="account-meta">
+              {tokens
+                ? `${formatTokens(row.inputTokens + row.outputTokens)} tok`
+                : `${row.calls.toLocaleString()} ${row.calls === 1 ? 'call' : 'calls'}`}
+            </span>
+          </div>
+        )
+      })}
+    </div>
   )
 }
 

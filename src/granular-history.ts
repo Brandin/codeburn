@@ -1,5 +1,6 @@
 import stripAnsi from 'strip-ansi'
 
+import { countsAsSession } from './session-output.js'
 import { toolOf } from './tools.js'
 import type { DateRange, ProjectSummary } from './types.js'
 
@@ -287,20 +288,20 @@ function projectSeries(
   const otherId = `${prefix}_other`
   const values = rawBuckets.map(bucket => {
     const rows: GranularValue[] = []
-    let otherCost = 0
-    let otherTokens = 0
+    let other: GranularValue | undefined
     for (const [rawKey, value] of bucket[kind]) {
       const id = publicIds.get(rawKey)
       if (id) {
         rows.push({ seriesId: id, cost: value.cost, tokens: value.tokens })
       } else {
-        otherCost += value.cost
-        otherTokens += value.tokens
+        other ??= { seriesId: otherId, cost: 0, tokens: 0 }
+        other.cost += value.cost
+        other.tokens += value.tokens
       }
     }
-    if (otherCost > 0 || otherTokens > 0) {
+    if (other) {
       hasOther = true
-      rows.push({ seriesId: otherId, cost: otherCost, tokens: otherTokens })
+      rows.push(other)
     }
     return rows
   })
@@ -365,10 +366,10 @@ export function buildGranularHistory(
   const sessionTotals = new Map<string, Totals>()
   const modelLabels = new Map<string, string>()
   const sessionLabelInputs = new Map<string, SessionLabelInfo>()
-  let callCount = 0
 
   for (const project of projects) {
     for (const session of project.sessions) {
+      const countSession = countsAsSession(session)
       for (const turn of session.turns) {
         for (const call of turn.assistantCalls) {
           const timestamp = Date.parse(call.timestamp)
@@ -376,11 +377,19 @@ export function buildGranularHistory(
           const bucket = byTimestamp.get(bucketStart(new Date(timestamp), bucketMinutes).toISOString())
           if (!bucket) continue
 
-          const cost = nonNegative(call.costUSD)
+          const cost = Number.isFinite(call.costUSD) ? call.costUSD : 0
           // Match the browser's existing Tokens view: fresh input + output.
           // Cache and reasoning remain available in their dedicated metrics.
           const tokens = nonNegative(call.usage.inputTokens) + nonNegative(call.usage.outputTokens)
           const modelKey = call.model || 'unknown'
+          bucket.cost += cost
+          bucket.tokens += tokens
+          add(bucket.models, modelKey, cost, tokens)
+          add(modelTotals, modelKey, cost, tokens)
+          modelLabels.set(modelKey, modelKey === '<synthetic>' ? 'Other model' : modelKey)
+
+          // A bill with no requests still contributes to the bucket and model.
+          if (!countSession) continue
           // Session ids are usually globally unique, but a few providers scope
           // them to a workspace. Include the project path so two workspaces do
           // not collapse into one line when they reuse the same local id.
@@ -388,13 +397,8 @@ export function buildGranularHistory(
           const sessionKey = `${provider}\0${project.projectPath}\0${session.sessionId}`
           const projectName = session.project || project.project || 'Unknown project'
 
-          bucket.cost += cost
-          bucket.tokens += tokens
-          add(bucket.models, modelKey, cost, tokens)
           add(bucket.sessions, sessionKey, cost, tokens)
-          add(modelTotals, modelKey, cost, tokens)
           add(sessionTotals, sessionKey, cost, tokens)
-          modelLabels.set(modelKey, modelKey === '<synthetic>' ? 'Other model' : modelKey)
           // Collect raw metadata first. Titles are cleaned once per distinct
           // session-key candidate after all calls are aggregated, so a late
           // cache title can win without putting sanitisation on the call path.
@@ -416,13 +420,12 @@ export function buildGranularHistory(
             }
           }
           sessionLabelInputs.set(sessionKey, labelInfo)
-          callCount++
         }
       }
     }
   }
 
-  if (callCount === 0) {
+  if (modelTotals.size === 0) {
     return { bucketMinutes, modelSeries: [], sessionSeries: [], points: [] }
   }
 

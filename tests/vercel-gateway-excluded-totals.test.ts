@@ -4,12 +4,12 @@ import { buildDurablePeriod, buildMenubarPayloadForRange, excludeProviderFromDay
 import { aggregateProjectsIntoDays } from '../src/day-aggregator.js'
 import { getDateRange } from '../src/cli-date.js'
 import { loadPricing } from '../src/models.js'
-import { setIncludeGatewayInTotals } from '../src/config.js'
+import { setIncludeGatewayInTotals, setIncludeOpenAIPlatformInTotals } from '../src/config.js'
 import { emptyCache, projectDayKey, type DailyCache } from '../src/daily-cache.js'
 import { renderOverview } from '../src/overview.js'
 import { aggregateSessions } from '../src/sessions-report.js'
 import { aggregateModels } from '../src/models-report.js'
-import { excludeAggregateOnlyProjects as excludeAggregateOnly, excludesAggregateOnlyProviders as excludesAggregateOnly, aggregateOnlyCostUSD as aggregateOnlyCost } from '../src/parser.js'
+import { excludeAggregateOnlyProjects as excludeAggregateOnly, excludesAggregateOnlyProviders as excludesAggregateOnly, excludedAggregateOnlyProviders as excludedAggregateOnly, aggregateOnlyCostUSD as aggregateOnlyCost } from '../src/parser.js'
 import type { ProjectSummary } from '../src/types.js'
 import { providerTabs } from '../windows/src/components/AgentTabStrip'
 
@@ -161,6 +161,7 @@ describe('vercel-gateway: daily aggregates are shown but not totalled', () => {
 
   afterEach(() => {
     setIncludeGatewayInTotals(false)
+    setIncludeOpenAIPlatformInTotals(false)
     corpus = []
     cachedDays = []
   })
@@ -392,6 +393,9 @@ describe('vercel-gateway: daily aggregates are shown but not totalled', () => {
     expect(excludesAggregateOnly('all')).toBe(true)
     expect(excludesAggregateOnly('vercel-gateway')).toBe(false)
     setIncludeGatewayInTotals(true)
+    // OpenAI Platform keeps its own opt-in, so the read still holds it out.
+    expect(excludedAggregateOnly(undefined)).toEqual(['openai-platform'])
+    setIncludeOpenAIPlatformInTotals(true)
     expect(excludesAggregateOnly(undefined)).toBe(false)
   })
 

@@ -108,8 +108,7 @@
   gap: var(--dock-ring-gap);
 }
 
-/* A top or bottom rail is no thicker with a caption, so the stack uses the rail's own margin
-   instead of squeezing the ring. */
+/* Center the complete stack within the same row extent on every edge. */
 .dock-row > * { flex-shrink: 0; }
 
 .dock-row:focus-visible {
@@ -118,8 +117,6 @@
 
 .dock-gauge {
   position: relative;
-  width: var(--dock-gauge-size);
-  height: var(--dock-gauge-size);
   display: grid;
   place-items: center;
 }
@@ -144,6 +141,22 @@
 
 .dock-glyph.is-loading {
   opacity: 0.6;
+}
+
+/* The account badge (styles.css .acct-badge) on the dock's dark surfaces: a dark chip with a
+   light edge, cut out of the rail's own near-black so it reads at the smallest size. */
+.dock .acct-badge {
+  --acct-badge-bg: #2B2826;
+  --acct-badge-fg: var(--dock-text);
+  --acct-badge-edge: rgba(255, 255, 255, 0.28);
+  --acct-badge-ring: #09090A;
+}
+
+/* Tucked a little closer on a ring, so the chip sits inside the gauge's arc rather than on
+   top of it. */
+.dock-glyph .acct-badge {
+  right: calc(var(--acct-glyph) * -0.22);
+  bottom: calc(var(--acct-glyph) * -0.18);
 }
 
 .dock-row-alert {
@@ -181,7 +194,58 @@
 .dock-pct.is-critical { color: var(--dock-orange); }
 .dock-pct.is-danger { color: var(--dock-red); }
 
-/* A profile ring's config-directory name. Only profile rows render it. */
+.dock-row.has-quota-subtext {
+  gap: calc(var(--dock-ring-gap) * 0.5);
+}
+
+.dock-row.has-quota-subtext .dock-row-caption.is-tight {
+  margin-top: calc(-0.5 * var(--dock-ring-gap));
+}
+
+.dock-hide-menu {
+  position: fixed;
+  z-index: 6;
+  width: 220px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #141516;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  color: var(--dock-text, #faf2e6);
+}
+
+.dock-hide-title {
+  margin: 0;
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: rgba(250, 242, 230, 0.62);
+}
+
+.dock-hide-menu button {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: default;
+}
+
+.dock-hide-menu button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.dock-hide-menu button:disabled {
+  opacity: 0.38;
+}
+
 .dock-row-caption {
   margin-top: var(--dock-caption-gap);
   font-size: var(--dock-caption-size);
@@ -381,6 +445,9 @@
   font-weight: 600;
   color: var(--dock-red);
 }
+
+/* Unreachable is not refused: it only needs time, so it is not drawn in the refusal's red. */
+.dock-conn.is-failed.is-soft { color: var(--dock-orange); }
 
 .dock-conn-reason,
 .dock-conn-hint,
@@ -722,6 +789,21 @@
   color: rgba(250, 242, 230, 0.6);
 }
 
+/* What an OpenAI Platform ring measures, in dollars. Brighter than a reset time, since it is
+   the figure the ring stands for. */
+.dock-window-detail {
+  display: block;
+  margin-top: var(--glance-window-gap);
+  height: var(--glance-window-reset);
+  line-height: var(--glance-window-reset);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(250, 242, 230, 0.6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* No quota window exists for this provider, so money is the capacity. */
 .dock-budget-line {
   margin: 0;
@@ -778,6 +860,18 @@
   margin-top: var(--glance-block-gap);
 }
 
+/* A note can run past one line (where an estimate comes from, the credit-grant caveat). It
+   takes whole lines of the caption's height, at most three, so the measured bubble stays a
+   sum of whole pixels. */
+.dock-footer-line.dock-footer-note {
+  height: auto;
+  max-height: calc(var(--glance-caption) * 3);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
 /* The mac's prominent small button, tinted with the provider's brand colour. */
 
 .dock-connect-row {
@@ -799,4 +893,14 @@
 
 .dock-connect:hover {
   filter: brightness(1.12);
+}
+
+.dock-connect-pair {
+  display: flex;
+  gap: 6px;
+}
+
+/* The second of two actions, when the first is the one that fixes things. */
+.dock-connect.is-quiet {
+  background: rgba(255, 255, 255, 0.12);
 }

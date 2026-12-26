@@ -7,8 +7,14 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import { OPENAI_PLATFORM_ID } from './openaiPlatform'
+import type { QuotaState } from './quota'
+import { parseHiddenRings, type HiddenRing } from './ringHide'
+
 export type DockTheme = 'graphite' | 'glass'
 export type DockGaugeShape = 'circle' | 'squircle'
+export type DockWindowMode = 'billing' | 'burst' | 'both'
+export type DockPercentMode = 'used' | 'remaining'
 /// How the rail draws Claude with more than one config directory.
 export type DockClaudeProfiles = 'combined' | 'separate'
 
@@ -68,6 +74,11 @@ export type DockPrefs = {
   claudeProfiles: DockClaudeProfiles
   /// A line under each number with the time until the reset, from DOCK_RESET_TIME_MIN_PERCENT up.
   showResetTime: boolean
+  /// Periods are shared by all profiles of a provider.
+  glanceWindows: Partial<Record<string, DockWindowMode>>
+  percentMode: DockPercentMode
+  /// Rings the user hid from the rail, each with when it comes back.
+  hiddenRings: HiddenRing[]
 }
 
 export const DEFAULT_DOCK_PREFS: DockPrefs = {
@@ -82,6 +93,21 @@ export const DEFAULT_DOCK_PREFS: DockPrefs = {
   keepExpanded: false,
   claudeProfiles: 'combined',
   showResetTime: false,
+  glanceWindows: {},
+  percentMode: 'used',
+  hiddenRings: [],
+}
+
+// Preserve the compact dual rings when upgrading from a build without period controls.
+export function dockWindowMode(prefs: DockPrefs, id: string): DockWindowMode {
+  return Object.hasOwn(prefs.glanceWindows, id) ? prefs.glanceWindows[id] ?? 'both' : 'both'
+}
+
+function parsePeriods(raw: unknown): DockPrefs['glanceWindows'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return Object.fromEntries(Object.entries(raw).filter(([id, mode]) =>
+    id.trim() && (mode === 'billing' || mode === 'burst' || mode === 'both'),
+  ))
 }
 
 export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
@@ -98,6 +124,9 @@ export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
     keepExpanded: raw.keepExpanded === true,
     claudeProfiles: raw.claudeProfiles === 'separate' ? 'separate' : 'combined',
     showResetTime: raw.showResetTime === true,
+    glanceWindows: parsePeriods(raw.glanceWindows),
+    percentMode: raw.percentMode === 'remaining' ? 'remaining' : 'used',
+    hiddenRings: parseHiddenRings(raw.hiddenRings),
   }
 }
 
@@ -155,11 +184,24 @@ export function onDockPrefsChanged(listener: (prefs: DockPrefs) => void): () => 
   }
 }
 
-/// CapacityDockPreferences.normalizedPreferred: the rail can only rest on a provider it is
-/// actually showing, so a resting provider that has left the set gives way to the first one
-/// still in it.
+/// An account keeps the same ring when it becomes the first or only key.
+export function keyRing(provider: 'grok' | typeof OPENAI_PLATFORM_ID, accountId: string) {
+  return { id: `${provider}:${accountId}`, baseId: provider, accountId }
+}
+
+/// Settings and auto-seeding work with providers. Only the dock selects a specific ring.
+export function restingProvider(preferred: string | null): string | null {
+  if (!preferred) return preferred
+  const provider = preferred.split(':', 1)[0]
+  return provider === OPENAI_PLATFORM_ID || provider === 'grok' || provider === 'codex' ? provider : preferred
+}
+
 export function normalizedPreferred(preferred: string | null, selected: string[]): string | null {
   if (preferred !== null && selected.includes(preferred)) return preferred
+  // Older preferences and the provider menu pick the first visible ring for that provider.
+  if (preferred === OPENAI_PLATFORM_ID || preferred === 'grok') {
+    return selected.find(id => restingProvider(id) === preferred) ?? selected[0] ?? null
+  }
   return selected[0] ?? null
 }
 
@@ -189,21 +231,39 @@ export function autoSeed(prefs: DockPrefs, connected: string[], known?: string[]
   // candidates so the cap cannot drop it to make room for whoever did answer. Only one the
   // CLI reads: a rail of separate Claude rings also saves its profile row id as the resting
   // choice, and that id is not a provider.
-  const pinned = prefs.preferred !== null
-    && !prefs.providers.includes(prefs.preferred)
-    && (known?.includes(prefs.preferred) ?? true)
-    ? [prefs.preferred]
+  const provider = restingProvider(prefs.preferred)
+  const pinned = provider !== null
+    && !prefs.providers.includes(provider)
+    && (known?.includes(provider) ?? true)
+    ? [provider]
     : []
   const desired = cappedIds([...pinned, ...prefs.providers, ...connected])
   if (desired.length === 0) return null
   if (desired.length === prefs.providers.length && desired.every((id, i) => prefs.providers[i] === id)) {
     return null
   }
-  const preferred = normalizedPreferred(prefs.preferred, desired)
+  const preferred = provider && desired.includes(provider) ? prefs.preferred : desired[0]
   // Leave a saved resting provider out of the patch when it did not change. The file is
   // shared with the desktop app, and a key this write does not mean to change stays as it was.
   if (preferred === prefs.preferred) return { providers: desired }
   return { providers: desired, preferred }
+}
+
+/// The main row may only describe the first login. Keep the other logins available
+/// for provider selection and look up quota periods within one account at a time.
+export function dockProviderAccounts(quota: QuotaState, id: string) {
+  switch (id) {
+    case 'claude': return quota.claudeProfiles
+    case 'codex': return quota.codexAccounts
+    case 'grok': return quota.grokBuildAccounts
+    case OPENAI_PLATFORM_ID: return quota.platformAccounts
+    default: return []
+  }
+}
+
+export function dockProviderAvailable(quota: QuotaState, id: string): boolean {
+  return quota.providers.some(provider => provider.id === id && provider.available)
+    || dockProviderAccounts(quota, id).some(account => account.available)
 }
 
 /// CapacityDockProviderSelection.canDeselect: the rail must never end up with nothing to
@@ -218,4 +278,23 @@ export function canDeselect(id: string, selected: string[], isConnected: (id: st
 /// already in the set, so a provider whose connection later fails can still be removed.
 export function manageableProviders(all: string[], selected: string[], isConnected: (id: string) => boolean): string[] {
   return all.filter(id => selected.includes(id) || isConnected(id))
+}
+
+/// A read that failed because the network blipped, not because the login is gone.
+/// These strings are the CLI's own (`src/quota/index.ts`).
+const RAIL_BLIP_ERRORS = new Set(['Timed out.', 'Temporarily unavailable.'])
+
+/// Whether a Capacity Dock ring, or a settings sidebar row, should be drawn.
+/// A live login stays even when it has been idle today. A second Codex login or an extra
+/// OpenAI Platform key stays so a failed read of that account is still a dashed ring.
+/// A timeout stays. A provider with no login, or one that refused the login, stays only
+/// while it is actually in use.
+export function showOnRail(row: {
+  available: boolean
+  error?: string
+  keepWhenUnread?: boolean
+  inUse?: boolean
+}): boolean {
+  if (row.available || row.keepWhenUnread || row.inUse) return true
+  return row.error !== undefined && RAIL_BLIP_ERRORS.has(row.error)
 }

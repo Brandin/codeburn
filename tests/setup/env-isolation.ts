@@ -16,6 +16,8 @@
 //      empty filesystem.
 //   3. CLEARED vars (every provider's explicit override) are deleted so a test
 //      that does NOT set one gets "unconfigured" rather than the dev's value.
+//      CLEARED_PREFIXES families (OPENAI_ADMIN_KEY, CURSOR_API_KEY and
+//      all their suffixed variants) are deleted by name scan the same way.
 //   4. PRESERVED vars (PATH, COLUMNS, …) are snapshotted from the dev's shell
 //      and restored every test. We can't wipe them - Node uses PATH for spawn
 //      and module resolution, terminal code uses COLUMNS - but a test that
@@ -34,7 +36,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { beforeEach } from 'vitest'
 
-import { CLEARED, PRESERVED, REDIRECTED } from './env-isolation-vars.js'
+import { CLEARED, CLEARED_PREFIXES, PRESERVED, REDIRECTED } from './env-isolation-vars.js'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'codeburn-test-env-'))
 
@@ -44,6 +46,9 @@ for (const key of PRESERVED) preservedSnapshot.set(key, process.env[key])
 function applyIsolation(): void {
   for (const key of REDIRECTED) process.env[key] = sandbox
   for (const key of CLEARED) delete process.env[key]
+  for (const key of Object.keys(process.env)) {
+    if (CLEARED_PREFIXES.some(prefix => key === prefix || key.startsWith(`${prefix}_`))) delete process.env[key]
+  }
   for (const key of PRESERVED) {
     const original = preservedSnapshot.get(key)
     if (original === undefined) delete process.env[key]
@@ -56,6 +61,10 @@ function applyIsolation(): void {
   // Same for FX: skip the live Frankfurter fetch and fall back to the
   // USD-equivalent rate unless a test seeds its own exchange-rate.json cache.
   process.env['CODEBURN_FX_NO_FETCH'] = '1'
+  // OpenAI Platform keys saved by `platform-key set` go to the 0600 file
+  // backend under the sandboxed home, never the developer's real Keychain,
+  // libsecret or DPAPI store (spawned CLIs inherit this too).
+  process.env['CODEBURN_SECRET_STORE'] = 'file'
   // Pin the timezone so date grouping is deterministic regardless of the dev's
   // shell TZ. Clearing it is not enough (Node falls back to the OS zone); a
   // non-UTC TZ would otherwise shift day buckets versus a clean CI runner. A

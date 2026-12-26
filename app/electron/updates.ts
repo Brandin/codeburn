@@ -41,14 +41,20 @@ function baselineStatus(currentVersion: string): UpdateStatus {
   return { currentVersion, latestVersion: null, updateAvailable: false, tag: null }
 }
 
-/** Numeric compare of two `major.minor.patch` strings: -1 / 0 / 1. Missing or
- *  non-numeric parts count as 0. */
+/** Numeric compare of two `major.minor.patch` strings: -1 / 0 / 1. A
+ *  prerelease or local suffix is ignored (`27-custom` counts as 27), so a
+ *  custom build stays level with the release it was cut from. A part with no
+ *  leading digits counts as 0. */
 export function compareSemver(a: string, b: string): number {
+  const part = (value: string | undefined): number => {
+    const digits = /^(\d+)/.exec(value ?? '')
+    return digits ? Number(digits[1]) : 0
+  }
   const pa = a.split('.')
   const pb = b.split('.')
   for (let i = 0; i < 3; i++) {
-    const x = Number(pa[i] ?? 0) || 0
-    const y = Number(pb[i] ?? 0) || 0
+    const x = part(pa[i])
+    const y = part(pb[i])
     if (x !== y) return x < y ? -1 : 1
   }
   return 0

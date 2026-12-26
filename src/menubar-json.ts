@@ -141,8 +141,15 @@ export type ProviderCost = {
   cacheReadIncomplete?: boolean
   /** Portion of `cost` priced from estimates (live parse only). Absent when zero. */
   estimatedCostUSD?: number
+  /** The row split by login or key (providerAccountRows): resolved ids and
+   *  labels only, summing to this row. Absent unless two accounts are named. */
+  accounts?: ProviderAccountRow[]
+  /** OpenAI Platform keys whose fetch failed this run (openAIPlatformIssues). */
+  issues?: OpenAIPlatformIssue[]
 }
 import { findingUSD, type OptimizeResult } from './optimize.js'
+import type { ProviderAccountRow } from './provider-accounts.js'
+import type { OpenAIPlatformIssue } from './providers/openai-platform-keys.js'
 import { getCurrency } from './currency.js'
 import type { GranularHistory } from './granular-history.js'
 import { getShortModelName, modelRowKey } from './models.js'
@@ -401,6 +408,22 @@ export type MenubarPayload = {
       /// Add-only: portion of `cost` priced from estimates, from surviving
       /// sessions only. Absent when nothing was estimated.
       estimatedCostUSD?: number
+      /// Add-only: the row split by the login or key each call was billed to
+      /// (Codex Personal / Business). Present only when it names at least two
+      /// accounts besides `unattributed`; the rows sum to this row's cost,
+      /// calls and tokens, with `unattributed` holding what no account explains
+      /// (days recorded before the split). Ordered default login first, then by
+      /// cost, `other` and `unattributed` last. Ids are resolved ones
+      /// (`personal`, `business`, ...), never the raw account keys the caches
+      /// hold. Stripped before a payload is shared.
+      accounts?: ProviderAccountRow[]
+      /// Add-only, OpenAI Platform only: a key whose usage fetch failed in this
+      /// run, so its $0 is a failure rather than an idle org. `accessDenied`
+      /// is a key OpenAI refused (message: "Needs an organization Admin key
+      /// (sk-admin-…) with Usage API: Read"); `unreachable` is anything else.
+      /// Messages are human text, never key material or a raw response body.
+      /// Stripped before a payload is shared.
+      issues?: OpenAIPlatformIssue[]
     }>
     topProjects: Array<{
       /// Stable identity (abs cwd when known). Optional so older PeriodData
@@ -682,10 +705,15 @@ function buildOptimize(optimize: OptimizeResult | null): MenubarPayload['optimiz
   }
 }
 
+// Organization Costs can report a net credit for the period.
+function validProviderCost(p: ProviderCost): boolean {
+  return Number.isFinite(p.cost) && (p.cost >= 0 || p.name === 'openai-platform')
+}
+
 function buildProviders(providers: ProviderCost[]): Record<string, number> {
   const map: Record<string, number> = {}
   for (const p of providers) {
-    if (p.cost < 0) continue
+    if (!validProviderCost(p)) continue
     map[p.displayName.toLowerCase()] = p.cost
   }
   return map
@@ -693,13 +721,13 @@ function buildProviders(providers: ProviderCost[]): Record<string, number> {
 
 function buildProviderDetails(providers: ProviderCost[]): MenubarPayload['current']['providerDetails'] {
   return providers
-    .filter(p => p.cost >= 0)
+    .filter(validProviderCost)
     .map(p => ({
       id: p.name,
       label: p.displayName,
       cost: p.cost,
       calls: p.calls ?? 0,
-      hasUsage: p.hasUsage ?? (p.cost > 0 || (p.calls ?? 0) > 0),
+      hasUsage: p.hasUsage ?? (p.cost !== 0 || (p.calls ?? 0) > 0),
       ...(p.excludedFromTotal ? { excludedFromTotal: true as const } : {}),
       ...(p.inputTokens === undefined ? {} : { inputTokens: p.inputTokens }),
       ...(p.outputTokens === undefined ? {} : { outputTokens: p.outputTokens }),
@@ -707,6 +735,8 @@ function buildProviderDetails(providers: ProviderCost[]): MenubarPayload['curren
       ...(p.sessionCountBasis ? { sessionCountBasis: p.sessionCountBasis } : {}),
       ...(p.cacheReadTokens === undefined || p.cacheReadIncomplete ? {} : { cacheReadTokens: p.cacheReadTokens }),
       ...(p.estimatedCostUSD ? { estimatedCostUSD: p.estimatedCostUSD } : {}),
+      ...(p.accounts && p.accounts.length > 0 ? { accounts: p.accounts.map(a => ({ ...a })) } : {}),
+      ...(p.issues && p.issues.length > 0 ? { issues: p.issues.map(i => ({ ...i })) } : {}),
     }))
 }
 
@@ -719,7 +749,7 @@ function buildHistory(daily: DailyHistoryEntry[] | undefined, timeline?: Granula
 
 function buildTopProjects(projects: PeriodData['projects']): MenubarPayload['current']['topProjects'] {
   return (projects ?? [])
-    .filter(p => p.cost > 0 || p.savingsUSD > 0)
+    .filter(p => p.cost !== 0 || p.savingsUSD > 0)
     .sort((a, b) => (b.cost + b.savingsUSD) - (a.cost + a.savingsUSD))
     .slice(0, TOP_PROJECTS_LIMIT)
     .map(p => ({

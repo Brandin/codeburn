@@ -174,6 +174,25 @@ describe('CapacityDockPane', () => {
     expect(bridge.setTrayDockPref).toHaveBeenCalledWith(patch)
   })
 
+  it.each([
+    ['openai-platform', 'openai-platform:business', 'OpenAI Platform'],
+    ['grok', 'grok:login:cli', 'Grok Build'],
+  ])('shows the %s provider for the saved ring %s', async (provider, preferred, label) => {
+    bridge.trayPrefs.mockResolvedValue({
+      ...PREFS, dock: { ...PREFS.dock, providers: ['claude', provider], preferred },
+    })
+    render(<CapacityDockPane />)
+
+    const trigger = await screen.findByRole('button', { name: 'Resting provider' })
+    expect(trigger).toHaveTextContent(label)
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    const option = await screen.findByRole('option', { name: label, selected: true })
+    expect(option).toHaveFocus()
+    expect(bridge.setTrayDockPref).not.toHaveBeenCalled()
+    fireEvent.keyDown(option, { key: 'Enter' })
+    expect(bridge.setTrayDockPref).toHaveBeenCalledWith({ preferred: provider })
+  })
+
   it('writes the size from the slider', async () => {
     render(<CapacityDockPane />)
 
