@@ -7,7 +7,8 @@ import {
   ACCEPTS_KEY,
   EMPTY_QUOTA,
   connectionFor,
-  dockWindowPair,
+  dockGauge,
+  dockPercent,
   pairResetLine,
   refreshQuota,
   subscribeQuota,
@@ -29,7 +30,10 @@ import {
 import {
   DEFAULT_DOCK_PREFS,
   autoSeed,
+  dockWindowMode,
   hasResetLine,
+  type DockPercentMode,
+  type DockWindowMode,
   loadDockPrefs,
   normalizedPreferred,
   onDockPrefsChanged,
@@ -65,7 +69,6 @@ import {
   detailPadding,
   displayLabel,
   gaugeClipPath,
-  gaugeFor,
   gaugeLabel,
   gaugePath,
   glanceMetrics,
@@ -213,22 +216,22 @@ const RING_COLORS: Record<Severity, string> = {
   danger: '#FF453A',
 }
 
-function Ring({ m, shape, size, percent, innerPercent }: {
+type RingValue = { percent: number; tone: Severity }
+
+function Ring({ m, shape, size, values }: {
   m: Metrics
   shape: GaugeShape
   size: number
-  percent: number | null
-  innerPercent: number | null
+  values: RingValue[]
 }) {
   const sheenId = useId()
-  const stroke = innerPercent === null ? m.ringStroke : m.ringStroke * 0.72
+  const stroke = values.length === 2 ? m.ringStroke * 0.72 : m.ringStroke
   // Strokes are centred on the gauge path like SwiftUI's, so the box gets a margin for them.
   const box = size + m.ringMargin * 2
-  const path = gaugePath(shape, box, size)
-  const rings = [{ path, percent }]
-  if (innerPercent !== null) {
+  const rings = [{ path: gaugePath(shape, box, size), value: values[0] }]
+  if (values[1]) {
     const inset = stroke + 2 * m.scale
-    rings.push({ path: gaugePath(shape, box, size - 2 * inset), percent: innerPercent })
+    rings.push({ path: gaugePath(shape, box, size - 2 * inset), value: values[1] })
   }
   return (
     <svg className="dock-ring" width={box} height={box} viewBox={`0 0 ${box} ${box}`} aria-hidden="true">
@@ -243,17 +246,17 @@ function Ring({ m, shape, size, percent, innerPercent }: {
         <g key={index}>
           <path d={ring.path} fill="none" stroke="rgba(0,0,0,0.74)" strokeWidth={stroke + 2 * m.scale} />
           <path d={ring.path} fill="none" stroke={`url(#${sheenId})`} strokeWidth={stroke + 0.6 * m.scale} />
-          {ring.percent === null ? (
+          {!ring.value ? (
             <path d={ring.path} fill="none" stroke="rgba(255,255,255,0.24)" strokeWidth={2 * m.scale} strokeDasharray={`${3 * m.scale} ${4 * m.scale}`} />
           ) : (
             <path
               d={ring.path}
               fill="none"
-              stroke={RING_COLORS[severity(ring.percent)]}
+              stroke={RING_COLORS[ring.value.tone]}
               strokeWidth={stroke}
-              strokeLinecap={ring.percent === 0 ? 'butt' : 'round'}
+              strokeLinecap={ring.value.percent === 0 ? 'butt' : 'round'}
               pathLength={100}
-              strokeDasharray={`${ring.percent} 100`}
+              strokeDasharray={`${ring.value.percent} 100`}
               className="dock-ring-arc"
             />
           )}
@@ -270,13 +273,15 @@ type RowProps = {
   fetchedAt: number | null
   loading: boolean
   showResetLine: boolean
+  windowMode: DockWindowMode
+  percentMode: DockPercentMode
   style: CSSProperties
   onEnter: () => void
   onLeave: () => void
   onClick: () => void
 }
 
-function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onEnter, onLeave, onClick }: RowProps) {
+function Row({ m, shape, provider, fetchedAt, loading, showResetLine, windowMode, percentMode, style, onEnter, onLeave, onClick }: RowProps) {
   // A wait counts down between two quota readings.
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
@@ -285,15 +290,18 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onE
     return () => window.clearInterval(timer)
   }, [fetchedAt])
   const windows = provider.available ? provider.windows : []
-  const gauge = gaugeFor(windows, fetchedAt, now)
-  const pair = dockWindowPair(windows, gauge, now)
-  const percent = gauge.kind === 'unknown' ? null : pct((pair?.[0] ?? gauge.window).usedPct)
-  const inner = pair ? pct(pair[1].usedPct) : null
-  const sev = percent === null ? null : severity(percent)
+  const { gauge, pair } = dockGauge(windows, windowMode, fetchedAt, now)
+  const shown = pair ?? (gauge.kind === 'unknown' ? [] : [gauge.window])
+  const values = shown.map(row => ({
+    percent: dockPercent(row.usedPct, percentMode)!,
+    tone: severity(pct(row.usedPct)),
+  }))
   const reset = showResetLine && !provider.caption
     ? (pair ? pairResetLine(pair, now) : resetLine(gauge, now))
     : null
-  const description = pair?.map(row => `${row.label}: ${pct(row.usedPct)}% used`).join(', ')
+  const description = gauge.kind === 'window'
+    ? shown.map((row, i) => `${row.label}: ${values[i].percent}% ${percentMode}`).join(', ')
+    : gaugeLabel(gauge, now)
   return (
     <button
       type="button"
@@ -306,20 +314,22 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, style, onE
       aria-description={description}
     >
       <span className="dock-gauge">
-        <Ring m={m} shape={shape} size={m.ringSize} percent={percent} innerPercent={inner} />
+        <Ring m={m} shape={shape} size={m.ringSize} values={values} />
         <span className={`dock-glyph${loading ? ' is-loading' : ''}`}>
           <ProviderGlyph id={provider.baseId ?? provider.id} size={pair ? Math.round(m.providerIconSize * 0.875) : m.providerIconSize} />
         </span>
         {provider.error ? <span className="dock-row-alert" /> : null}
       </span>
-      {pair && inner !== null ? (
+      {pair ? (
         <span className="dock-pct-pair">
-          <span className={`dock-pct is-${sev}`}>{percent}%</span>
+          <span className={`dock-pct is-${values[0].tone}`}>{values[0].percent}%</span>
           <span aria-hidden="true">·</span>
-          <span className={`dock-pct is-${severity(inner)}`}>{inner}%</span>
+          <span className={`dock-pct is-${values[1].tone}`}>{values[1].percent}%</span>
         </span>
       ) : (
-        <span className={`dock-pct${sev ? ` is-${sev}` : ' is-empty'}`}>{gaugeLabel(gauge, now)}</span>
+        <span className={`dock-pct is-${values[0]?.tone ?? 'empty'}`}>
+          {gauge.kind === 'window' ? `${values[0].percent}%` : gaugeLabel(gauge, now)}
+        </span>
       )}
       {/* Two Claude rings are told apart by their captions and nothing else. */}
       {provider.caption || showResetLine ? (
@@ -376,11 +386,13 @@ function instruction(provider: Provider, quota: QuotaState): string {
 function GaugeText({
   label,
   fraction,
+  solid = false,
   lineHeight,
   className,
 }: {
   label: string
   fraction: number
+  solid?: boolean
   lineHeight: number
   className: string
 }) {
@@ -392,7 +404,8 @@ function GaugeText({
         <span className="dock-gauge-base">{label}</span>
         <span
           className={`dock-gauge-fill is-${glanceSeverity(fraction)}`}
-          style={{ clipPath: gaugeClipPath(fraction, lineHeight) }}
+          // A wipe on a low remaining value would hide its warning color at the limit.
+          style={solid ? undefined : { clipPath: gaugeClipPath(fraction, lineHeight) }}
           aria-hidden="true"
         >
           {label}
@@ -441,16 +454,22 @@ function drawsWindows(connection: Connection): boolean {
   return connection !== 'disconnected' && connection !== 'terminalFailure'
 }
 
-function AccountCell({ g, window, current }: { g: GlanceMetrics; window: QuotaWindow | null; current: boolean }) {
-  if (!window) return <span className="dock-account-cell dock-account-unknown">Unknown</span>
-  const used = pct(window.usedPct)
+function AccountCell({ g, window, current, percentMode }: {
+  g: GlanceMetrics
+  window: QuotaWindow | null
+  current: boolean
+  percentMode: DockPercentMode
+}) {
+  const value = window && dockPercent(window.usedPct, percentMode)
+  if (!window || value === null) return <span className="dock-account-cell dock-account-unknown">Unknown</span>
   return (
     <span className="dock-account-cell">
       {current ? (
-        <GaugeText className="dock-account-pct" label={`${used}%`} fraction={used / 100} lineHeight={g.accountName} />
+        <GaugeText className="dock-account-pct" label={`${value}%`} fraction={pct(window.usedPct) / 100}
+          solid={percentMode === 'remaining'} lineHeight={g.accountName} />
       ) : (
         // No colour: an old share must not pass for a fine one.
-        <span className="dock-account-pct is-old">{used}%</span>
+        <span className="dock-account-pct is-old">{value}%</span>
       )}
       <span className="dock-account-detail">{resetsIn(window.resetsAt)}</span>
     </span>
@@ -458,12 +477,17 @@ function AccountCell({ g, window, current }: { g: GlanceMetrics; window: QuotaWi
 }
 
 /// Every Claude account in place of the one account's windows, one line per text.
-export function Accounts({ g, accounts, now }: { g: GlanceMetrics; accounts: ClaudeAccount[]; now: number }) {
+export function Accounts({ g, accounts, now, percentMode = 'used' }: {
+  g: GlanceMetrics
+  accounts: ClaudeAccount[]
+  now: number
+  percentMode?: DockPercentMode
+}) {
   const others = accounts.map((account) => otherLimits(account, now))
   return (
     <section className="dock-glance-block">
       <div className="dock-glance-caption dock-account-head">
-        <span className="dock-account-who">Account</span>
+        <span className="dock-account-who">{percentMode === 'remaining' ? 'Remaining' : 'Account'}</span>
         <span className="dock-account-cell">5-hour</span>
         <span className="dock-account-cell">Week</span>
       </div>
@@ -481,8 +505,8 @@ export function Accounts({ g, accounts, now }: { g: GlanceMetrics; accounts: Cla
                 </span>
                 {reading ? (
                   <>
-                    <AccountCell g={g} window={accountWindow(account, '5-hour', now)} current={current} />
-                    <AccountCell g={g} window={accountWindow(account, 'Weekly', now)} current={current} />
+                    <AccountCell g={g} window={accountWindow(account, '5-hour', now)} current={current} percentMode={percentMode} />
+                    <AccountCell g={g} window={accountWindow(account, 'Weekly', now)} current={current} percentMode={percentMode} />
                   </>
                 ) : (
                   <span className="dock-account-none">{account.isSignedOut ? 'Not connected' : 'No reading yet'}</span>
@@ -490,7 +514,10 @@ export function Accounts({ g, accounts, now }: { g: GlanceMetrics; accounts: Cla
               </div>
               {others[index].length > 0 ? (
                 <span className="dock-account-detail">
-                  {others[index].map((row) => `${displayLabel(row.label)} ${pct(row.usedPct)}%`).join(', ')}
+                  {others[index].map((row) => {
+                    const value = dockPercent(row.usedPct, percentMode)
+                    return `${displayLabel(row.label)} ${value === null ? '--' : `${value}%`}`
+                  }).join(', ')}
                 </span>
               ) : null}
             </div>
@@ -508,6 +535,7 @@ function Detail({
   m,
   provider,
   quota,
+  percentMode,
   accounts,
   glance,
   budget,
@@ -517,6 +545,7 @@ function Detail({
   m: Metrics
   provider: Provider
   quota: QuotaState
+  percentMode: DockPercentMode
   accounts: ClaudeAccount[]
   glance: Glance
   budget: number | null
@@ -616,9 +645,12 @@ function Detail({
       ) : null}
 
       {drawsAccounts ? (
-        <Accounts g={g} accounts={accounts} now={now} />
+        <Accounts g={g} accounts={accounts} now={now} percentMode={percentMode} />
       ) : drawsWindows(connection) ? (
         <section className={`dock-glance-windows${footer.length > 0 ? ' has-rule' : ''}`}>
+          {windows.length > 0 && percentMode === 'remaining' && (
+            <div className="dock-glance-caption">Quota remaining</div>
+          )}
           {windows.length === 0 ? (
             <p className="dock-budget-line">
               {budget && budget > 0 ? `today ${usd(today?.cost ?? 0)} of ${usd(budget)}` : 'no budget set'}
@@ -626,14 +658,15 @@ function Detail({
           ) : (
             <div className="dock-window-row" style={{ textAlign: windowAlign }}>
               {windows.map((row) => {
-                const used = pct(row.usedPct)
+                const value = dockPercent(row.usedPct, percentMode)
                 const resets = resetsIn(row.resetsAt)
                 return (
                   <div className="dock-window-col" key={`${provider.id}-${row.label}`}>
                     <GaugeText
                       className="dock-window-pct"
-                      label={`${used}%`}
-                      fraction={used / 100}
+                      label={value === null ? '--' : `${value}%`}
+                      fraction={value === null ? 0 : pct(row.usedPct) / 100}
+                      solid={percentMode === 'remaining' && value !== null}
                       lineHeight={g.windowPercent}
                     />
                     <span className="dock-window-label">{displayLabel(row.label)}</span>
@@ -1182,7 +1215,7 @@ export function Dock() {
     }
     const el = detailRef.current
     if (el) setDetailHeight(Math.ceil(el.offsetHeight))
-  }, [hovered, quota, glance, budget, m])
+  }, [hovered, quota, glance, budget, m, prefs.percentMode])
 
   const rows = ordered.length
   const totalRows = Math.max(selected.length, 1)
@@ -1370,6 +1403,8 @@ export function Dock() {
                 fetchedAt={quota.fetchedAt}
                 loading={loading}
                 showResetLine={showResetLine}
+                windowMode={dockWindowMode(prefs, rowBase(provider))}
+                percentMode={prefs.percentMode}
                 style={{
                   width: vertical ? cross - m.railCrossPad * 2 : rowExtent,
                   height: vertical ? rowExtent : cross - m.railCrossPad * 2,
@@ -1409,6 +1444,7 @@ export function Dock() {
             m={m}
             provider={hoveredProvider}
             quota={quota}
+            percentMode={prefs.percentMode}
             accounts={hoveredProvider.id === 'claude' ? cardAccounts(claudeAccounts, quota) : []}
             glance={glance}
             budget={budget}

@@ -137,6 +137,13 @@ The `keepExpanded` dock preference (Settings > General > Capacity Dock > Keep ex
 the rail read as pinned, so every selected ring stays out at rest and the hover-out collapse
 never runs.
 
+In Settings > General > Capacity Dock, providers with two comparable quota periods offer
+a period menu. `glanceWindows` stores each provider's choice (`burst` for the shorter period,
+`billing` for the longer one, or `both`, the default). Both puts the shorter period on the
+outer ring and lists it first. A blocking limit still takes precedence and shows its wait.
+`percentMode` switches all dock rings and hover cards between `used` (default) and
+`remaining`. Warning colors and forecasts always follow actual usage.
+
 ## Build a production package
 
 ```bash

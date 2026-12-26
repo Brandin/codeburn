@@ -14,6 +14,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import type { DockPercentMode, DockWindowMode } from './dockPrefs'
 import { windowSecondsForLabel } from './plan'
 import { subscribeSettings } from './appSettings'
 import { MS_PER_DAY, clockLabel } from './dates'
@@ -100,11 +101,11 @@ export function gaugeFor(windows: QuotaWindow[], fetchedAt: number | null, now =
   return waits.reduce((first, wait) => (until(wait) < until(first) ? wait : first))
 }
 
-// The rail has one slot per provider. Let the native wait, stale reading
-// or single gauge take precedence whenever a pair would be misleading.
-export function dockWindowPair(windows: QuotaWindow[], gauge: Gauge, now: number): [QuotaWindow, QuotaWindow] | null {
-  if (gauge.kind !== 'window') return null
-  const scope = scopeOf(gauge.window)
+// Settings must still offer the same choices while a full limit temporarily owns the rail.
+export function dockPeriods(windows: QuotaWindow[]): [QuotaWindow, QuotaWindow] | null {
+  const headline = headlineWindow(windows)
+  if (!headline) return null
+  const scope = scopeOf(headline)
   let short: QuotaWindow | undefined
   let long: QuotaWindow | undefined
   let min = Infinity
@@ -113,11 +114,39 @@ export function dockWindowPair(windows: QuotaWindow[], gauge: Gauge, now: number
     if (scopeOf(row) !== scope || !Number.isFinite(row.usedPct)) continue
     const seconds = windowSecondsForLabel(row.label)
     if (!seconds) continue
-    if (row.usedPct >= 100 || Date.parse(row.resetsAt ?? '') <= now) return null
     if (seconds < min) { min = seconds; short = row }
     if (seconds > max) { max = seconds; long = row }
   }
-  return short && long && min < max ? [short, long] : null
+  if (!short || !long || min === max) return null
+  // Codex also reports a credit balance. Keep its weekly quota alongside the short limit.
+  if (/^Monthly usage limit · .* credits/i.test(long.label) && (windowSecondsForLabel(headline.label) ?? 0) > min) {
+    long = headline
+  }
+  return [short, long]
+}
+
+export function dockGauge(windows: QuotaWindow[], mode: DockWindowMode, fetchedAt: number | null, now: number): {
+  gauge: Gauge
+  pair: [QuotaWindow, QuotaWindow] | null
+} {
+  // Check every limit before selecting a period. A full limit can block both periods.
+  const valid = windows.filter(row => Number.isFinite(row.usedPct))
+  const gauge = gaugeFor(valid, fetchedAt, now)
+  if (gauge.kind !== 'window') return { gauge, pair: null }
+  const periods = dockPeriods(valid)
+  if (!periods || periods.some(row => row.usedPct >= 100)) return { gauge, pair: null }
+
+  // One reset must not hide the other period's still-current reading.
+  const current = periods.filter(row => !(Date.parse(row.resetsAt ?? '') <= now))
+  if (mode === 'both' && current.length === 2) return { gauge, pair: periods }
+  const selected = mode === 'billing' ? current.at(-1) : current[0]
+  return { gauge: selected ? { kind: 'window', window: selected } : { kind: 'unknown' }, pair: null }
+}
+
+// Round only after conversion. A missing measurement cannot promise a full allowance.
+export function dockPercent(used: number, mode: DockPercentMode): number | null {
+  if (!Number.isFinite(used)) return null
+  return pct(mode === 'remaining' ? 100 - used : used)
 }
 
 // Keep forecast warnings legible even when two countdowns share a line.
