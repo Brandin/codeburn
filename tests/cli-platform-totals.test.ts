@@ -249,6 +249,24 @@ describe('codeburn with an OpenAI admin key added after history was sealed', () 
     const scoped = ok(home, ['overview', '--period', 'week', '--provider', 'openai-platform', '--no-color'], env).stdout
     expect(scoped).toMatch(/openai-platform\s+│\s+\$-2\.00/)
     expect(scoped).toMatch(/OpenAI Platform\s+│\s+\$-2\.00\s+│\s+0\s+│/)
+    const units = ok(home, ['sessions', '--period', 'week', '--provider', 'openai-platform', '--by-work-unit', '--format', 'json'], env)
+    expect(JSON.parse(units.stdout)).toEqual({ sessions: [], workUnits: [] })
+  })
+
+  it('keeps the credited requests and their contributions separate from a storage charge', async () => {
+    const home = join(root, 'credited-requests')
+    await mkdir(home, { recursive: true })
+    const org = orgPages(utcMidnightDaysAgo(2), 'gpt-4.1', [['gpt-4.1, input', -2], ['File storage', 1]], 100, 20, 3)
+    const env = {
+      OPENAI_ADMIN_KEY_PERSONAL: PERSONAL_KEY,
+      CODEBURN_TEST_OPENAI_ORGS: JSON.stringify({ [PERSONAL_KEY]: org }),
+    }
+    const args = ['sessions', '--period', 'week', '--provider', 'openai-platform', '--format', 'json']
+    const { sessions, workUnits } = JSON.parse(ok(home, [...args, '--by-work-unit'], env).stdout)
+    expect(sessions).toMatchObject([{ cost: -2, calls: 3 }])
+    expect.soft(workUnits).toMatchObject([{ rootSessionId: sessions[0].sessionId, childSessionIds: [] }])
+    const drill = JSON.parse(ok(home, [...args, '--contributions'], env).stdout)
+    expect(drill).toMatchObject([{ contributions: { segments: [{ cost: -2, calls: 3 }] } }])
   })
 
   it('shows the re-fetched past days in all-provider views, not only today', async () => {

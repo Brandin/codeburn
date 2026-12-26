@@ -448,16 +448,21 @@ export function foldSubagentRows<T extends SessionRow>(rows: T[], resolution: Wo
   return groupWorkUnitRows(rows, resolution).map(({ row, children }) => (children.length ? { ...row, subagents: children } : row))
 }
 
+/// Work units partition the same sessions that aggregateSessions reports.
+export function resolveSessionWorkUnits(projects: ProjectSummary[]): WorkUnitResolution {
+  return resolveWorkUnits(projects.flatMap(project => project.sessions.filter(countsAsSession).map(session => ({
+    sessionId: session.sessionId,
+    provider: sessionTool(session),
+    lineage: session.lineage,
+  }))))
+}
+
 /// Every session in `projects` with its subagents folded in as in the default
 /// sessions list, each row tagged with the project summary it came from. Ranked
 /// lists (top sessions) use this so a parent's cost includes its subagents and
 /// a folded subagent never shows as its own row.
 export function foldedSessionRows(projects: ProjectSummary[]): Array<SessionRow & { summary: ProjectSummary }> {
-  const resolution = resolveWorkUnits(projects.flatMap(summary => summary.sessions.map(session => ({
-    sessionId: session.sessionId,
-    provider: sessionTool(session),
-    lineage: session.lineage,
-  }))))
+  const resolution = resolveSessionWorkUnits(projects)
   return foldSubagentRows(projects.flatMap(summary => aggregateSessions([summary]).map(row => ({ ...row, summary }))), resolution)
 }
 

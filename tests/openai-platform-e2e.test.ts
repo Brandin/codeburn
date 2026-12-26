@@ -146,7 +146,9 @@ describe('openai-platform end to end', () => {
     bill = amounts
     refresh()
     for (const [provider, account] of [['all'], ['openai-platform'], ['openai-platform', 'personal']]) {
-      const { current, history, periodTotals } = await report(provider, account)
+      const { current, history, periodTotals } = await buildMenubarPayloadForRange(getDateRange('week'), {
+        provider, account, optimize: false,
+      })
       expect(current.cost, provider).toBe(cost)
       expect(current).toMatchObject({ calls: 0, sessions: 0, topSessions: [] })
       if (provider === 'all') expect(periodTotals?.week?.cost).toBe(cost)
@@ -154,6 +156,11 @@ describe('openai-platform end to end', () => {
       const day = history.daily.find(d => d.date === date)!
       expect(day).toMatchObject({ cost, calls: 0 })
       expect(day.topModels.map(m => m.cost)).toEqual(amounts)
+      const timeline = history.timeline!
+      expect(timeline.points.reduce((sum, point) => sum + point.cost, 0)).toBe(day.cost)
+      expect(timeline.points.flatMap(point => point.models.map(m => m.cost))).toEqual(amounts)
+      expect(timeline.sessionSeries).toEqual([])
+      expect(timeline.points.flatMap(point => point.sessions)).toEqual([])
       if (cost < 0) expect(current.topProjects).toMatchObject([{ cost, sessions: 0 }])
     }
 

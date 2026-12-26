@@ -3370,7 +3370,7 @@ program
       process.stderr.write('codeburn: --part takes i/n (0 <= i < n <= 64) and requires --contributions\n')
       process.exit(1)
     }
-    const { aggregateSessions, buildPrAttribution, foldSubagentRows, renderJson, renderTable, renderWorkUnitJson, renderWorkUnitTable } = await import('./sessions-report.js')
+    const { aggregateSessions, buildPrAttribution, foldSubagentRows, renderJson, renderTable, renderWorkUnitJson, renderWorkUnitTable, resolveSessionWorkUnits } = await import('./sessions-report.js')
     const wantsInteractive = opts.format === 'table' && !opts.byPr && !opts.byWorkUnit && opts.pager !== false && process.stdin.isTTY === true && process.stdout.isTTY === true
     if (wantsInteractive) setInteractiveScanUI()
     await loadPricing()
@@ -3444,13 +3444,7 @@ program
       return
     }
     const rows = aggregateSessions(projects)
-    const { resolveWorkUnits } = await import('./work-units.js')
-    const { sessionTool } = await import('./session-output.js')
-    const resolution = resolveWorkUnits(projects.flatMap(project => project.sessions.map(session => ({
-      sessionId: session.sessionId,
-      provider: sessionTool(session),
-      lineage: session.lineage,
-    }))))
+    const resolution = resolveSessionWorkUnits(projects)
     if (opts.contributions) {
       const { foldContributionRows, selectContributionPart, withContributions } = await import('./session-contributions.js')
       const report = foldContributionRows(withContributions(rows, projects), resolution)

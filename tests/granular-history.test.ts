@@ -329,6 +329,21 @@ describe('granular history', () => {
     expect(history.sessionSeries.every(series => !series.label.includes('sensitive-session-'))).toBe(true)
   })
 
+  it('keeps credited requests in Other when they fall outside both series limits', () => {
+    const timestamp = '2026-07-15T12:05:00.000Z'
+    const at = new Date(timestamp)
+    const leaders = Array.from({ length: 6 }, (_, i) => ({
+      id: `session-${i}`,
+      calls: [apiCall({ timestamp, model: `model-${i}`, cost: 1, input: 10 })],
+    }))
+    const credit = apiCall({ timestamp, provider: 'openai-platform', model: 'gpt-4.1', cost: -2 })
+    const history = buildGranularHistory([project([...leaders, { id: 'credited', calls: [credit] }])], { start: at, end: at }, at)
+
+    expect(history.points[0]?.cost).toBe(4)
+    expect(sumSeries(history, 'models', 'model_other', 'cost')).toBe(-2)
+    expect(sumSeries(history, 'sessions', 'session_other', 'cost')).toBe(-2)
+  })
+
   it('does not draw future buckets or accept calls outside the selected range', () => {
     const start = new Date('2026-07-15T00:00:00.000Z')
     const end = new Date('2026-07-15T23:59:59.999Z')
