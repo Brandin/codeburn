@@ -332,6 +332,19 @@ impl CodeburnCli {
     /// the child, which is the only credential channel the CLI has. They are never put on a
     /// command line and never logged.
     pub async fn fetch_quota(&self, claude_profiles: bool) -> DockQuota {
+        let started = std::time::Instant::now();
+        crate::log_line!("quota poll started");
+        let answer = self.read_quota(claude_profiles).await;
+        let result = match &answer {
+            DockQuota::Ready { .. } => "response",
+            DockQuota::CliOutdated => "outdated",
+            DockQuota::Unavailable { .. } => "unavailable",
+        };
+        crate::log_line!("quota poll {result} after {} ms", started.elapsed().as_millis());
+        answer
+    }
+
+    async fn read_quota(&self, claude_profiles: bool) -> DockQuota {
         let mut args: Vec<&str> = vec!["quota", "--format", "json"];
         if claude_profiles {
             args.push("--claude-profiles");

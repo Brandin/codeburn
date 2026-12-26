@@ -1311,15 +1311,7 @@ mod commands {
             return Ok(fresh);
         }
         let cli = state.cli.lock().map_err(|e| e.to_string())?.clone();
-        let started = std::time::Instant::now();
-        crate::log_line!("quota poll started");
         let mut answer = cli.fetch_quota(separate).await;
-        let result = match &answer {
-            crate::cli::DockQuota::Ready { .. } => "response",
-            crate::cli::DockQuota::CliOutdated => "outdated",
-            crate::cli::DockQuota::Unavailable { .. } => "unavailable",
-        };
-        crate::log_line!("quota poll {result} after {} ms", started.elapsed().as_millis());
         if let crate::cli::DockQuota::Ready { providers, .. } = &mut answer {
             crate::quota_crossing::observe(&app, providers);
         }
