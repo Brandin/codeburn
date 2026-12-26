@@ -7,6 +7,7 @@ import { getCodeburnCacheDir, RETIRED_PROVIDER_NAMES } from './cache-dir.js'
 import { sweepSupersededCacheFiles } from './cache-sweep.js'
 import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.js'
 import { projectOriginKey } from './git-origin.js'
+import { getPricedLocalSavingsBaseline } from './models.js'
 import type { ProjectFilterTarget } from './parser.js'
 import { platformRowCosts, type PlatformPrice } from './providers/openai-platform-pricing.js'
 import { callAccountKey } from './providers/types.js'
@@ -1898,7 +1899,13 @@ function platformBillWithUsage(prior: AccountDaySlice, current: AccountDaySlice)
   let charges = bill.models
   const confirmed = bill.platformPrices?.filter(p => p.source !== 'estimated')
   if (confirmed?.length) {
-    merged.platformPrices = [...confirmed, ...platformUsagePrices(usage)]
+    // Either side can predate a savings change. Refresh the rule for each
+    // raw id before matching, so the saved breakdown agrees with this bill.
+    // Days with no new evidence keep their original accounting.
+    merged.platformPrices = [...confirmed, ...platformUsagePrices(usage)].map(price => ({
+      ...price,
+      isLocalSavings: price.model && getPricedLocalSavingsBaseline(price.model) ? true : undefined,
+    }))
     merged.cost = 0
     charges = {}
     for (const { row, cost } of platformRowCosts(merged.platformPrices)) {

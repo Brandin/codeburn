@@ -14,7 +14,7 @@ import { clearSessionCache, parseAllSessions } from '../src/parser.js'
 import { clearOpenAIPlatformState, getOpenAIPlatformKeys } from '../src/providers/openai-platform.js'
 import { clearLoadCacheMemo } from '../src/session-cache.js'
 import type { ProjectSummary } from '../src/types.js'
-import { buildMenubarPayloadForRange } from '../src/usage-aggregator.js'
+import { buildMenubarPayloadForRange, getDailyCacheConfigHash } from '../src/usage-aggregator.js'
 
 // The real parse pipeline against a stubbed Admin API: two fake admin keys,
 // each its own org with one billed day. Nothing here reaches the network (the
@@ -228,6 +228,56 @@ describe('openai-platform end to end', () => {
     expect(current).toMatchObject({ ...expected, localModelSavings: savings })
     expect(current.topModels).toMatchObject([{ name: 'GPT-4.1', savingsUSD: 2.5, ...expected }])
     expect(current.costBasis).toBeUndefined()
+  })
+
+  it.each([
+    { change: 'added', initial: 3, cost: 0 },
+    { change: 'removed', initial: 0, cost: 3 },
+    { change: 'unchanged on older Usage', initial: 0, cost: 0, legacy: true },
+  ])('uses the current savings rule ($change) when only Costs refreshes', async ({ change, initial, cost, legacy }) => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const model = 'gpt-4.1-2025-04-14'
+    const local = { [model]: 'gpt-4o' }
+    const bill = [{ line_item: 'gpt-4.1, input', amount: { value: 3 } }]
+    let costsOnly = false
+    stubHistoricalDay(`savings-change-${change}`, (_, costs) => {
+      if (costs) return legacy && !costsOnly ? null : bill
+      return costsOnly ? null : [{ model, num_model_requests: 20, input_tokens: 1_000_000 }]
+    }, 1)
+    setLocalModelSavings(change === 'added' ? {} : local)
+    expect((await report('all')).current.cost).toBe(initial)
+    const cache = await loadDailyCache()
+    if (legacy) {
+      // Earlier Usage-only caches had a raw id and estimate but no savings flag.
+      const share = cache.days[0]!.providers['openai-platform']!.accounts!.personal!
+      expect(share.estimateOnly).toBe(true)
+      for (const price of share.platformPrices!) delete price.isLocalSavings
+      await saveDailyCache({ ...cache, complete: false })
+    }
+
+    costsOnly = true
+    setLocalModelSavings(change === 'removed' ? {} : local)
+    refresh()
+    const scoped = await report('openai-platform')
+    expect((await loadDailyCache()).savingsConfigHash).toBe(cache.savingsConfigHash)
+    const full = await report('all')
+    const sealed = await loadDailyCache()
+    expect(sealed.savingsConfigHash).toBe(getDailyCacheConfigHash())
+    const expected = { cost, calls: 20, inputTokens: 1_000_000 }
+    const totals = { ...expected, estimatedCostUSD: 0 }
+    for (const { current, history } of [scoped, full]) {
+      expect(current).toMatchObject(totals)
+      expect(current.costBasis).toEqual(cost ? { recorded: 1 } : undefined)
+      expect(current.topModels).toMatchObject([{ name: 'GPT-4.1', ...totals }])
+      expect(history.daily.find(d => d.date === '2026-10-27')).toMatchObject(expected)
+    }
+    expect(sealed.days[0]).toMatchObject(expected)
+    const prices = sealed.days[0]!.providers['openai-platform']!.accounts!.personal!.platformPrices!
+    expect(prices.find(p => p.source === 'token')).toMatchObject({ cost: 3, model: 'gpt-4.1' })
+
+    // Reading retained history without either endpoint must still describe the saved total.
+    setLocalModelSavings(cost ? local : {})
+    expect(platformPeriodPrices(sealed.days)).toMatchObject([{ costUSD: cost, costBasis: 'recorded' }])
   })
 
   it.each([
