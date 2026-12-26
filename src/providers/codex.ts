@@ -1189,11 +1189,11 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
       // decodes in agreement instead of back-patching already-emitted calls.
       // Bounded by one task's calls; flushed at the next task_started and at EOF.
       let pendingTaskCalls: ParsedProviderCall[] = []
-      // Newer builds write each response's token_usage_record BEFORE the
-      // token_count twin that carries the plan, so in a rollout with no creator
-      // id the first call is decoded before any plan is known. The task's calls
-      // are all still held here, so those take the account the task ended on.
+      // A response record inherits the last known plan until its token_count
+      // arrives. Only that response can change, and only within this task.
+      let pendingUsageRecord: ParsedProviderCall | undefined
       const flushTaskCalls = (): void => {
+        pendingUsageRecord = undefined
         const account = callAccount()
         if (account) for (const call of pendingTaskCalls) call.account ??= account
         results.push(...pendingTaskCalls)
@@ -1230,7 +1230,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
         pendingNativeToolEvents = []
       }
 
-      const accountUsage = (entry: CodexEntry, usage: CodexTokenUsage, dedupKey: string): void => {
+      const accountUsage = (entry: CodexEntry, usage: CodexTokenUsage, dedupKey: string): ParsedProviderCall | undefined => {
         const inputTokens = usage.input_tokens ?? 0
         const cachedInputTokens = usage.cached_input_tokens ?? 0
         const cacheWriteTokens = usage.cache_write_input_tokens ?? 0
@@ -1298,7 +1298,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           'codex',
         )
 
-        pendingTaskCalls.push({
+        const call: ParsedProviderCall = {
           provider: 'codex',
           model,
           inputTokens: billedInputTokens,
@@ -1326,7 +1326,8 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           ...(pendingEditFailed ? { editFailed: pendingEditFailed } : {}),
           ...(model.toLowerCase() === 'gpt-reserve' ? { costIsEstimated: true } : {}),
           ...(recordedEffort ? { effort: recordedEffort } : {}),
-        })
+        }
+        pendingTaskCalls.push(call)
         taskGeneratedTokens += billableOutputTokens('codex', outputTokens, reasoningTokens)
 
         pendingTools = []
@@ -1338,6 +1339,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
         pendingLocAdded = 0
         pendingLocRemoved = 0
         pendingEditFailed = 0
+        return call
       }
 
       // Resume point for the NEXT run, refreshed at every task boundary.
@@ -1739,6 +1741,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           // Newer Codex builds write one response-level usage record before its
           // token_count twin. The record survives compaction and interrupted
           // turns, so it becomes the source for this rollout once seen.
+          pendingUsageRecord = undefined
           const usage: unknown = entry.payload?.usage
           if (!isValidCodexTokenUsage(usage)) continue
           const responseId = entry.payload?.response_id
@@ -1748,7 +1751,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           const dedupKey = typeof responseId === 'string' && responseId
             ? `codex:${forkedFromId || threadId}:response:${responseId}`
             : `codex:usage-record:${JSON.stringify([source.path, tracker.lastCompleteLineOffset])}`
-          accountUsage(entry, usage, dedupKey)
+          pendingUsageRecord = accountUsage(entry, usage, dedupKey)
           continue
         }
 
@@ -1757,7 +1760,14 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
           // The response record is authoritative; all subsequent twins and
           // re-emissions stay out of usage, while pre-handover legacy events
           // remain counted.
-          if (hasTokenUsageRecord) continue
+          if (hasTokenUsageRecord) {
+            if (pendingUsageRecord && !creatorAccountId && entry.payload.planType) {
+              const account = callAccount()
+              if (account) pendingUsageRecord.account = account
+            }
+            pendingUsageRecord = undefined
+            continue
+          }
           const info = entry.payload.info
           if (!info) {
             // Codex writes a null-info token_count (a rate-limit snapshot) at

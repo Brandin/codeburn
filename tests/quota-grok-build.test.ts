@@ -38,18 +38,44 @@ describe('Grok Build usage decode', () => {
 })
 
 describe('quota payload', () => {
+  it.each([
+    { available: true, windows: [{ label: 'Weekly', usedPct: 22 }], error: undefined },
+    { available: false, windows: [], error: 'Grok Build refused this API key.' },
+  ])('shows the CLI limit alongside a Grok key with available=$available', async key => {
+    const report = await collectQuota({
+      provider: 'grok',
+      readers: [{
+        id: 'grok', name: 'Grok Build CLI',
+        read: async () => ({
+          provider: 'grok', connection: 'connected', planLabel: 'SuperGrok',
+          primary: { label: 'Monthly', percent: 0.37, resetsAt: null },
+          details: [], footerLines: [],
+        }),
+      }],
+      grokBuildAccounts: async () => [{ id: 'p1', label: 'P1', ...key }],
+    })
+    const table = renderQuotaTable(report)
+    expect(table).toMatch(/Grok Build CLI \(SuperGrok\).*Monthly.*37%/)
+    expect(table).toContain('Grok P1')
+    expect(table).toContain(key.error ?? '22%')
+  })
+
   it('carries one Grok Build account per key and prints each in the table', async () => {
     const report = await collectQuota({
-      readers: [],
+      provider: 'grok-build',
+      readers: [{ id: 'grok', name: 'Grok Build CLI', read: async () => { throw new Error('unexpected CLI read') } }],
       grokBuildAccounts: async () => [
         { id: 'p1', label: 'P1', available: true, windows: [{ label: 'Weekly', usedPct: 22 }] },
         { id: 'p2', label: 'P2', available: true, windows: [{ label: 'Weekly', usedPct: 11 }] },
       ],
     })
+    expect(report.providers).toEqual([])
     expect(report.grokBuildAccounts).toHaveLength(2)
     const keysOnly = renderQuotaTable(report)
     expect(keysOnly).toContain('Grok P1')
     expect(keysOnly).toContain('Grok P2')
+    expect(keysOnly).not.toContain('Grok Build CLI')
+    expect(keysOnly).not.toContain('Not connected')
     const table = renderQuotaTable({
       providers: [{ id: 'grok', name: 'Grok', available: true, windows: [] }],
       grokBuildAccounts: report.grokBuildAccounts,

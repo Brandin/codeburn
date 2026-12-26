@@ -3,13 +3,13 @@
 // The rollout's session_meta names its creator; older rollouts only say which
 // plan each token_count ran under, which is the fallback key.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtemp, mkdir, writeFile, rm } from 'fs/promises'
+import { appendFile, mkdtemp, mkdir, writeFile, rm } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import zlib from 'zlib'
 
-import { createCodexProvider } from '../../src/providers/codex.js'
-import { clearCodexMemCaches, withCodexCacheDirectory } from '../../src/codex-cache.js'
+import { createCodexProvider, parseCodexFileFull } from '../../src/providers/codex.js'
+import { clearCodexMemCaches, codexCacheFileName, withCodexCacheDirectory } from '../../src/codex-cache.js'
 import { LARGE_STREAM_LINE_BYTES } from '../../src/fs-utils.js'
 import { callAccountKey, MAX_CALL_ACCOUNT_LENGTH, type ParsedProviderCall } from '../../src/providers/types.js'
 
@@ -175,6 +175,47 @@ describe('codex account attribution', () => {
     ])
     const calls = await parseAll()
     expect(calls.map(call => call.account)).toEqual(['plan:self_serve_business_prolite', 'plan:self_serve_business_prolite'])
+  })
+
+  const switchingPlans = [
+    meta(),
+    started('2026-10-01T10:00:01Z'),
+    usageRecord('2026-10-01T10:00:02Z', 'resp-1'),
+    tokenCount('2026-10-01T10:00:03Z', 90, { plan: 'plus' }),
+    started('2026-10-01T10:01:00Z'),
+    usageRecord('2026-10-01T10:01:02Z', 'resp-2'),
+    tokenCount('2026-10-01T10:01:03Z', 180, { plan: 'team' }),
+  ]
+
+  it('uses the plan of each response across a task change and an append', async () => {
+    const path = await writeRollout(tmpDir, 'rollout-switch.jsonl', switchingPlans.slice(0, -1))
+    // Until the twin arrives, the interrupted response inherits the last known plan.
+    expect((await parseAll()).map(call => call.account)).toEqual(['plan:plus', 'plan:plus'])
+
+    await appendFile(path, [
+      switchingPlans.at(-1)!,
+      usageRecord('2026-10-01T10:01:04Z', 'resp-3'),
+      tokenCount('2026-10-01T10:01:05Z', 270, { plan: 'plus' }),
+    ].join('\n') + '\n')
+    const resumed = await parseAll()
+    expect(resumed.map(call => call.account)).toEqual(['plan:plus', 'plan:team', 'plan:plus'])
+    clearCodexMemCaches()
+    expect(await parseAll()).toEqual(resumed)
+  })
+
+  it('re-reads an unchanged rollout when a v28 result assigns both tasks to Plus', async () => {
+    const path = await writeRollout(tmpDir, 'rollout-v28.jsonl', switchingPlans)
+    const { calls, write } = await parseCodexFileFull({ path, project: 'proj', provider: 'codex' }, new Set())
+    // Keep an exact fingerprint match so the old results would bypass the parser.
+    calls[1]!.account = 'plan:plus'
+    const cache = join(tmpDir, 'cache')
+    await mkdir(cache, { recursive: true })
+    await writeFile(join(cache, codexCacheFileName(28)), JSON.stringify({
+      version: 28,
+      files: { [path]: { ...write!.fingerprint, project: 'proj', calls } },
+    }))
+
+    expect((await parseAll()).map(call => call.account)).toEqual(['plan:plus', 'plan:team'])
   })
 
   it('leaves a call with neither creator nor plan unattributed', async () => {

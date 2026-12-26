@@ -839,10 +839,11 @@ export function renderQuotaTable(report: QuotaReport, opts: { color?: boolean; n
       : [provider.account ? { ...provider, name: `Claude · ${cleanLabel(provider.account.label)}` } : provider]
     return [...live, ...remembered]
   })
-  // --provider grok-build reads the API keys alone, without the Grok CLI
-  // login that normally anchors the table's per-key rows.
-  if (report.grokBuildAccounts?.length && !blocks.some(row => row.id === 'grok')) {
-    blocks.push({ id: 'grok', name: 'Grok Build', windows: [] })
+  // API keys have their own limits. Keep them beside the CLI login when
+  // present and show them alone for --provider grok-build.
+  if (report.grokBuildAccounts?.length) {
+    const cli = blocks.findIndex(row => row.id === 'grok')
+    blocks.splice(cli + 1, 0, { id: 'grok-build', name: 'Grok Build', windows: [] })
   }
   const noLogin: string[] = []
   for (const provider of blocks) {
@@ -850,7 +851,7 @@ export function renderQuotaTable(report: QuotaReport, opts: { color?: boolean; n
       for (const account of report.platformAccounts) pushPlatformRows(rows, account)
       continue
     }
-    if (provider.id === 'grok' && report.grokBuildAccounts?.length) {
+    if (provider.id === 'grok-build' && report.grokBuildAccounts?.length) {
       for (const account of report.grokBuildAccounts) {
         const title = account.plan ? `Grok ${account.label} (${account.plan})` : `Grok ${account.label}`
         pushProviderRows(rows, title, account.windows, account.error, account.notes)
