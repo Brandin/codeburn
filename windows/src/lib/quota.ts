@@ -176,7 +176,9 @@ export function pairResetLine(pair: [QuotaWindow, QuotaWindow], now: number) {
 export function gaugeLabel(gauge: Gauge, now = Date.now()): string {
   if (gauge.kind === 'unknown') return '--'
   if (gauge.kind === 'window') return `${pct(gauge.window.usedPct)}%`
-  return gauge.until === null ? 'Full' : waitLabel(gauge.until - now)
+  if (gauge.until === null) return 'Full'
+  const wait = gauge.until - now
+  return wait >= MS_PER_DAY ? resetDuration(wait) : waitLabel(wait)
 }
 
 /// The time until the reset, or when the recent pace runs out before it. A full limit already
@@ -196,8 +198,7 @@ export function resetLine(gauge: Gauge, now = Date.now()): { text: string; runsO
   return { text: resetsIn(gauge.window.resetsAt, now), runsOut: false }
 }
 
-/// "48m", "3h" or "2d": one unit fits the smallest rail. Minutes match the hover card; hours and
-/// days round up, so the wait is never shown shorter than it is.
+/// Short waits and paired countdowns use a single unit to fit the rail.
 function waitLabel(ms: number): string {
   const minutes = Math.max(1, Math.floor(ms / 60_000))
   if (minutes < 60) return `${minutes}m`
@@ -211,10 +212,13 @@ export function pct(value: number): number {
 
 export function resetsIn(iso: string | undefined, now = Date.now()): string {
   if (!iso) return ''
-  const seconds = (new Date(iso).getTime() - now) / 1000
-  if (Number.isNaN(seconds)) return ''
-  if (seconds < 60) return 'now'
-  const minutes = Math.floor(seconds / 60)
+  return resetDuration(Date.parse(iso) - now)
+}
+
+function resetDuration(ms: number): string {
+  if (Number.isNaN(ms)) return ''
+  if (ms < 60_000) return 'now'
+  const minutes = Math.floor(ms / 60_000)
   const hours = Math.floor(minutes / 60)
   const days = Math.floor(hours / 24)
   if (days > 0) return `${days}d ${hours % 24}h`
