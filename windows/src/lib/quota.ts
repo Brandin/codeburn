@@ -17,7 +17,7 @@ import { listen } from '@tauri-apps/api/event'
 import type { DockPercentMode, DockWindowMode } from './dockPrefs'
 import { windowSecondsForLabel } from './plan'
 import { subscribeSettings } from './appSettings'
-import { MS_PER_DAY, clockLabel } from './dates'
+import { MS_PER_DAY } from './dates'
 import {
   OPENAI_PLATFORM_ID,
   accountProblem,
@@ -159,18 +159,11 @@ export function dockPercent(used: number, mode: DockPercentMode): number | null 
   return pct(mode === 'remaining' ? 100 - used : used)
 }
 
-// Keep forecast warnings legible even when two countdowns share a line.
-export function pairResetLine(pair: [QuotaWindow, QuotaWindow], now: number) {
-  const lines = pair.map(window => resetLine({ kind: 'window', window }, now))
-  const [short, long] = lines
-  if (short?.runsOut && long?.runsOut) {
-    return Date.parse(pair[0].runsOutAt!) <= Date.parse(pair[1].runsOutAt!) ? short : long
-  }
-  if (short?.runsOut) return short
-  if (long?.runsOut) return long
-  if (!lines.some(Boolean)) return null
-  const labels = pair.map((row, i) => lines[i] ? waitLabel(Date.parse(row.resetsAt!) - now) : '--')
-  return { text: labels.join(' \u00b7 '), runsOut: false }
+// Keep each countdown under its own percentage, even if only one reset is known.
+export function pairResetLine(pair: [QuotaWindow, QuotaWindow], now: number): string | null {
+  const waits = pair.map(row => Date.parse(row.resetsAt ?? '') - now)
+  if (!waits.some(wait => wait > 0)) return null
+  return waits.map(wait => wait > 0 ? waitLabel(wait) : '--').join(' \u00b7 ')
 }
 
 export function gaugeLabel(gauge: Gauge, now = Date.now()): string {
@@ -181,21 +174,11 @@ export function gaugeLabel(gauge: Gauge, now = Date.now()): string {
   return wait >= MS_PER_DAY ? resetDuration(wait) : waitLabel(wait)
 }
 
-/// The time until the reset, or when the recent pace runs out before it. A full limit already
-/// shows its wait as the number.
-export function resetLine(gauge: Gauge, now = Date.now()): { text: string; runsOut: boolean } | null {
+/// A full limit already shows its wait in place of the percentage.
+export function resetLine(gauge: Gauge, now = Date.now()): string | null {
   if (gauge.kind !== 'window') return null
-  const resetsAt = Date.parse(gauge.window.resetsAt ?? '')
-  if (!(resetsAt > now)) return null
-  const runsOutAt = Date.parse(gauge.window.runsOutAt ?? '')
-  // Beyond six days a weekday could be read as the one this week.
-  if (runsOutAt < Math.min(resetsAt, now + 6 * MS_PER_DAY)) {
-    // Overdue since the last reading: neither the old warning nor a calm wait is true.
-    if (runsOutAt <= now) return null
-    // "15:40" today, "Tue" otherwise: a weekday and a clock do not fit the rail.
-    return { text: `out ${clockLabel(new Date(runsOutAt), new Date(now)).split(' ')[0]}`, runsOut: true }
-  }
-  return { text: resetsIn(gauge.window.resetsAt, now), runsOut: false }
+  const wait = Date.parse(gauge.window.resetsAt ?? '') - now
+  return wait > 0 ? resetDuration(wait) : null
 }
 
 /// Short waits and paired countdowns use a single unit to fit the rail.

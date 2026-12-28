@@ -38,3 +38,7 @@ Git reports no conflicts.
   installs and older settings without `showResetTime`. Honor a saved `false`. The
   countdown under a ring still needs a dock size of at least 80%.
   Run `npx vitest run tests/windows-dock-gauge.test.ts` from the repository root.
+- The Windows Capacity Dock and tray quota popover show the provider's reset
+  countdowns even when a usage forecast is available. Keep both countdowns
+  visible in dual rings. Forecasts belong in Plan and quota alerts.
+  Run `npx vitest run tests/windows-dock-gauge.test.ts tests/windows-claude-accounts.test.ts`.

@@ -67,7 +67,9 @@ Today's spend sits in the tray as a number beside the flame icon (turn it off in
 
 Turn on **Show Capacity Dock** in the tray menu, or from the desktop app, for the same edge-docked quota rail the macOS menubar has: one ring per connected provider, hover for every quota window with its reset time, drag it to any screen edge. It is off by default and needs codeburn 0.9.24 or newer for `codeburn quota`. The hover card can keep its own appearance (Settings > General > Capacity Dock > Hover bubble).
 
-**Show reset time** defaults to on in the Windows tray app. At a dock size of 80% or larger, rings with a known reset show a countdown. Smaller docks keep the times in the hover cards. Upgrades keep a saved off choice. To change it, right-click the tray icon and open **Capacity Dock Settings**.
+**Show reset time** defaults to on in the Windows tray app. At a dock size of 80% or larger, rings with a known reset show a countdown. When both limits are visible, the shorter window comes first in both rows. For example, `45m · 3d` means the short window resets in 45 minutes and the longer one in about three days. Smaller docks keep the times in the hover cards. Upgrades keep a saved off choice. To change it, right-click the tray icon and open **Capacity Dock Settings**.
+
+The dock and the tray's quota popover show the provider's reset times. Usage forecasts remain available in Plan and quota alerts.
 
 With more than one Claude config directory configured (`CLAUDE_CONFIG_DIRS` or the `claudeConfigDirs` key in `~/.config/codeburn/config.json`), Settings → General → Capacity Dock gains a **Claude profiles** row: **Combined** keeps the single Claude ring, **Separate rings** draws one captioned ring per directory — each with that account's own limit windows, running sessions and today totals, since rate limits are per account.
 

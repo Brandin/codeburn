@@ -96,20 +96,19 @@ describe('the reset line of the Windows dock', () => {
     resetLine(gaugeFor([{ label: 'Weekly', usedPct: 80, ...window }], noon, noon), noon)
 
   it('counts down to the reset', () => {
-    expect(line({ resetsAt: iso(2.24) })).toEqual({ text: '2h 14m', runsOut: false })
+    expect(line({ resetsAt: iso(2.24) })).toBe('2h 14m')
   })
 
-  it('says when the recent pace runs out before the reset', () => {
-    expect(line({ resetsAt: iso(72), runsOutAt: iso(3.5) })).toEqual({ text: 'out 15:30', runsOut: true })
-    expect(line({ resetsAt: iso(72), runsOutAt: iso(24) })).toEqual({ text: 'out Sat', runsOut: true })
-    expect(line({ resetsAt: iso(72), runsOutAt: iso(-1) })).toBeNull()
-    expect(line({ resetsAt: iso(480), runsOutAt: iso(120) })).toEqual({ text: 'out Wed', runsOut: true })
-    expect(line({ resetsAt: iso(480), runsOutAt: iso(168) })).toEqual({ text: '20d 0h', runsOut: false })
+  it('keeps the reset countdown when a forecast is earlier or already past', () => {
+    for (const forecast of [3.5, 24, -1]) {
+      expect(line({ resetsAt: iso(72), runsOutAt: iso(forecast) })).toBe('3d 0h')
+    }
   })
 
   it('is empty for an unknown or past reset and beside a full limit', () => {
     expect(resetLine(gaugeFor([], noon, noon), noon)).toBeNull()
     expect(line({})).toBeNull()
+    expect(line({ resetsAt: 'invalid', runsOutAt: iso(1) })).toBeNull()
     expect(line({ resetsAt: iso(-1) })).toBeNull()
     expect(line({ resetsAt: iso(1), usedPct: 100 })).toBeNull()
   })
@@ -162,17 +161,17 @@ describe('Capacity Dock display choices', () => {
       const { gauge, pair } = dockGauge(rows, mode, NOW, NOW)
       expect(pair).toBeNull()
       expect(gauge).toEqual({ kind: 'window', window })
-      expect(resetLine(gauge, NOW)?.text).toBe(window === short ? '45m' : '3d 0h')
+      expect(resetLine(gauge, NOW)).toBe(window === short ? '45m' : '3d 0h')
     }
     expect(dockGauge(rows, 'both', NOW, NOW).pair).toEqual(windows)
   })
 
-  it('keeps a real monthly limit and its forecast when a provider also has a weekly limit', () => {
+  it('keeps the monthly reset when a provider also has a weekly limit and a forecast', () => {
     const monthly = { ...row('Monthly', 85, 20000), runsOutAt: at(30) }
     const rows = [short, week, monthly]
     const { pair } = dockGauge(rows, 'both', NOW, NOW)
     expect(pair).toEqual([short, monthly])
-    expect(pairResetLine(pair!, NOW)?.runsOut).toBe(true)
+    expect(pairResetLine(pair!, NOW)).toBe('45m \u00b7 14d')
     expect(dockGauge(rows, 'billing', NOW, NOW).gauge).toEqual({ kind: 'window', window: monthly })
   })
 
@@ -217,20 +216,21 @@ describe('compact quota rings', () => {
     expect(pair([row('5-hour', 20), row('Weekly \u00b7 Opus', 90)])).toBeNull()
   })
 
-  it('keeps reset labels short without understating the wait or hiding a forecast', () => {
+  it('keeps reset labels short and leaves missing times in their own positions', () => {
     const five = row('5h', 42, 36)
     const week = row('Weekly', 88, 3 * 1440 - 60)
     expect(pair([week, five])).toEqual([five, week])
-    expect(pairResetLine([five, week], NOW)?.text).toBe('36m \u00b7 3d')
+    expect(pairResetLine([five, week], NOW)).toBe('36m \u00b7 3d')
     expect(pairResetLine([row('5-hour', 25), row('Weekly', 41)], NOW)).toBeNull()
-    expect(pairResetLine([five, { ...week, runsOutAt: at(100) }], NOW)?.runsOut).toBe(true)
+    expect(pairResetLine([five, row('Weekly', 41)], NOW)).toBe('36m \u00b7 --')
+    expect(pairResetLine([{ ...five, resetsAt: 'invalid' }, week], NOW)).toBe('-- \u00b7 3d')
   })
 
-  it.each([[120, 10], [10, 120]])('warns about the first limit to run out with forecasts %i and %i', (a, b) => {
-    const short = { ...row('5-hour', 76, 180), runsOutAt: at(a) }
-    const long = { ...row('Weekly', 93, 4000), runsOutAt: at(b) }
-    const first = a < b ? short : long
-    expect(pairResetLine([short, long], NOW)).toEqual(resetLine({ kind: 'window', window: first }, NOW))
+  it('shows both Claude resets at 25% even when one or both limits might run out sooner', () => {
+    const short = { ...row('5-hour', 25, 180), runsOutAt: at(120) }
+    const long = row('Weekly', 25, 4000)
+    expect(pairResetLine([short, long], NOW)).toBe('3h \u00b7 3d')
+    expect(pairResetLine([short, { ...long, runsOutAt: at(10) }], NOW)).toBe('3h \u00b7 3d')
   })
 
   it('preserves the upstream wait and single gauge for exhausted, stale or unrelated limits', () => {
