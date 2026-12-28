@@ -373,7 +373,7 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, windowMode
       onClick={onClick}
       onContextMenu={onContextMenu}
       aria-label={`${provider.name} usage`}
-      aria-description={reset ? `${description}, ${reset.text}` : description}
+      aria-description={reset ? `${description}, reset ${reset}` : description}
     >
       <span className="dock-gauge" style={{ width: gaugeSize, height: gaugeSize }}>
         <Ring m={m} shape={shape} size={gaugeSize} values={values} />
@@ -394,11 +394,11 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, windowMode
         </span>
       )}
       {extraLine && reset && (
-        <span className={`dock-row-caption is-tight${reset.runsOut ? ' is-danger' : ''}`}>{reset.text}</span>
+        <span className="dock-row-caption is-tight">{reset}</span>
       )}
       {provider.caption || showResetLine ? (
-        <span className={`dock-row-caption${showResetLine ? ' is-tight' : ''}${!provider.caption && reset?.runsOut ? ' is-danger' : ''}`}>
-          {provider.caption ?? reset?.text}
+        <span className={`dock-row-caption${showResetLine ? ' is-tight' : ''}`}>
+          {provider.caption ?? reset}
         </span>
       ) : null}
     </button>

@@ -315,6 +315,15 @@ describe('adding and naming accounts', () => {
 })
 
 describe('the drawn card', () => {
+  it('shows the reported resets on the Claude tab even when forecasts arrive', async () => {
+    const { QuotaPopover } = await import('../windows/src/components/QuotaPopover')
+    const { tabSummary } = await import('../windows/src/lib/quota')
+    const windows = limits(25, 25).map(window => ({ ...window, runsOutAt: at(HOUR) }))
+    const summary = tabSummary(quota({ available: true, windows }, { fetchedAt: NOW }), 'claude')!
+    const card = QuotaPopover({ quota: summary })
+    expect(words(card).join('|')).toContain('5-hour|25%|2h 0m|Weekly|25%|3d 8h')
+  })
+
   it('gives each account its row and states, and scrolls past four', async () => {
     answers.read_claude_accounts = () => answering({ state: 'loginExpired', lastReading: { at: at(-3 * HOUR), plan: 'Team', windows: limits(8, 12) } })
     await read()
