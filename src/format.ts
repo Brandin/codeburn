@@ -8,6 +8,10 @@ import { behavioralCallCount } from './behavioral-weight.js'
 import { formatCost } from './currency.js'
 export { formatCost }
 
+// Ignore floating point residue when adding charges and credits. The money
+// formatter can still describe amounts much smaller than a displayed cent.
+export const hasCost = (usd: number): boolean => Math.abs(usd) > 1e-9
+
 /// Prefix a formatted cost with the estimated marker (`~`) when the figure is
 /// priced from estimated tokens rather than metered. Keeps the marker identical
 /// across the report, overview, and MCP surfaces so a legend line can explain it

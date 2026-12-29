@@ -33,7 +33,8 @@ import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
 import { nameRuns } from './session-name.js'
 import type { BreakdownReports } from './breakdown-block.js'
-import { apart, buildOverviewBlock, daysBefore, FIRST_POSSIBLE_DAY, rangeOfDays, type OverviewBlock, type OverviewPeriod } from './overview-block.js'
+import { apart, buildOverviewBlock, daysBefore, FIRST_POSSIBLE_DAY, hasOffsettingCharges, rangeOfDays, type OverviewBlock, type OverviewPeriod } from './overview-block.js'
+import { hasCost } from './format.js'
 import { folderNameOriginKey, isTemporaryProjectPath, linkedOriginKey, originRepoName, projectOriginKey, TEMPORARY_PROJECTS } from './git-origin.js'
 import { AGGREGATE_ONLY_PROVIDER, AGGREGATE_ONLY_PROVIDERS, excludeAggregateOnlyProjects, excludedAggregateOnlyProviders, excludesAggregateOnlyProviders } from './parser.js'
 import { prepareProviderAccounts, providerAccountRows, resolveProviderAccount, sumProviderAccountDays, type ProviderAccountRow } from './provider-accounts.js'
@@ -453,6 +454,13 @@ export function mergeDayModelsByDisplayName(models: DailyEntry['models']): Array
     merged.set(name, acc)
   }
   return [...merged.entries()].map(([name, d]) => ({ name, ...d }))
+}
+
+function firstUsageDay(cache: DailyEntry[], history: MenubarPayload['history']['daily'], period: DailyEntry[], platform: boolean): string | null {
+  const active = (day: DailyEntry | MenubarPayload['history']['daily'][number]) => day.date >= FIRST_POSSIBLE_DAY
+    && (day.calls > 0 || hasCost(day.cost) || (platform && 'providers' in day && hasOffsettingCharges(day)))
+  // Only the detailed day sets still have the lines of a zero-net bill.
+  return [cache.find(active), history.find(active), period.find(active)].flatMap(day => day ? [day.date] : []).sort()[0] ?? null
 }
 
 function dailyEntriesToHistory(days: ReturnType<typeof aggregateProjectsIntoDays>): MenubarPayload['history']['daily'] {
@@ -2734,7 +2742,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
       toolNames: displayNameByName,
       // Of the whole machine: a project that began last week was at zero before, not unknown.
       // Not while the files are still being read: the days before them would look empty.
-      firstDay: hydration?.complete === false ? null : [...cache.days, ...dailyHistory].find(day => day.date >= FIRST_POSSIBLE_DAY && (day.cost !== 0 || day.calls > 0))?.date ?? null,
+      firstDay: hydration?.complete === false ? null : firstUsageDay(cache.days, dailyHistory, cacheDaysForPeriod ?? [], !excludedAggregateOnlyProviders(pf).includes('openai-platform')),
       settled: effectivelyScoped ? null : cache.days,
       ...(opts.breakdown ? { breakdown: { models: modelRows, work: await aggregateModels(scanProjects, { byTask: true }), audit: await aggregateAudit(scanProjects), accountOf: accountsOf(scanProjects) } } : {}),
       untraced: async range => {

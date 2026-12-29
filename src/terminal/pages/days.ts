@@ -1,5 +1,6 @@
 /// Breakdown, Day: every day of a period with its exact cost, or every hour of one day, and what was done in it.
 
+import { hasCost } from '../../format.js'
 import { dayBeside } from '../data/data.js'
 import { foldRuns, inBucket, type PeriodView, type Tokens, unpricedSessions } from '../data/period.js'
 import { count, dateOf, percent } from '../draw/numbers.js'
@@ -26,13 +27,14 @@ export function dayRows(ctx: Context, period: PeriodView): Row[] {
 function usedRows(ctx: Context, period: PeriodView): Array<Row & { cost: number }> {
   if (period.unit === 'hour') {
     return [...period.buckets.map(({ id, cost, tokens }) => ({ id, name: bucketName(period, id), cost, tokens })), { id: null, name: 'At an unknown hour', cost: period.unplaced, tokens: period.unplacedTokens }]
-      .filter(({ cost, tokens }) => Math.abs(cost) >= 0.005 || tokens >= 1).map(row => ({ ...row, tokens: row.tokens ? { sum: row.tokens, kinds: null } : null, calls: null }))
+      .filter(({ id, cost, tokens }) => hasCost(cost) || tokens >= 1 || (id === null && period.offsettingDays?.length))
+      .map(row => ({ ...row, tokens: row.tokens ? { sum: row.tokens, kinds: null } : null, calls: null }))
   }
-  const days = [...ctx.data.daily].filter(([day, { cost, tokens }]) => day >= period.from && day <= period.to && (cost !== 0 || tokens === null || tokens.sum > 0)), otherYear = period.from.slice(0, 4) !== period.to.slice(0, 4) || dateOf(period.to).getFullYear() !== ctx.now.getFullYear()
+  const days = [...ctx.data.daily].filter(([day, { cost, tokens }]) => day >= period.from && day <= period.to && (hasCost(cost) || tokens === null || tokens.sum > 0 || period.offsettingDays?.includes(day))), otherYear = period.from.slice(0, 4) !== period.to.slice(0, 4) || dateOf(period.to).getFullYear() !== ctx.now.getFullYear()
   const rows = days.map(([day, use]) => ({ id: day, name: bucketName({ ...period, unit: 'day' }, day) + (otherYear ? ` ${day.slice(0, 4)}` : ''), ...use })).reverse()
   const missing = period.cost - days.reduce((sum, [, { cost }]) => sum + cost, 0), { input, output, read, written } = period.tokens, isKept = days.every(([, use]) => use.tokens)
   const tokens = Math.max(0, input + output + read + written - days.reduce((sum, [, use]) => sum + (use.tokens?.sum ?? 0), 0))
-  return Math.abs(missing) >= 0.005 && days.length ? [...rows, { id: null, name: 'Before these days', cost: missing, tokens: isKept ? { sum: tokens, kinds: null } : null, calls: null }] : rows
+  return hasCost(missing) && days.length ? [...rows, { id: null, name: 'Before these days', cost: missing, tokens: isKept ? { sum: tokens, kinds: null } : null, calls: null }] : rows
 }
 
 export function dayPage(ctx: Context, area: Area, period: PeriodView, tabs: PanelOptions['tabs']): void {

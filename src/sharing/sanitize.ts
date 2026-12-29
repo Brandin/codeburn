@@ -10,7 +10,7 @@ import { validPlatformBill } from './billing.js'
 export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
   // Older peers may predate the history field even though current producers
   // always include it, so keep the boundary tolerant while sanitizing.
-  const timeline = payload.history?.timeline
+  const { timeline, platformCosts, ...history } = payload.history ?? {}
   // Live sessions name the project and branch in flight, the most identifying
   // block of all. The Claude folder selector holds each folder's name and full
   // path. Overview splits and nested device payloads can contain both.
@@ -36,8 +36,8 @@ export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
       topSessions: [],
     },
     history: {
-      ...payload.history,
-      ...(payload.history?.platformCosts ? { platformCosts: payload.history.platformCosts.filter(validPlatformBill) } : {}),
+      ...history,
+      ...(Array.isArray(platformCosts) ? { platformCosts: platformCosts.filter(validPlatformBill) } : {}),
       ...(timeline ? {
         timeline: {
           ...timeline,

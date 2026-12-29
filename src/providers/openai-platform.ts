@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { calculateCost, getShortModelName, pricingModelAt } from '../models.js'
 import type { DateRange } from '../types.js'
 import { callAccountKey, type Provider, type SessionSource, type SessionParser, type ParsedProviderCall } from './types.js'
-import { joinPlatformPrices, type PlatformCharge } from './openai-platform-pricing.js'
+import { joinPlatformPrices, platformTokenKind, type PlatformCharge } from './openai-platform-pricing.js'
 import { fetchWithTimeout } from '../fetch-utils.js'
 import { sanitizeError } from '../quota/security.js'
 import {
@@ -554,7 +554,7 @@ function costLine(lineItem: string | null | undefined, cost: number): PlatformCh
   if (!text) return { model: 'unknown', cost, source: 'token' }
   const comma = text.indexOf(', ')
   if (comma < 0) return { model: text, cost, source: 'other' }
-  return { model: text.slice(0, comma).trim() || text, cost, source: 'token' }
+  return { model: text.slice(0, comma).trim() || text, cost, source: 'token', kind: platformTokenKind(text.slice(comma + 2)) }
 }
 
 function estimateCost(model: string, day: string, usage: UsageTotals): number {

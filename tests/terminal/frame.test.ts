@@ -808,6 +808,37 @@ describe('one session opened', () => {
 })
 
 describe('what each day cost', () => {
+  it('renders signed sub-cent amounts in hourly detail and the chart footer without floating point dust', () => {
+    const answer = payload({ models: { small: [0.002, 0.1 + 0.2 - 0.3] }, sessions: [], unplaced: -0.002, before: null })
+    const block = answer.overview!
+    block.total.calls = answer.current.calls = 0
+    block.unplaced!.tokens = 0
+    for (const cell of block.splits.model.cells) cell[3] = 0
+    const data = emptyData()
+    Object.assign(data, periodNeed('today', EVERYTHING, 1).take(data, answer, NOW))
+    const text = lines(draw({ page: 'breakdown', tab: 'day' }, 160, 50, data))
+    expect.soft(text).toMatch(/00:00 .*?<[$]0[.]01/)
+    expect.soft(text).toMatch(/At an unknown hour .*?-<[$]0[.]01/)
+    expect(text).not.toContain('01:00')
+    expect(lines(draw({}, 160, 50, data))).toContain('-<$0.01 at an unknown hour')
+  })
+
+  it('shows both sides of an offsetting bill with no requests or known hours', () => {
+    const answer = payload({ models: { 'Web search': [2], 'File storage': [-2] }, sessions: [], before: null })
+    const block = answer.overview!
+    block.total.calls = answer.current.calls = 0
+    block.firstDay = null
+    block.splits.model.cells = []
+    const data = emptyData()
+    Object.assign(data, periodNeed('today', EVERYTHING, 1).take(data, answer, NOW))
+    data.periods.week = DATA.periods.week
+    expect.soft(data.empty).toBe(false)
+    const text = lines(draw({ page: 'breakdown', tab: 'model' }, 160, 50, data))
+    expect.soft(text).toMatch(/Web search .*?[$]2[.]00/)
+    expect.soft(text).toMatch(/File storage .*?-[$]2[.]00/)
+    expect(lines(draw({}, 160, 50, data))).not.toMatch(/Nothing used yet today|No AI coding tool|these are the last 7 days/)
+  })
+
   it('shows credit-only hours and credits without an hour even if an older payload has no first day', () => {
     const answer = payload({ models: { credit: [0, 0, 0, -1] }, sessions: [], unplaced: -2, before: null })
     const block = answer.overview!

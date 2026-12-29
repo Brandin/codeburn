@@ -303,6 +303,7 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
               const prices = sliceAccount.platformPrices ??= []
               prices.push({
                 utcDay, model: call.model, row: dayModelKey, cost: estimate, source: 'estimated',
+                usage: [callWeight, call.usage.inputTokens, billableOut, call.usage.cacheReadInputTokens, call.usage.cacheCreationInputTokens],
                 ...(call.isLocalSavings ? { isLocalSavings: true } : {}),
               })
             }

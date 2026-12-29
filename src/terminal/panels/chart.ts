@@ -1,5 +1,6 @@
 /// What each hour, day or week cost, or its tokens, as bars or as a running total against the time before.
 
+import { hasCost } from '../../format.js'
 import { type Data, dayBefore, dayBeside, shownPeriodId } from '../data/data.js'
 import { type Bucket, inBucket, type PeriodView, unpricedSessions } from '../data/period.js'
 import { compact, dateOf, dayKey, dayMonth, hourLabel, weekday } from '../draw/numbers.js'
@@ -86,7 +87,7 @@ function barChart(ctx: Context, area: Area, period: PeriodView, tabs: PanelOptio
   panel(screen, area, 'blue', {
     ...(tabs ? { tabs: [{ ...tabs[0]!, label: title }, ...tabs.slice(1)] } : { title }),
     note: pointed ? `${barName(period, pointed)} ${pointed.size !== 0 ? atLeast(ctx, lacksPrice(pointed)) + (area.w < 48 ? short : full)(pointed.size) : lacksPrice(pointed) ? 'no price' : 'nothing'}` : '', noteTone: 'ink',
-    foot: (inTokens ? period.unplacedTokens >= 1 : Math.abs(period.unplaced) >= 0.005) ? `${short(inTokens ? period.unplacedTokens : period.unplaced)} at an unknown hour` : '',
+    foot: (inTokens ? period.unplacedTokens >= 1 : hasCost(period.unplaced)) ? `${short(inTokens ? period.unplacedTokens : period.unplaced)} at an unknown hour` : '',
   })
   if (!isExact) {
     screen.putRight(start - 1, room.y, axisText(most), 'mute')
@@ -121,7 +122,7 @@ function barLabels(ctx: Context, period: PeriodView, bars: Bar[], area: Area, st
 
 /// Running totals need a time before of the same shape, yesterday's hours or stored days, and every hour of the cost.
 export function canTotal(data: Data, period: PeriodView): boolean {
-  if (!period.change || period.change.since || Math.abs(period.unplaced) >= 0.005) return false
+  if (!period.change || period.change.since || hasCost(period.unplaced)) return false
   return period.id === 'today' || (period.unit === 'day' && period.buckets.length > 1 && data.daily.size > 0)
 }
 

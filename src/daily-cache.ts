@@ -9,7 +9,7 @@ import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.j
 import { projectOriginKey } from './git-origin.js'
 import { getPricedLocalSavingsBaseline } from './models.js'
 import type { ProjectFilterTarget } from './parser.js'
-import { platformRowCosts, type PlatformPrice } from './providers/openai-platform-pricing.js'
+import { platformRowCosts, platformTokenKind, type PlatformPrice } from './providers/openai-platform-pricing.js'
 import { callAccountKey } from './providers/types.js'
 import { DURABLE_PROVIDER_NAMES, DURABLE_SOURCE_DAYS } from './session-cache.js'
 import type { DateRange, ProjectSummary } from './types.js'
@@ -944,8 +944,10 @@ function sanitizeAccounts(raw: unknown): Record<string, AccountDaySlice> | undef
       && (p.settled === undefined || (p.source === 'token' && p.settled === true))
       && (p.source === 'token' || p.source === 'other' || p.source === 'estimated')
       && (typeof p.model === 'string' || (p.model === null && p.source === 'estimated')))) {
-      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source, utcDay, settled, isLocalSavings }) => ({
+      clean.platformPrices = a.platformPrices.map(({ model, row, cost, source, utcDay, settled, isLocalSavings, kind, usage }) => ({
         model, row, cost, source, ...(utcDay ? { utcDay } : {}), ...(settled ? { settled } : {}),
+        ...(source === 'token' && kind ? { kind: platformTokenKind(kind) } : {}),
+        ...(source === 'estimated' && Array.isArray(usage) && usage.length === 5 && usage.every(Number.isFinite) ? { usage } : {}),
         ...(isLocalSavings === true ? { isLocalSavings } : {}),
       }))
     }
@@ -1870,7 +1872,7 @@ function baselineExplainsMore(baseline: ProviderDaySlice, fresh: ProviderDaySlic
   return fresh.calls <= baseline.calls
 }
 
-function platformShares(slice: ProviderDaySlice): Map<string, AccountDaySlice> {
+export function platformShares(slice: ProviderDaySlice): Map<string, AccountDaySlice> {
   const entries = Object.entries(slice.accounts ?? {})
   if (entries.length === 1) {
     const [key, share] = entries[0]!
@@ -1908,6 +1910,11 @@ function platformUsagePrices(usage: AccountDaySlice): PlatformPrice[] {
   }))
 }
 
+export function platformShareCosts(share: AccountDaySlice) {
+  return share.platformPrices ? platformRowCosts(share.platformPrices)
+    : Object.entries(share.models ?? {}).map(([row, m]) => ({ row, cost: m.cost, estimated: !!share.estimateOnly }))
+}
+
 // Price metadata must describe the same rows as the reconciled total. The
 // live parse alone can be missing either the bill or the usage behind it.
 export function platformPeriodPrices(days: DailyEntry[]) {
@@ -1916,9 +1923,7 @@ export function platformPeriodPrices(days: DailyEntry[]) {
     const slice = day.providers['openai-platform']
     if (!slice) continue
     for (const [account, share] of platformShares(slice)) {
-      const costs = share.platformPrices ? platformRowCosts(share.platformPrices)
-        : Object.entries(share.models ?? {}).map(([row, m]) => ({ row, cost: m.cost, estimated: !!share.estimateOnly }))
-      for (const { row, cost, estimated } of costs) {
+      for (const { row, cost, estimated } of platformShareCosts(share)) {
         prices.push({ account, row, costUSD: cost, costBasis: estimated ? 'estimated' : 'recorded' })
       }
     }

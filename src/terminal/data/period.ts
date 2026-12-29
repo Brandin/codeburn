@@ -1,6 +1,6 @@
 /// One period as the screens show it, made from the payload every CodeBurn app reads.
 
-import { isEstimatedCost } from '../../format.js'
+import { hasCost, isEstimatedCost } from '../../format.js'
 import type { MenubarPayload } from '../../menubar-json.js'
 import type { OverviewBlock, OverviewRow, OverviewSplit } from '../../overview-block.js'
 import type { SessionRow } from '../../sessions-report.js'
@@ -68,7 +68,8 @@ export type Usage = { name: string; calls: number }
 
 // A billing adjustment need not have a request. Charges and credits can also cancel.
 export function hasActivity(period: PeriodView | undefined): boolean {
-  return !!period && (period.calls > 0 || period.cost !== 0 || period.unplaced !== 0 || period.buckets.some(bucket => bucket.cost !== 0))
+  return !!period && (period.calls > 0 || hasCost(period.cost) || hasCost(period.unplaced) || !!period.offsettingDays?.length
+    || period.buckets.some(bucket => hasCost(bucket.cost)) || period.rows.model.some(row => hasCost(row.cost ?? 0)))
 }
 
 export type PeriodView = {
@@ -92,6 +93,7 @@ export type PeriodView = {
   /// Some files are not read yet, or another CodeBurn is reading them.
   isPartial: boolean
   buckets: Bucket[]
+  offsettingDays?: string[]
   /// Cost that no hour is known for, so no bar has it.
   unplaced: number
   unplacedTokens: number
@@ -175,6 +177,7 @@ function bucketsOf(block: OverviewBlock): Bucket[] {
     const bucket = buckets[at]
     if (bucket) { bucket.cost += cost; bucket.tokens += tokens }
   }
+  for (const bucket of buckets) if (!hasCost(bucket.cost)) bucket.cost = 0
   return buckets
 }
 
@@ -322,7 +325,7 @@ export function periodView(id: PeriodId, payload: MenubarPayload): PeriodView | 
     unit: block.bucket,
     from: typeof block.buckets[0] === 'string' ? block.buckets[0] : block.total.from,
     to: block.total.to,
-    cost: block.total.cost,
+    cost: hasCost(block.total.cost) ? block.total.cost : 0,
     atLeast: missingPrice.length > 0 || partial,
     estimated: isEstimatedCost(block.total.cost, current.estimatedCostUSD),
     calls: block.total.calls,
@@ -335,6 +338,7 @@ export function periodView(id: PeriodId, payload: MenubarPayload): PeriodView | 
     change: partial ? null : comparison(id, block),
     isPartial: partial,
     buckets: bucketsOf(block),
+    offsettingDays: block.offsettingDays,
     unplaced: block.unplaced?.cost ?? 0,
     unplacedTokens: block.unplaced?.tokens ?? 0,
     rows: { model, project: withUnpricedProjects(rows('project'), sessionList), tool: rows('tool'), work: rows('work'), branch: rows('branch') },

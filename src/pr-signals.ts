@@ -71,24 +71,29 @@ const DRIVE_RE = /"\w:\\/y
 /// than a push that is lost. `inText` reads such a text, only what the shell fills in there runs.
 function read(cmd: string, depth = 0, inText = false): { ran: string; asks: string } {
   const whole = { ran: cmd, asks: cmd }, cut = cmd.length >= BASH_COMMAND_CAP
-  if (depth > 8) return whole
+  if (!cmd || depth > 8) return whole
   const commands: Command[] = [], kept: Array<string | { by: Command; text: string; filled: boolean }> = []
   // The quotes and brackets around this place, each with the command it is in.
   const open: Array<{ end: string; around: Command; from: number; sum?: boolean }> = []
   const start = (within?: Command): Command => { const one: Command = { raw: '', plain: '', does: '', within }; commands.push(one); return one }
   // Where each line is, by what it says up to a bracket.
-  const lines = new Map<string, number[]>()
+  const lines = new Map<string, { offsets: number[]; first: number }>()
   /// Where a here-document that starts at `from` ends, and where the line goes on. A line that also closes a `$(` ends
   /// one in there for some shells. Without an end it is none, unless the cache cut the command off.
   const endOf = (from: number, word: string, tabs: boolean, inside: boolean): [end: number, next: number] | undefined => {
     if (!lines.size) for (const { 0: line, index } of cmd.matchAll(/^.*$/gm)) {
       const says = line.trim().split(')', 1)[0]!, same = lines.get(says)
-      if (same) same.push(index)
-      else lines.set(says, [index])
+      if (same) same.offsets.push(index)
+      else lines.set(says, { offsets: [index], first: 0 })
     }
     let loose: [number, number] | undefined
-    for (const at of lines.get(word) ?? []) {
-      if (at < from) continue
+    // Each document starts at or after the last. Only retire earlier lines,
+    // since a later document may accept a different indentation or closing bracket.
+    const same = lines.get(word) ?? { offsets: [], first: 0 }
+    const { offsets } = same
+    while (same.first < offsets.length && offsets[same.first]! < from) same.first++
+    for (let i = same.first; i < offsets.length; i++) {
+      const at = offsets[i]!
       const stop = cmd.indexOf('\n', at), next = stop < 0 ? cmd.length : stop + 1
       const line = cmd.slice(at, stop < 0 ? undefined : stop), text = tabs ? line.replace(/^\t+/, '') : line
       if (text === word) return [at, next]

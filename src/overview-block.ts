@@ -2,6 +2,7 @@ import { parseDateRangeFlags, shiftDay } from './cli-date.js'
 import { CARRIED_MODEL_NAME, toDateString, type DailyEntry, type ProjectDayStats } from './daily-cache.js'
 import { aggregateProjectsIntoDays } from './day-aggregator.js'
 import { isBehavioralTurn } from './behavioral-weight.js'
+import { hasCost } from './format.js'
 import { buildBreakdown, type BreakdownBlock, type BreakdownReports } from './breakdown-block.js'
 import { TEMPORARY_PROJECTS } from './git-origin.js'
 import { modelRowKey } from './models.js'
@@ -90,6 +91,8 @@ export type OverviewBlock = {
   buckets: Array<string | number>
   /// First day CodeBurn knows anything about.
   firstDay: string | null
+  /// Days with real charges and credits but no requests or net spend.
+  offsettingDays?: string[]
   total: OverviewTotals
   before: OverviewTotals | null
   /// Set for long periods: their last three months are held against the three before.
@@ -182,6 +185,17 @@ export type Call = {
 }
 
 export const round = (value: number): number => Math.round(value * 1e6) / 1e6
+
+// Even one model row can be zero after a refund. Inspect the original
+// billed lines, never the estimates that a settled bill already covers.
+export function hasOffsettingCharges(day: DailyEntry): boolean {
+  if (day.calls || hasCost(day.cost)) return false
+  const platform = day.providers['openai-platform']
+  if (!platform) return false
+  return Object.values(platform.models ?? {}).some(model => hasCost(model.cost))
+    || Object.values(platform.accounts ?? {}).some(part => hasCost(part.cost)
+      || part.platformPrices?.some(p => p.source !== 'estimated' && !p.isLocalSavings && hasCost(p.cost)))
+}
 const amount = (sum: Sum, tokens: boolean): OverviewAmount => ({ cost: round(sum.cost), ...(tokens ? { tokens: Math.round(sum.tokens) } : {}) })
 /// Temporary folders are made for one task and there can be thousands: they are one folder.
 export const folderOf = (project: { key: string } | undefined, folder: string): string => project?.key === TEMPORARY_PROJECTS ? TEMPORARY_PROJECTS : folder
@@ -683,13 +697,15 @@ export function buildOverviewBlock(input: OverviewInput): OverviewBlock {
     if (row.name !== null && row.cost > 0 && (input.firstUse[name].get(id) ?? '') >= (recent?.from ?? from)) row.isNew = true
   }
   const placed = one ? byHour(calls, splits) : null
+  const offsettingDays = input.excludedTools.includes('openai-platform') ? [] : period.days.filter(hasOffsettingCharges).map(day => day.date)
   const tokens = !input.projectFilter
   const block: OverviewBlock = {
     bucket,
     buckets,
     firstDay: input.firstDay,
+    ...(offsettingDays.length ? { offsettingDays } : {}),
     total, before: earlier, ...(recent ? { recent } : {}),
-    ...(placed && (Math.abs(total.cost - placed.cost) > 1e-6 || total.tokens - placed.tokens >= 1) ? { unplaced: { cost: round(total.cost - placed.cost), tokens: Math.max(0, Math.round(total.tokens - placed.tokens)) } } : {}),
+    ...(placed && (round(total.cost - placed.cost) !== 0 || total.tokens - placed.tokens >= 1) ? { unplaced: { cost: round(total.cost - placed.cost), tokens: Math.max(0, Math.round(total.tokens - placed.tokens)) } } : {}),
     ...(guessed.size ? { estimated: [...guessed].map(([bucket, cost]): [number, number] => [bucket, round(cost)]) } : {}),
     splits: { model: splits.model.out(true), project: splits.project.out(false), tool: splits.tool.out(tokens), work: splits.work.out(false), branch: splits.branch.out(true) },
     ...(week ? { months: monthsOf(period, calls, input.excludedTools) } : {}),

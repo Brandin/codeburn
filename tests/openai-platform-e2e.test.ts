@@ -10,9 +10,14 @@ import { setIncludeOpenAIPlatformInTotals } from '../src/config.js'
 import { loadDailyCache, platformPeriodPrices, saveDailyCache } from '../src/daily-cache.js'
 import { aggregateProjectsIntoDays } from '../src/day-aggregator.js'
 import { loadPricing, setLocalModelSavings } from '../src/models.js'
+import { rangeOfDays } from '../src/overview-block.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
 import { clearOpenAIPlatformState, getOpenAIPlatformKeys } from '../src/providers/openai-platform.js'
 import { clearLoadCacheMemo } from '../src/session-cache.js'
+import { summarizeDeviceUsage } from '../src/sharing/host.js'
+import { jointChart, jointHistory } from '../src/sharing/joint.js'
+import { sanitizeForSharing } from '../src/sharing/sanitize.js'
+import { hasActivity, periodView } from '../src/terminal/data/period.js'
 import type { ProjectSummary } from '../src/types.js'
 import { buildMenubarPayloadForRange, getDailyCacheConfigHash } from '../src/usage-aggregator.js'
 
@@ -128,7 +133,140 @@ function stubHistoricalDay(cache: string, results: (key: string, costs: boolean)
   setIncludeOpenAIPlatformInTotals(true)
 }
 
+describe('paired Platform invoices', () => {
+  const charge = (line_item: string | null, value: number) => ({ line_item, amount: { value } })
+  const usage = (model: string, input: number, output = 0, read = 0, write = 0) => ({
+    model, num_model_requests: 1, input_tokens: input + read + write, output_tokens: output,
+    input_cached_tokens: read, input_cache_write_tokens: write,
+  })
+  type Bill = { lines: ReturnType<typeof charge>[]; uses?: ReturnType<typeof usage>[] }
+
+  // Give the same invoice different key names, then read the peer's saved day
+  // with both endpoints down. Exercise both ends of the sharing boundary.
+  async function paired(name: string, here: Bill, there: Bill, extra?: Bill) {
+    async function read(peer: boolean, bill: Bill) {
+      vi.useRealTimers()
+      delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+      delete process.env['OPENAI_ADMIN_KEY_PERSONAL']
+      if (!peer || extra) process.env['OPENAI_ADMIN_KEY_PERSONAL'] = PERSONAL_KEY
+      if (peer) process.env['OPENAI_ADMIN_KEY_BUSINESS'] = BUSINESS_KEY
+      let online = true
+      stubHistoricalDay(name + (peer ? '-peer' : '-local'), (key, costs) => {
+        if (!online) return null
+        const source = peer && key === PERSONAL_KEY ? extra! : bill
+        return costs ? source.lines : source.uses ?? []
+      }, 1)
+      refresh()
+      const readWeek = () => buildMenubarPayloadForRange(getDateRange('week'), { provider: 'all', optimize: false, timeline: false, overview: !peer })
+      const fresh = await readWeek()
+      if (!peer) return fresh
+      online = false
+      refresh()
+      const restored = await readWeek()
+      expect(restored.history.platformCosts).toEqual(fresh.history.platformCosts)
+      const shared = sanitizeForSharing(JSON.parse(JSON.stringify(sanitizeForSharing(restored))))
+      expect(JSON.stringify(shared)).not.toMatch(/sk-admin|personal|business|orgPrint|platformAliases|platformPrices|, cached input/i)
+      return shared
+    }
+    const local = await read(false, here), remote = await read(true, there)
+    const devices = [{ id: 'a', name: 'A', local: true, payload: local }, { id: 'b', name: 'B', local: false, payload: remote }]
+    const original = JSON.stringify(remote)
+    const summary = summarizeDeviceUsage(devices), history = jointHistory(devices), chart = jointChart(devices, local.overview!)
+    expect(JSON.stringify(remote)).toBe(original)
+    return { summary, history, chart, remote }
+  }
+
+  const lines = [charge('gpt-4.1, input', 5), charge('gpt-4o, input', 2)]
+  const fractions = [charge('gpt-4.1, input', 0.1), charge('gpt-4.1, output', 0.2), charge('gpt-4.1, cached input', 0.3)]
+  const unknown = (cost: number) => ({ lines: [charge(null, cost)] })
+  const inputs = (a: number, b: number) => ({ lines, uses: [usage('gpt-4.1', a), usage('gpt-4o', b)] })
+  const cached = (a: number, b: number) => ({ lines, uses: [usage('gpt-4.1', 10, 0, a, b), usage('gpt-4o', 10, 0, b, a)] })
+  const versions = (a: number, b: number) => ({
+    lines: [charge('gpt-4.1-2025-04-14, input', 5), charge('gpt-4.1-2025-04-15, input', 2)],
+    uses: [usage('gpt-4.1-2025-04-14', a), usage('gpt-4.1-2025-04-15', b)],
+  })
+  it.each([
+    { name: 'unnamed charge', here: unknown(7), there: unknown(7), total: 14 },
+    { name: 'unnamed credit', here: unknown(-2), there: unknown(-2), total: -4 },
+    { name: 'token kinds', here: { lines: [charge('gpt-4.1, input', 7)] }, there: { lines: [charge('gpt-4.1, output', 7)] }, total: 14 },
+    { name: 'usage split', here: inputs(10, 20), there: inputs(20, 10), total: 14 },
+    { name: 'cache split', here: cached(10, 20), there: cached(20, 10), total: 14 },
+    { name: 'model versions with one display name', here: versions(10, 20), there: versions(20, 10), total: 14 },
+    { name: 'reordered bill', here: { lines: fractions }, there: { lines: [...fractions].reverse() }, total: 0.6 },
+    { name: 'shared credit', here: { lines: [charge('File storage', -0.002)] }, there: { lines: [charge('File storage', -0.002)] }, total: -0.002 },
+  ])('reconciles $name after reload', async ({ name, here, there, total }) => {
+    const { summary, history, chart } = await paired(name, here, there)
+    expect.soft(summary.combined.cost).toBeCloseTo(total, 10)
+    expect.soft(history.find(day => day.date === '2026-10-27')!.cost).toBeCloseTo(total, 10)
+    expect.soft(chart.total.cost).toBeCloseTo(total, 10)
+    expect(chart.daily.find(day => day.date === '2026-10-27')!.cost).toBeCloseTo(total, 10)
+  })
+
+  it('keeps an older cost-only cache additive when the token kind was not recorded', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let online = true
+    stubHistoricalDay('legacy-token', (_, costs) => online ? costs ? [charge('gpt-4.1, input', 7)] : [] : null, 1)
+    const fresh = await report('all')
+    const cache = await loadDailyCache()
+    const share = cache.days[0]!.providers['openai-platform']!.accounts!.personal!
+    for (const price of share.platformPrices!) if (price.source === 'token') delete price.kind
+    await saveDailyCache({ ...cache, complete: false })
+    online = false
+    refresh()
+    const older = sanitizeForSharing(await report('all'))
+    expect(older.history.platformCosts).toEqual([['2026-10-27', 7, true, null]])
+    expect(summarizeDeviceUsage([
+      { id: 'a', name: 'A', local: true, payload: fresh }, { id: 'b', name: 'B', local: false, payload: older },
+    ]).combined.cost).toBe(14)
+  })
+
+  it('removes a shared estimate from the peer row and the chart', async () => {
+    const bill = { lines: [], uses: [usage('gpt-4.1', 1_000_000, 1_000_000)] }
+    const { summary, chart, remote } = await paired('estimate', bill, bill)
+    expect(remote.current).toMatchObject({ cost: 10, estimatedCostUSD: 10 })
+    expect(summary.combined.cost).toBe(10)
+    expect(summary.perDevice[1]!.cost).toBe(0)
+    expect.soft(summary.perDevice[1]!.estimatedCostUSD).toBeUndefined()
+    expect.soft(chart.split.rows[1]!.estimated).toBeUndefined()
+    expect(chart.estimated?.map(([, amount]) => amount)).toEqual([10])
+  })
+
+  it('removes only the uncovered estimate on a shared partial bill', async () => {
+    const bill = { lines: [charge('gpt-4.1, input', 7)], uses: [usage('gpt-4.1', 1_000_000), usage('gpt-4o', 400_000)] }
+    const extra = { lines: [], uses: [usage('gpt-4.1', 2_000_000)] }
+    const { summary, chart, remote } = await paired('partial', bill, bill, extra)
+    expect(remote.current).toMatchObject({ cost: 12, estimatedCostUSD: 5 })
+    expect(summary.combined.cost).toBe(12)
+    expect.soft(summary.perDevice[1]).toMatchObject({ cost: 4, estimatedCostUSD: 4 })
+    expect.soft(chart.split.rows[1]).toMatchObject({ cost: 4, estimated: 4 })
+    expect(chart.estimated?.map(([, amount]) => amount)).toEqual([5])
+  })
+})
+
 describe('openai-platform end to end', () => {
+  it.each([
+    { name: 'sub-cent credit', amounts: [-0.002], active: true },
+    { name: 'offsetting bill', amounts: [2, -2], active: true },
+    { name: 'same-line offsets', amounts: [2, -2], active: true, sameLine: true },
+    { name: 'empty correction', amounts: [0], active: false },
+  ])('keeps terminal activity accurate for $name', async ({ name, amounts, active, sameLine }) => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const date = '2026-10-26'
+    stubHistoricalDay(name, (_, costs) => costs ? amounts.map((value, i) => ({
+      line_item: i && !sameLine ? 'Web search' : 'File storage', amount: { value },
+    })) : [])
+    const period = { range: rangeOfDays(date, date), label: date }
+    const opts = { provider: 'all', overview: true, optimize: false, timeline: false } as const
+    const status = await buildMenubarPayloadForRange(period, opts)
+    const view = periodView('custom', status)!
+    expect(view.calls).toBe(0)
+    expect.soft(status.overview!.firstDay).toBe(active ? date : null)
+    expect.soft(hasActivity(view)).toBe(active)
+    expect(view.cost).toBe(amounts.reduce((sum, amount) => sum + amount, 0))
+    setIncludeOpenAIPlatformInTotals(false)
+    expect(hasActivity(periodView('custom', await buildMenubarPayloadForRange(period, opts))!)).toBe(false)
+  })
+
   it('routes history by stable id when a new key takes the old generated number', async () => {
     delete process.env['OPENAI_ADMIN_KEY_PERSONAL']
     delete process.env['OPENAI_ADMIN_KEY_BUSINESS']

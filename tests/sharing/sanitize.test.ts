@@ -96,8 +96,13 @@ describe('sanitizeForSharing', () => {
       ['2026-06-01', 7, true, invoice],
       ['2026-06-02', 3, true, 'login-label'],
       ['2026-06-03', 2, true, invoice, 'private-account'] as unknown as [string, number, boolean, string],
+      ['2026-06-04', 8, true, invoice, 2],
+      ['2026-06-05', 8, true, invoice, -2],
+      ['2026-06-06', 8, true, invoice, Infinity],
     ]
-    expect(sanitizeForSharing(payload).history.platformCosts).toEqual([['2026-06-01', 7, true, invoice]])
+    expect(sanitizeForSharing(payload).history.platformCosts).toEqual([['2026-06-01', 7, true, invoice], ['2026-06-04', 8, true, invoice, 2]])
+    Object.assign(payload.history, { platformCosts: { name: 'private-account' } })
+    expect(sanitizeForSharing(payload).history.platformCosts).toBeUndefined()
   })
 
   it('drops the per-branch rows: branch names encode tickets, customers and codenames', () => {
