@@ -77,9 +77,27 @@ describe('sanitizeForSharing', () => {
     expect(clean.history.timeline?.points[0]!.models).toHaveLength(1)
   })
 
+  it('does not send account or project splits in an overview or nested device payload', () => {
+    const payload = fixture()
+    payload.overview = { splits: { account: { rows: [{ name: 'private-login' }] } } } as unknown as MenubarPayload['overview']
+    payload.combinedDevices = [{ id: 'local', name: 'Here', local: true, payload: fixture() }]
+    expect(JSON.stringify(sanitizeForSharing(payload))).not.toMatch(/private-login|secret-project/)
+  })
+
   it('leaks no project name anywhere in the shared payload', () => {
     const clean = sanitizeForSharing(fixture())
     expect(JSON.stringify(clean)).not.toContain('secret-project')
+  })
+
+  it('drops labels or extra fields in place of anonymous invoice evidence', () => {
+    const payload = fixture()
+    const invoice = 'a'.repeat(64)
+    payload.history.platformCosts = [
+      ['2026-06-01', 7, true, invoice],
+      ['2026-06-02', 3, true, 'login-label'],
+      ['2026-06-03', 2, true, invoice, 'private-account'] as unknown as [string, number, boolean, string],
+    ]
+    expect(sanitizeForSharing(payload).history.platformCosts).toEqual([['2026-06-01', 7, true, invoice]])
   })
 
   it('drops the per-branch rows: branch names encode tickets, customers and codenames', () => {

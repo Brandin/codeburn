@@ -66,6 +66,11 @@ export type SessionView = {
 export type Bucket = { id: BucketId; cost: number; tokens: number }
 export type Usage = { name: string; calls: number }
 
+// A billing adjustment need not have a request. Charges and credits can also cancel.
+export function hasActivity(period: PeriodView | undefined): boolean {
+  return !!period && (period.calls > 0 || period.cost !== 0 || period.unplaced !== 0 || period.buckets.some(bucket => bucket.cost !== 0))
+}
+
 export type PeriodView = {
   id: PeriodId
   unit: OverviewBlock['bucket']

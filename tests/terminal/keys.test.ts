@@ -284,7 +284,7 @@ describe('typing', () => {
 
 describe('an empty today', () => {
   it('leads to the 7 days it shows instead', () => {
-    const idle = payload({ sessions: [] })
+    const idle = payload({ sessions: [], models: {} })
     idle.current.calls = idle.overview!.total.calls = 0
     const window = new Window({}, 120, 34, fullData({ periods: { ...fullData().periods, today: periodView('today', idle)! } }))
     expect(window.text).toContain('these are the last 7 days')

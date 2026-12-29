@@ -26,13 +26,13 @@ export function dayRows(ctx: Context, period: PeriodView): Row[] {
 function usedRows(ctx: Context, period: PeriodView): Array<Row & { cost: number }> {
   if (period.unit === 'hour') {
     return [...period.buckets.map(({ id, cost, tokens }) => ({ id, name: bucketName(period, id), cost, tokens })), { id: null, name: 'At an unknown hour', cost: period.unplaced, tokens: period.unplacedTokens }]
-      .filter(({ cost, tokens }) => cost >= 0.005 || tokens >= 1).map(row => ({ ...row, tokens: row.tokens ? { sum: row.tokens, kinds: null } : null, calls: null }))
+      .filter(({ cost, tokens }) => Math.abs(cost) >= 0.005 || tokens >= 1).map(row => ({ ...row, tokens: row.tokens ? { sum: row.tokens, kinds: null } : null, calls: null }))
   }
   const days = [...ctx.data.daily].filter(([day, { cost, tokens }]) => day >= period.from && day <= period.to && (cost !== 0 || tokens === null || tokens.sum > 0)), otherYear = period.from.slice(0, 4) !== period.to.slice(0, 4) || dateOf(period.to).getFullYear() !== ctx.now.getFullYear()
   const rows = days.map(([day, use]) => ({ id: day, name: bucketName({ ...period, unit: 'day' }, day) + (otherYear ? ` ${day.slice(0, 4)}` : ''), ...use })).reverse()
   const missing = period.cost - days.reduce((sum, [, { cost }]) => sum + cost, 0), { input, output, read, written } = period.tokens, isKept = days.every(([, use]) => use.tokens)
   const tokens = Math.max(0, input + output + read + written - days.reduce((sum, [, use]) => sum + (use.tokens?.sum ?? 0), 0))
-  return missing >= 0.005 && days.length ? [...rows, { id: null, name: 'Before these days', cost: missing, tokens: isKept ? { sum: tokens, kinds: null } : null, calls: null }] : rows
+  return Math.abs(missing) >= 0.005 && days.length ? [...rows, { id: null, name: 'Before these days', cost: missing, tokens: isKept ? { sum: tokens, kinds: null } : null, calls: null }] : rows
 }
 
 export function dayPage(ctx: Context, area: Area, period: PeriodView, tabs: PanelOptions['tabs']): void {

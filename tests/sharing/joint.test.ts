@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { OverviewBlock } from '../../src/overview-block.js'
-import type { DeviceUsage } from '../../src/sharing/host.js'
+import { summarizeDeviceUsage, type DeviceUsage } from '../../src/sharing/host.js'
 import { daysOf, jointChart, jointHistory } from '../../src/sharing/joint.js'
 
 type Block = Pick<OverviewBlock, 'bucket' | 'buckets' | 'firstDay' | 'unplaced' | 'estimated'> & { from: string; to: string; cells: OverviewBlock['splits']['model']['cells'] }
@@ -11,6 +11,7 @@ const day = (date: string, cost: number, calls = 1, inputTokens = 100) => ({ dat
 const here = (cost: number, daily: ReturnType<typeof day>[] = []): DeviceUsage => ({ id: 'local', name: 'Studio', local: true, payload: { current: { cost }, history: { daily } } })
 const other = (cost: number, daily: ReturnType<typeof day>[], over: object = {}): DeviceUsage => ({ id: 'fp', name: 'MacBook', local: false, payload: { current: { cost }, history: { daily } }, ...over })
 const hours = Array.from({ length: 24 }, (_, i) => i)
+const invoice = 'a'.repeat(64)
 /// What each column holds, by computer.
 const drawn = (chart: ReturnType<typeof jointChart>) => Object.fromEntries(chart.split.cells.map(([at, row, cost, tokens]) => [`${chart.buckets[at]} ${chart.split.rows[row]!.name}`, [cost, tokens]]))
 
@@ -39,6 +40,60 @@ describe('the chart of all computers', () => {
     // The strip shows every day there is, not only those of the period.
     expect(chart.daily).toEqual([{ date: '2026-04-02', cost: 9, calls: 1 }, { date: '2026-12-19', cost: 3, calls: 1 }, { date: '2026-12-20', cost: 9, calls: 5 }])
     expect(chart.firstDay).toBe('2026-04-02')
+  })
+
+  it('counts shared credits once and keeps peer-only days and equal independent costs', () => {
+    const first = '2026-12-19', second = '2026-12-20', earlier = '2026-11-01'
+    const local = here(5, [day(first, 5), day(earlier, 7)])
+    local.payload!.history!.platformCosts = [[first, -2, true, invoice]]
+    const peer = other(11, [day(first, 5), day(second, 6), day(earlier, 7)])
+    peer.payload!.history!.platformCosts = [[first, -2, true, invoice], [second, 6, true, null]]
+    const devices = [peer, local, other(7, [day(first, 7)])]
+    // Each computer independently spent $7 on the first day. Only the bill is shared.
+    expect(summarizeDeviceUsage(devices).combined.cost).toBe(25)
+    expect(jointHistory(devices).map(d => d.cost)).toEqual([14, 19, 6])
+    const chart = jointChart(devices, week([[0, 0, 5, 116]]))
+    expect(chart.daily.map(d => d.cost)).toEqual([14, 19, 6])
+    expect(chart.total.cost).toBe(25)
+    expect(chart.unplaced).toBeUndefined()
+    expect(peer.payload!.history!.daily!.map(d => d.cost)).toEqual([5, 6, 7])
+  })
+
+  it('keeps older peers additive and ignores excluded and unavailable evidence', () => {
+    const date = '2026-12-20'
+    const excluded = here(2, [day(date, 2)])
+    excluded.payload!.current!.providerDetails = [{ id: 'openai-platform', cost: 7, excludedFromTotal: true }]
+    excluded.payload!.history!.platformCosts = [[date, 7, true, invoice]]
+    const offline = other(7, [day(date, 7)], { error: 'timeout' })
+    offline.payload!.history!.platformCosts = [[date, 7, true, invoice]]
+    const first = other(10, [day(date, 10)])
+    first.payload!.history!.platformCosts = [[date, 7, true, invoice]]
+    const old = other(11, [day('2026-12-18', 1), day(date, 11)])
+    old.payload!.current!.providerDetails = [{ id: 'openai-platform', cost: 7 }]
+    const window = { start: date, end: date }
+    const devices = [excluded, offline, first, old]
+    expect(summarizeDeviceUsage(devices, window).perDevice.map(row => row.cost)).toEqual([2, 0, 10, 11])
+    expect(jointHistory(devices).map(d => d.cost)).toEqual([1, 23])
+  })
+
+  it('keeps a peer bill when another device knows the date only outside its selected period', () => {
+    const date = '2026-12-20'
+    const local = here(0, [day(date, 7)])
+    local.payload!.history!.platformCosts = [[date, 7, false, invoice]]
+    const peer = other(10, [day(date, 10)])
+    peer.payload!.history!.platformCosts = [[date, 7, true, invoice]]
+    expect(summarizeDeviceUsage([local, peer]).combined.cost).toBe(10)
+    expect(jointHistory([local, peer])).toMatchObject([{ cost: 10 }])
+  })
+
+  it('preserves multiple matching invoices on one device, including a peer with more invoices', () => {
+    const date = '2026-12-20'
+    const local = here(7, [day(date, 7)])
+    const peer = other(14, [day(date, 14)])
+    local.payload!.history!.platformCosts = [[date, 7, true, invoice]]
+    peer.payload!.history!.platformCosts = [[date, 7, true, invoice], [date, 7, true, invoice]]
+    expect(jointHistory([local, peer])).toMatchObject([{ cost: 14 }])
+    expect(summarizeDeviceUsage([local, peer]).perDevice.map(row => row.cost)).toEqual([7, 7])
   })
 
   it('starts a long period with the first day of any computer', () => {
@@ -94,6 +149,34 @@ describe('the chart of all computers', () => {
     const chart = jointChart([here(5), peer], block)
     expect(drawn(chart)).toEqual({ '9 Studio': [5, 50] })
     expect(chart.unplaced).toEqual({ cost: 10, tokens: 0 })
+  })
+
+  it('keeps credits with no tokens, including a zero net total and a negative remainder', () => {
+    const peer = other(3, [])
+    peer.payload!.history!.daily = [{ date: '2026-12-19', cost: 5 }, { date: '2026-12-20', cost: -2 }]
+    const chart = jointChart([here(0), peer], week([]))
+    expect(chart.total.cost).toBe(3)
+    expect(chart.split.cells).toEqual([[0, 1, 5, 0], [1, 1, -2, 0]])
+    expect(chart.unplaced).toBeUndefined()
+    peer.payload!.current!.cost = 0
+    peer.payload!.history!.daily![1]!.cost = -5
+    const cancelled = jointChart([here(0), peer], week([]))
+    expect(cancelled.split.cells).toEqual([[0, 1, 5, 0], [1, 1, -5, 0]])
+    expect(cancelled.unplaced).toBeUndefined()
+    expect(jointChart([here(0), other(-2, [])], week([])).unplaced).toEqual({ cost: -2, tokens: 0 })
+  })
+
+  it('never flips the sign of a peer column or scales away a mixed credit', () => {
+    const block = blockOf({ bucket: 'hour', buckets: hours, firstDay: null, from: '2026-12-21', to: '2026-12-21', cells: [[9, 0, -2, 0]], unplaced: { cost: -1 } })
+    const point = (hour: number, cost: number) => ({ timestamp: new Date(2026, 11, 21, hour).toISOString(), cost })
+    const peer = other(-1, [])
+    peer.payload!.history!.timeline = { points: [point(8, 5), point(10, -2)] }
+    const chart = jointChart([here(-3), peer], block)
+    expect(chart.split.cells).toEqual([[9, 0, -2, 0], [8, 1, 5, 0], [10, 1, -2, 0]])
+    expect(chart.unplaced).toEqual({ cost: -5, tokens: 0 })
+    expect(chart.total.cost).toBe(-4)
+    peer.payload!.current!.cost = 0
+    expect(jointChart([here(-3), peer], block).unplaced?.cost).toBe(-4)
   })
 
   it('draws no more in days than the total beside them', () => {

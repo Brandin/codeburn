@@ -368,7 +368,7 @@ describe('what to ask for', () => {
   })
 
   it('reads the week again while it stands in for an empty today', () => {
-    const idle = payload()
+    const idle = payload({ sessions: [], models: {} })
     idle.current.calls = idle.overview!.total.calls = 0
     const data = fullData({ periods: { ...fullData().periods, today: periodView('today', idle)! } }), week = ask({}, data).find(need => need.key === 'period:week')!
     expect(week.maxAge).toBeLessThan(Infinity)

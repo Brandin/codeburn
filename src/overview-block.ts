@@ -396,10 +396,12 @@ function splitUp(period: OverviewPeriod, calls: Call[], liveDays: DailyEntry[], 
   return splits
 }
 
-function monthsOf(period: OverviewPeriod, calls: Call[]): NonNullable<OverviewBlock['months']> {
+function monthsOf(period: OverviewPeriod, calls: Call[], excludedTools: readonly string[]): NonNullable<OverviewBlock['months']> {
   const months = new Map<string, [string, string, number, number]>()
   for (const day of period.days) for (const [id, slice] of Object.entries(day.providers)) {
-    const month = day.date.slice(0, 7), tool = toolOf(id), held = months.get(`${month} ${tool}`)
+    const tool = toolOf(id)
+    if (excludedTools.includes(tool)) continue
+    const month = day.date.slice(0, 7), held = months.get(`${month} ${tool}`)
     if (held) held[2] += slice.cost
     else months.set(`${month} ${tool}`, [month, tool, slice.cost, 0])
   }
@@ -690,7 +692,7 @@ export function buildOverviewBlock(input: OverviewInput): OverviewBlock {
     ...(placed && (Math.abs(total.cost - placed.cost) > 1e-6 || total.tokens - placed.tokens >= 1) ? { unplaced: { cost: round(total.cost - placed.cost), tokens: Math.max(0, Math.round(total.tokens - placed.tokens)) } } : {}),
     ...(guessed.size ? { estimated: [...guessed].map(([bucket, cost]): [number, number] => [bucket, round(cost)]) } : {}),
     splits: { model: splits.model.out(true), project: splits.project.out(false), tool: splits.tool.out(tokens), work: splits.work.out(false), branch: splits.branch.out(true) },
-    ...(week ? { months: monthsOf(period, calls) } : {}),
+    ...(week ? { months: monthsOf(period, calls, input.excludedTools) } : {}),
     models: perModel(period),
     flow: flowOf(calls, total.cost),
     hours: input.week ? hoursOf(input.week, callsWithin(callsOf(input.week), input.week, input)) : hoursOf(period, calls),

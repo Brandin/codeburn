@@ -7,6 +7,9 @@ import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import type { MenubarPayload } from '../src/menubar-json.js'
+import { jointHistory } from '../src/sharing/joint.js'
+import { sanitizeForSharing } from '../src/sharing/sanitize.js'
 
 // Each test spawns `tsx src/cli.ts`, which re-transpiles the CLI per spawn.
 vi.setConfig({ testTimeout: 180_000 })
@@ -207,6 +210,24 @@ describe('codeburn with two OpenAI admin keys', () => {
     ok(home, ['platform-totals', 'off'])
   })
 
+  it('pairs a shared bill fetched under different keys without dropping a separate same-day credit', () => {
+    const day = utcMidnightDaysAgo(2)
+    const shared = orgPages(day, 'gpt-4.1', [['gpt-4.1, input', 7]], 100_000, 20_000, 5)
+    const credit = { costs: page(day, [{ line_item: 'File storage', amount: { value: -2 } }]), usage: page(day, []) }
+    const status = (name: string, keys: Record<string, string>, orgs: object): MenubarPayload => {
+      const profile = join(root, name)
+      ok(profile, ['platform-totals', 'on'])
+      return JSON.parse(ok(profile, ['status', '--format', 'menubar-json', '--period', 'week', '--no-optimize'],
+        { ...keys, CODEBURN_TEST_OPENAI_ORGS: JSON.stringify(orgs) }).stdout)
+    }
+    const local = status('local', { OPENAI_ADMIN_KEY_PERSONAL: PERSONAL_KEY }, { [PERSONAL_KEY]: shared })
+    const remote = sanitizeForSharing(status('remote', WITH_KEYS, { [BUSINESS_KEY]: shared, [PERSONAL_KEY]: credit }))
+    expect([local.current.cost, remote.current.cost]).toEqual([7, 5])
+    const days = jointHistory([{ id: 'a', name: 'A', local: true, payload: local }, { id: 'b', name: 'B', local: false, payload: remote }])
+    expect(days.find(d => d.date === new Date(day * 1000).toISOString().slice(0, 10))?.cost).toBe(5)
+    expect(JSON.stringify(remote)).not.toMatch(/sk-admin|personal|business|orgPrint|platformAliases/i)
+  })
+
   it('doctor names the keys by label and prints no value', () => {
     const { stdout } = ok(home, ['doctor', '--provider', 'openai-platform', '--json'], WITH_KEYS)
     for (const secret of [PERSONAL_KEY, BUSINESS_KEY, hash12(PERSONAL_KEY), hash12(BUSINESS_KEY)]) {
@@ -238,6 +259,11 @@ describe('codeburn with an OpenAI admin key added after history was sealed', () 
     const args = ['report', '--format', 'json', '--period', 'week']
     expect(JSON.parse(ok(home, args, bill(10)).stdout).overview.excludedProviders[0].cost).toBe(10)
     const env = bill(-2)
+    const date = new Date(day * 1000).toISOString().slice(0, 10)
+    // A cold profile has no previous positive balance that could supply a first day.
+    const status = JSON.parse(ok(join(root, 'credit-only'), ['status', '--format', 'menubar-json', '--provider', 'openai-platform',
+      '--from', date, '--to', date, '--overview', '--no-optimize'], env).stdout)
+    expect(status.overview).toMatchObject({ firstDay: date, total: { cost: -2, calls: 0 }, unplaced: { cost: -2 } })
     const json = JSON.parse(ok(home, args, env).stdout)
     expect(json.overview).toMatchObject({
       cost: 0, calls: 0, sessions: 0,

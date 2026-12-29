@@ -2,6 +2,7 @@ import type { DailyHistoryEntry, JointChart } from '../menubar-json.js'
 import { columnsBetween, dayTokens, round, type OverviewBlock, type OverviewCell } from '../overview-block.js'
 import { toDateString } from '../daily-cache.js'
 import type { OtherDay } from '../recap.js'
+import { combinedCosts } from './billing.js'
 import type { DeviceUsage } from './host.js'
 
 type Day = OtherDay & { cost: number; tokens: number }
@@ -16,7 +17,7 @@ export const daysOf = (device: DeviceUsage): Day[] => (device.payload?.history?.
 /// Only add aggregate counters. No device contributes identifiers or a partial list of models.
 export function jointHistory(devices: DeviceUsage[]): DailyHistoryEntry[] {
   const sums = new Map<string, DailyHistoryEntry>()
-  for (const device of devices) {
+  for (const { device } of combinedCosts(devices)) {
     if (device.error !== undefined) continue
     for (const day of device.payload?.history?.daily ?? []) {
       const date = day?.date
@@ -51,7 +52,9 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
   const { from, to } = block.total
   // A computer whose first day is today has only hours of its own, also in a long period.
   const dayAt = (at: number): string => block.bucket === 'hour' ? to : String(block.buckets[at])
-  const here = devices.filter(device => device.payload && device.error === undefined).map(device => ({ device, days: daysOf(device) }))
+  const here = combinedCosts(devices)
+    .filter(({ device }) => device.payload && device.error === undefined)
+    .map(({ device, platformCost }) => ({ device, platformCost, days: daysOf(device) }))
   const known = here.filter(({ device }) => !device.local).flatMap(({ days }) => days.map(day => day.date)).sort()
   const { bucket, buckets, bucketOf } = columnsBetween(from, to, [dayAt(0), ...known.filter(date => date >= from)].sort()[0]!)
   const isHours = bucket === 'hour'
@@ -59,9 +62,11 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
   const cells: OverviewCell[] = [], guesses = new Map<number, number>()
   const guess = (at: number, cost: number) => { if (cost > 0) guesses.set(at, (guesses.get(at) ?? 0) + cost) }
   const unplaced = { cost: 0, tokens: 0 }
-  const rows = here.map(({ device, days }, row) => {
+  const rows = here.map(({ device, days, platformCost }, row) => {
     const columns = new Map<number, { cost: number; tokens: number }>()
+    let hasCredit = false
     const put = (at: number, cost: number, tokens: number) => {
+      if (cost < 0) hasCredit = true
       const column = columns.get(at) ?? { cost: 0, tokens: 0 }
       columns.set(at, { cost: column.cost + cost, tokens: column.tokens + tokens })
     }
@@ -79,22 +84,31 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
       }
     } else {
       if (isHours) {
-        // Over more than a day it sends days, not hours.
-        for (const { timestamp, cost } of from === to ? device.payload?.history?.timeline?.points ?? [] : []) {
+        // An older peer mixes the bill's artificial timestamp into the hours.
+        // Without a split we know the day's spend, but not its distribution.
+        const history = device.payload?.history
+        const knownHours = from === to && (!platformCost || history?.platformCosts)
+        for (const { timestamp, cost, platformCost: bill } of knownHours ? history?.timeline?.points ?? [] : []) {
           const at = new Date(timestamp)
-          if (toDateString(at) === to) put(at.getHours(), cost, 0)
+          if (toDateString(at) === to) put(at.getHours(), cost - (bill ?? 0), 0)
         }
       } else for (const day of days) if (day.date >= from && day.date <= to) put(bucketOf(day.date), day.cost, day.tokens)
       const placed = [...columns.values()].reduce((sum, column) => ({ cost: sum.cost + column.cost, tokens: sum.tokens + column.tokens }), { cost: 0, tokens: 0 })
-      // A session priced again since its day was stored would put more into the columns than the total beside them.
-      if (placed.cost > cost) for (const column of columns.values()) column.cost *= cost / placed.cost
-      unplaced.cost += missing(cost, placed.cost)
+      // A daily Platform bill has no hour. Reconcile the remaining activity
+      // separately so an unplaced credit never shrinks the hours we do know.
+      const bill = isHours ? platformCost : 0
+      const target = cost - bill
+      unplaced.cost += bill
+      if (hasCredit || target < 0) unplaced.cost += target - placed.cost
+      // Only a positive series can safely be scaled down after repricing.
+      else if (placed.cost > target) for (const column of columns.values()) column.cost *= target / placed.cost
+      else unplaced.cost += missing(target, placed.cost)
       if (!isHours) unplaced.tokens += missing(dayTokens(device.payload?.current ?? {}), placed.tokens)
       // Which of its days are estimates is not sent.
       if (estimated && cost > 0) for (const [at, column] of columns) guess(at, column.cost * estimated / cost)
     }
 
-    for (const [at, { cost, tokens }] of [...columns].sort(([a], [b]) => a - b)) if (cost > 0 || tokens > 0) cells.push([at, row, round(cost), Math.round(tokens)])
+    for (const [at, { cost, tokens }] of [...columns].sort(([a], [b]) => a - b)) if (cost !== 0 || tokens > 0) cells.push([at, row, round(cost), Math.round(tokens)])
     const tokens = [...columns.values()].reduce((sum, column) => sum + column.tokens, 0)
     return { name: device.name, key: device.id, cost: round(cost), ...(isHours ? {} : { tokens: Math.round(tokens) }), ...(estimated ? { estimated } : {}) }
   })
@@ -102,7 +116,7 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
   return {
     bucket, buckets, firstDay: [block.firstDay, known[0]].filter(day => day != null).sort()[0] ?? null,
     total: { cost: round(rows.reduce((sum, row) => sum + row.cost, 0)), tokens: rows.reduce((sum, row) => sum + (row.tokens ?? 0), 0) },
-    ...(unplaced.cost > 0 || unplaced.tokens > 0 ? { unplaced: { cost: round(unplaced.cost), tokens: Math.round(unplaced.tokens) } } : {}),
+    ...(round(unplaced.cost) !== 0 || unplaced.tokens > 0 ? { unplaced: { cost: round(unplaced.cost), tokens: Math.round(unplaced.tokens) } } : {}),
     ...(guesses.size > 0 ? { estimated: [...guesses].sort(([a], [b]) => a - b).map(([at, cost]): [number, number] => [at, round(cost)]) } : {}),
     split: { rows, cells },
     daily: jointDays(here.flatMap(({ days }) => days)),

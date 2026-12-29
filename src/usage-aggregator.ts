@@ -28,6 +28,7 @@ import { activityStreak } from './streak.js'
 import { recapOffer, recapRange } from './recap.js'
 import { getDaysInRange, ensureCacheHydrated, loadDailyCache, withProviderRederived, daysInRange, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyAccountDaySlice, emptyCache, mergeDayEntries, addSliceInto, hasSliceData, subtractDayCost, withProviderSlice, reconcilePlatformSlice, platformPeriodPrices, BACKFILL_DAYS, NO_ACCOUNT_KEY, toDateString, type AccountDaySlice, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import { buildGranularHistory, extendGranularHistory } from './granular-history.js'
+import { platformCostsForSharing } from './sharing/billing.js'
 import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
 import { nameRuns } from './session-name.js'
@@ -2478,6 +2479,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     : projectCacheDays
 
   let dailyHistory
+  let platformCosts: MenubarPayload['history']['platformCosts']
   if (isClaudeConfigScoped && claudeConfigs?.selectedId) {
     const historyRange: DateRange = {
       start: new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS),
@@ -2495,6 +2497,9 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     const historicalDays = withRefetchedProviderSlices(allCacheDays, cacheDaysForPeriod ?? [], historyStartStr, yesterdayStr, null)
     const fullHistory = excludeAggregateOnlyFromDays([...historicalDays, ...todayDays], pf)
     dailyHistory = dailyEntriesToHistory(fullHistory)
+    if (!excludedAggregateOnlyProviders(pf).includes('openai-platform')) {
+      platformCosts = platformCostsForSharing(fullHistory, cacheDaysForPeriod ?? [])
+    }
   } else {
     const freshHistory = [...(scanDays ?? aggregateProjectsIntoDays(scanProjects)), ...(todayAllDays ?? [])]
       .filter(day => day.date >= historyStartStr && day.date <= todayStr)
@@ -2729,7 +2734,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
       toolNames: displayNameByName,
       // Of the whole machine: a project that began last week was at zero before, not unknown.
       // Not while the files are still being read: the days before them would look empty.
-      firstDay: hydration?.complete === false ? null : [...cache.days, ...dailyHistory].find(day => day.date >= FIRST_POSSIBLE_DAY && (day.cost > 0 || day.calls > 0))?.date ?? null,
+      firstDay: hydration?.complete === false ? null : [...cache.days, ...dailyHistory].find(day => day.date >= FIRST_POSSIBLE_DAY && (day.cost !== 0 || day.calls > 0))?.date ?? null,
       settled: effectivelyScoped ? null : cache.days,
       ...(opts.breakdown ? { breakdown: { models: modelRows, work: await aggregateModels(scanProjects, { byTask: true }), audit: await aggregateAudit(scanProjects), accountOf: accountsOf(scanProjects) } } : {}),
       untraced: async range => {
@@ -2750,7 +2755,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
           return { range, days: daysInRange(aggregateProjectsIntoDays(projects), range), projects, sessions: buildPeriodData('', projects).sessions }
         }
         : async range => {
-          const other = await buildDurablePeriod({ range, label: '' }, { provider: pf, project: opts.project, exclude: opts.exclude }, { cache, todayAllDays: todayAllDays ?? [] })
+          const other = await buildDurablePeriod({ range, label: '' }, { provider: pf, account, project: opts.project, exclude: opts.exclude }, { cache, todayAllDays: todayAllDays ?? [] })
           return { range, days: other.days, projects: other.liveProjects, sessions: other.data.sessions }
         },
     })
@@ -2766,6 +2771,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   const partialFirstPaint = hydration?.deferredForFirstPaint === true
   const stale = hydration?.complete === false && !partialFirstPaint ? true : undefined
   const payload = buildMenubarPayload(currentData, providers, optimize, dailyHistory, retryTax, routingWaste, breakdowns, claudeConfigs, granularHistory, stale, hydrationStateFor(hydration, periodInfo.range))
+  if (platformCosts) payload.history.platformCosts = platformCosts
   // Deliberately NOT derived from this payload's own history: that is narrowed
   // by the period, which made the same pill read a different number on every
   // tab. Emitted only from the all-provider path, whose cache and today set are

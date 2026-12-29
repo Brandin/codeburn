@@ -26,7 +26,7 @@ type Bar = { first: BucketId; last: BucketId; size: number }
 
 function visibleBuckets({ unit, buckets }: PeriodView, sizeOf: (bucket: Bucket) => number): Bucket[] {
   if (unit !== 'hour') return buckets
-  const used = buckets.flatMap((bucket, hour) => sizeOf(bucket) > 0 ? [hour] : [])
+  const used = buckets.flatMap((bucket, hour) => sizeOf(bucket) !== 0 ? [hour] : [])
   return buckets.slice(Math.min(DAY_STARTS, ...used), Math.max(DAY_ENDS, ...used) + 1)
 }
 
@@ -60,7 +60,7 @@ function hasUnpriced(period: PeriodView, { first, last }: Bar): boolean {
 export function chartPanel(given: Context, area: Area): void {
   const { screen, state } = given, period = shownPeriod(given)
   if (!period) { waiting(given, panel(screen, area, 'blue', { title: 'Cost over time' }), `period:${state.period}`); return }
-  const ctx = byTokens(given) && period.cost > 0 && !period.unplacedTokens && !period.buckets.some(bucket => bucket.tokens > 0) ? inCost(given) : given
+  const ctx = byTokens(given) && period.cost !== 0 && !period.unplacedTokens && !period.buckets.some(bucket => bucket.tokens > 0) ? inCost(given) : given
   // No day before today keeps its tokens by hour here, so only costs have a running total.
   const tabs = !byTokens(given) && canTotal(ctx.data, period) ? [
     { label: UNIT_TITLES[period.unit], active: state.chart === 'bars', action: { do: 'chart', chart: 'bars' } as const },
@@ -78,15 +78,15 @@ function barChart(ctx: Context, area: Area, period: PeriodView, tabs: PanelOptio
   let each = 1, bars = barsOf(buckets, each, sizeOf)
   // Fewer bars cost more each, and a longer amount on the axis leaves less room for them, so only trying tells.
   while (bars.length > 1 && bars.length * 2 - 1 > room.w - axisFor(bars)) bars = barsOf(buckets, ++each, sizeOf)
-  const amounts = period.unit === 'day' && bars.length > 1 && bars.length <= FEW_DAYS && room.h >= 4 ? bars.map(bar => bar.size > 0 ? atLeast(ctx, lacksPrice(bar)) + short(bar.size) : inTokens ? '0' : lacksPrice(bar) ? '?' : roundAmount(ctx, 0)) : [], isExact = amounts.length > 0 && Math.max(...amounts.map(textWidth)) < Math.floor((room.w + 1) / bars.length)
+  const amounts = period.unit === 'day' && bars.length > 1 && bars.length <= FEW_DAYS && room.h >= 4 ? bars.map(bar => bar.size !== 0 ? atLeast(ctx, lacksPrice(bar)) + short(bar.size) : inTokens ? '0' : lacksPrice(bar) ? '?' : roundAmount(ctx, 0)) : [], isExact = amounts.length > 0 && Math.max(...amounts.map(textWidth)) < Math.floor((room.w + 1) / bars.length)
   const most = mostOf(bars), axis = isExact ? 0 : axisFor(bars), start = room.x + axis, feet = isExact ? 2 : 1, height = Math.max(1, room.h - feet)
   const step = Math.max(2, Math.min(WIDEST_BAR + 1, Math.floor((room.w - axis + 1) / bars.length))), width = step - 1
   const pointed = state.mouse && !state.overlay && contains({ x: start, y: room.y, w: step * bars.length, h: height + feet }, state.mouse.x, state.mouse.y) ? bars[Math.floor((state.mouse.x - start) / step)] : undefined
   const title = each > 1 ? `Every ${each} ${period.unit}s` : UNIT_TITLES[period.unit]
   panel(screen, area, 'blue', {
     ...(tabs ? { tabs: [{ ...tabs[0]!, label: title }, ...tabs.slice(1)] } : { title }),
-    note: pointed ? `${barName(period, pointed)} ${pointed.size > 0 ? atLeast(ctx, lacksPrice(pointed)) + (area.w < 48 ? short : full)(pointed.size) : lacksPrice(pointed) ? 'no price' : 'nothing'}` : '', noteTone: 'ink',
-    foot: (inTokens ? period.unplacedTokens >= 1 : period.unplaced >= 0.005) ? `${short(inTokens ? period.unplacedTokens : period.unplaced)} at an unknown hour` : '',
+    note: pointed ? `${barName(period, pointed)} ${pointed.size !== 0 ? atLeast(ctx, lacksPrice(pointed)) + (area.w < 48 ? short : full)(pointed.size) : lacksPrice(pointed) ? 'no price' : 'nothing'}` : '', noteTone: 'ink',
+    foot: (inTokens ? period.unplacedTokens >= 1 : Math.abs(period.unplaced) >= 0.005) ? `${short(inTokens ? period.unplacedTokens : period.unplaced)} at an unknown hour` : '',
   })
   if (!isExact) {
     screen.putRight(start - 1, room.y, axisText(most), 'mute')
@@ -98,9 +98,10 @@ function barChart(ctx: Context, area: Area, period: PeriodView, tabs: PanelOptio
     for (let row = 0; row < height; row++) {
       const part = Math.min(8, filled - row * 8), y = room.y + height - 1 - row
       if (part > 0) screen.put(x, y, screen.chars.eighths[part]!.repeat(width), bar === pointed ? 'ink' : 'orange')
+      else if (row === 0 && bar.size < 0) screen.put(x + Math.floor(width / 2), y, '-', bar === pointed ? 'ink' : 'gold')
       else if (row === 0) screen.put(x, y, screen.chars.floor.repeat(width), 'track')
     }
-    if (isExact) screen.put(x, room.y + height, amounts[i]!, bar.size > 0 ? inTokens ? 'ink' : 'gold' : 'mute')
+    if (isExact) screen.put(x, room.y + height, amounts[i]!, bar.size !== 0 ? inTokens ? 'ink' : 'gold' : 'mute')
     // A day opens as a time of its own, an hour as a list of its sessions. Nothing longer is a link.
     const day = typeof bar.first === 'string' && period.unit === 'day' ? dayBeside(data, bar.first, 0) : null
     if (bar.size > 0 && each === 1 && (day || period.unit === 'hour')) screen.click({ x, y: room.y, w: width, h: height + feet }, day ? { do: 'go', page: 'overview', period: day } : { do: 'go', page: 'sessions', period: period.id, bucket: bar.first }, `${day ? 'Open' : 'Sessions,'} ${barName(period, bar)}`, { glow: 'none' })
@@ -120,7 +121,7 @@ function barLabels(ctx: Context, period: PeriodView, bars: Bar[], area: Area, st
 
 /// Running totals need a time before of the same shape, yesterday's hours or stored days, and every hour of the cost.
 export function canTotal(data: Data, period: PeriodView): boolean {
-  if (!period.change || period.change.since || period.unplaced >= 0.005) return false
+  if (!period.change || period.change.since || Math.abs(period.unplaced) >= 0.005) return false
   return period.id === 'today' || (period.unit === 'day' && period.buckets.length > 1 && data.daily.size > 0)
 }
 

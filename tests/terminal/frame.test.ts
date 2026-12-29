@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { type Data, emptyData, EVERYTHING } from '../../src/terminal/data/data.js'
+import { type Data, emptyData, EVERYTHING, periodNeed } from '../../src/terminal/data/data.js'
 import { periodView, withSessionDetails } from '../../src/terminal/data/period.js'
 import { planViews } from '../../src/terminal/data/plans.js'
 import { createMoney } from '../../src/terminal/draw/numbers.js'
@@ -503,7 +503,7 @@ describe('a window of any size', () => {
   })
 
   it('says in the narrow view that its lists are not from today', () => {
-    const idle = payload()
+    const idle = payload({ sessions: [], models: {} })
     idle.current.calls = idle.overview!.total.calls = 0
     const data = { ...FULL, periods: { ...DATA.periods, today: periodView('today', idle)! } }
     expect(whole({}, 50, 24, data).join('\n')).toMatch(/today[^]*The last 7 days[^]*Every 2 days[^]*By project/)
@@ -808,6 +808,31 @@ describe('one session opened', () => {
 })
 
 describe('what each day cost', () => {
+  it('shows credit-only hours and credits without an hour even if an older payload has no first day', () => {
+    const answer = payload({ models: { credit: [0, 0, 0, -1] }, sessions: [], unplaced: -2, before: null })
+    const block = answer.overview!
+    block.firstDay = null
+    block.total.calls = answer.current.calls = 0
+    block.unplaced!.tokens = 0
+    block.splits.model.cells[0]![3] = 0
+    block.splits.tool.rows = [{ name: 'OpenAI Platform', key: 'openai-platform', cost: -3, tokens: 0 }]
+    const data = emptyData()
+    Object.assign(data, periodNeed('today', EVERYTHING, 1).take(data, answer, NOW))
+    expect(data.empty).toBe(false)
+    data.periods.week = DATA.periods.week
+    const screen = draw({}, 160, 50, data)
+    const overview = lines(screen)
+    expect(overview).toContain('-$2.00 at an unknown hour')
+    expect(overview).not.toContain('Nothing used')
+    const labels = screen.text().findIndex(line => /03 +04 +05/.test(line))
+    expect(labels).toBeGreaterThan(0)
+    const mouse = { x: screen.text()[labels]!.indexOf('03'), y: labels - 1 }
+    expect(lines(draw({ mouse }, 160, 50, data))).toContain('03:00 -$1.00')
+    const text = lines(draw({ page: 'breakdown', tab: 'day' }, 160, 50, data))
+    expect(text).toMatch(/03:00 .*?-[$]1[.]00/)
+    expect(text).toMatch(/At an unknown hour .*?-[$]2[.]00/)
+  })
+
   it('stands under each bar where there are few, without cutting any', () => {
     const buckets = Array.from({ length: 7 }, (_, i) => `2026-03-${12 + i}`), week = { ...periodView('week', payload({ buckets, models: { 'Opus 4.8': [3.456, 0, 12.3, 220, 1, 8, 9.99] } }))!, from: '2026-03-12', to: '2026-03-18' }, data = { ...DATA, periods: { ...DATA.periods, week } }
     const screen = draw({ period: 'week' }, 160, 50, data)

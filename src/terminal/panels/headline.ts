@@ -1,6 +1,7 @@
 /// One sentence: what it cost, and how that compares.
 
 import { shownPeriodId } from '../data/data.js'
+import { hasActivity } from '../data/period.js'
 import { percent } from '../draw/numbers.js'
 import { chip } from '../draw/parts.js'
 import type { Area } from '../draw/screen.js'
@@ -24,7 +25,7 @@ function costParts(ctx: Context, brief: boolean): Part[] {
   const { data, state } = ctx, period = data.periods[state.period], scope = scopeWords(ctx), part = scope && ` (${scope})`
   if (data.empty) return [['No AI coding tool found on this computer yet.', 'ink']]
   if (!period) return [[data.failures[`period:${state.period}`] ? 'CodeBurn could not read this time.' : 'Reading your sessions...', 'ink']]
-  if (!period.calls) {
+  if (!hasActivity(period)) {
     const nothing = state.period === 'today' ? 'Nothing used yet today' : `Nothing used${inPeriod(ctx, state.period)}`
     return [[`${nothing}${part}${shownPeriodId(ctx) === state.period ? '' : ', these are the last 7 days'}.`, 'ink']]
   }
@@ -36,7 +37,7 @@ function costParts(ctx: Context, brief: boolean): Part[] {
 /// The figures of a page say what the sentence would, except that they are only a part, or why there are none.
 export function needsHeadline(ctx: Context): boolean {
   const { data, state } = ctx, period = data.periods[state.period]
-  return data.empty || !period?.calls || scopeWords(ctx) !== ''
+  return data.empty || !hasActivity(period) || scopeWords(ctx) !== ''
 }
 
 export function headline(ctx: Context, area: Area): void {

@@ -72,6 +72,7 @@ function runCli(args: string[]): { status: number | null; stdout: string; stderr
 
 type DailyRow = { date: string; cost: number; calls: number }
 type Payload = {
+  overview?: { before: { cost: number; calls: number; inputTokens: number } }
   current: {
     cost: number
     calls: number
@@ -149,6 +150,14 @@ describe('codeburn status --account', () => {
     // Run again after the other account: each answer has its own snapshot.
     const again = payload(['--provider', 'codex', '--account', 'business'])
     expect(again.current).toEqual(business.current)
+  })
+
+  it('keeps the previous period on the selected account when both logins were active', () => {
+    const personal = payload(['--provider', 'codex', '--account', 'personal', '--overview',
+      '--from', dateOf(daysAgoNoon(2)), '--to', dateOf(daysAgoNoon(1))])
+    // The preceding two days contain one personal and one business session.
+    expect(personal.overview!.before.cost).toBeCloseTo(historyCost(unscoped, dateOf(AT.personal)), 6)
+    expect(personal.overview!.before).toMatchObject({ calls: 1, inputTokens: 2_000_000 })
   })
 
   it('answers an id that names no account with an empty payload', () => {

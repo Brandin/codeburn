@@ -1,6 +1,6 @@
 /// One split of the cost as a full table, with the chosen row in detail; or what the agents did.
 
-import { foldRuns, type PeriodView, type SessionView, type SplitRow } from '../data/period.js'
+import { foldRuns, hasActivity, type PeriodView, type SessionView, type SplitRow } from '../data/period.js'
 import { compact, countOrCompact } from '../draw/numbers.js'
 import { bar, chip, figure, FIGURE_HEIGHT, figureWidth, list, panel, type PanelOptions } from '../draw/parts.js'
 import type { Area } from '../draw/screen.js'
@@ -19,7 +19,7 @@ const LOWEST_LIST = 6, MOST_ROWS = 10
 
 export function breakdownPage(ctx: Context, area: Area): void {
   const { screen, state } = ctx, period = shownPeriod(ctx)
-  if (period && !period.calls) {
+  if (period && !hasActivity(period)) {
     const room = panel(screen, { ...area, h: Math.min(5, area.h) }, 'green', { title: 'Nothing used in this time' })
     chip(screen, room.x, room.y + 1, 'Show 7 days', { action: { do: 'period', period: 'week' }, tip: 'Show 7 days' }, { selected: true })
     return

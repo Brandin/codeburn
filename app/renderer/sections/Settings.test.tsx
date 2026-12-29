@@ -815,6 +815,29 @@ describe('Settings', () => {
     expect(mocks.watchLimits).toHaveBeenLastCalledWith(saved !== 'true', ['codex'])
   })
 
+  it.each([true, false])('keeps provider changes from racing a pending history save (success: %s)', async success => {
+    const user = userEvent.setup()
+    localStorage.setItem('codeburn.planHistory', 'true')
+    localStorage.setItem('codeburn.quotaDisabled', '["claude"]')
+    let finish!: () => void
+    mocks.watchLimits.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+      finish = () => success ? resolve() : reject(new Error('save failed'))
+    }))
+    render(<Settings period="month" />)
+    await user.click(screen.getByRole('button', { name: 'Plans' }))
+    const history = await screen.findByRole('switch', { name: 'Plan history' })
+    const codex = await screen.findByRole('switch', { name: 'Codex live quota' })
+    await user.click(history)
+    await user.click(codex)
+    expect(mocks.watchLimits.mock.calls).toEqual([[false, ['claude']]])
+    finish()
+    await waitFor(() => expect(history).toBeEnabled())
+    expect(history).toHaveAttribute('aria-checked', String(!success))
+    expect(localStorage.getItem('codeburn.planHistory')).toBe(String(!success))
+    await user.click(codex)
+    expect(mocks.watchLimits).toHaveBeenLastCalledWith(!success, ['claude', 'codex'])
+  })
+
   it('shows detected subscriptions with an auto-detected tier and a disconnected hint', async () => {
     const user = userEvent.setup()
     render(<Settings period="month" />)

@@ -604,6 +604,9 @@ export type MenubarPayload = {
   }
   history: {
     daily: DailyHistoryEntry[]
+    /// Included Platform invoices. The digest covers only that day's charge
+    /// and usage facts, never a key, account or organization identifier.
+    platformCosts?: Array<[date: string, cost: number, inPeriod: boolean, evidence: string | null]>
     /// Selected-period timeline for the local browser dashboard. Optional for
     /// compatibility with older peers and non-dashboard payload producers.
     timeline?: GranularHistory

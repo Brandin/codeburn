@@ -2,6 +2,7 @@ import { hello, pair, pairRequest, fetchUsage } from './client.js'
 import { loadOrCreateIdentity } from './identity.js'
 import { pairingCode } from './pairing.js'
 import { sanitizeForSharing } from './sanitize.js'
+import { combinedCosts } from './billing.js'
 import type { DiscoveredDevice } from './discovery.js'
 import type { UsageQuery } from './share-server.js'
 import { getSharingDir, loadRemotes, saveRemotes, type RemoteDevice } from './store.js'
@@ -19,10 +20,15 @@ export type { CombinedUsage, DeviceSummary } from '../menubar-json.js'
 // when the peer sends them; older peers only carry cache in the daily history,
 // so we fall back to summing that (scoped by `window` when provided).
 type DevicePayload = {
-  current?: { cost?: number; estimatedCostUSD?: number; calls?: number; sessions?: number; listedSessions?: number; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }
+  current?: {
+    cost?: number; estimatedCostUSD?: number; calls?: number; sessions?: number; listedSessions?: number
+    inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number
+    providerDetails?: Array<Pick<MenubarPayload['current']['providerDetails'][number], 'id' | 'cost' | 'excludedFromTotal'>>
+  }
   history?: {
     daily?: Array<{ date?: string; cost?: number; savingsUSD?: number; calls?: number; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; topModels?: Array<{ name: string; calls: number }> }>
-    timeline?: { points?: Array<{ timestamp: string; cost: number }> }
+    platformCosts?: MenubarPayload['history']['platformCosts']
+    timeline?: { points?: Array<{ timestamp: string; cost: number; platformCost?: number }> }
   }
 }
 
@@ -96,7 +102,7 @@ function summarizeOneDevice(d: DeviceUsage, window?: SummaryWindow): DeviceSumma
 }
 
 export function summarizeDeviceUsage(results: DeviceUsage[], window?: SummaryWindow): CombinedUsage {
-  const perDevice = results.map((d) => summarizeOneDevice(d, window))
+  const perDevice = combinedCosts(results).map(({ device }) => summarizeOneDevice(device, window))
   const combined = perDevice.reduce(
     (a, d) => {
       if (d.error !== undefined) return a

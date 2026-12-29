@@ -1,4 +1,5 @@
 import type { MenubarPayload } from '../menubar-json.js'
+import { validPlatformBill } from './billing.js'
 
 // Strip identifying detail before usage leaves the device. We never share
 // project names, branch names, file paths, or per-session detail (the strongest
@@ -12,8 +13,9 @@ export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
   const timeline = payload.history?.timeline
   // Live sessions name the project and branch in flight, the most identifying
   // block of all. The Claude folder selector holds each folder's name and full
-  // path.
-  const { liveSessions: _liveSessions, claudeConfigs: _claudeConfigs, ...rest } = payload
+  // path. Overview splits and nested device payloads can contain both.
+  const { liveSessions: _liveSessions, claudeConfigs: _claudeConfigs, overview: _overview,
+    combined: _combined, combinedDevices: _devices, ...rest } = payload
   // Per-branch rows are keyed by the raw git branch, which encodes ticket ids,
   // customer names and feature codenames as readily as a project name does, so
   // they leave with the project and session rows rather than travelling verbatim.
@@ -35,6 +37,7 @@ export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
     },
     history: {
       ...payload.history,
+      ...(payload.history?.platformCosts ? { platformCosts: payload.history.platformCosts.filter(validPlatformBill) } : {}),
       ...(timeline ? {
         timeline: {
           ...timeline,

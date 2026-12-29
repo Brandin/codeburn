@@ -539,7 +539,7 @@ function planSummaries(status: StatusJson): JsonPlanSummary[] {
   return status.plan ? [status.plan] : []
 }
 
-function DetectedRow({ quota, enabled, onToggle, onReconnect }: { quota: QuotaProvider; enabled: boolean; onToggle: () => void; onReconnect: () => void }) {
+function DetectedRow({ quota, enabled, onToggle, onReconnect }: { quota: QuotaProvider; enabled: boolean; onToggle?: () => void; onReconnect: () => void }) {
   return <div className="about-row">
     <ProviderLogo provider={quota.provider} />
     <span className="tx">{PROVIDER_NAMES[quota.provider]}</span>
@@ -556,7 +556,7 @@ function DetectedRow({ quota, enabled, onToggle, onReconnect }: { quota: QuotaPr
       : quota.connection !== 'connected' && !quota.primary
       ? <span className="r set-status"><span className="set-dot" />{t('plans.quota.waitingOnCli')}</span>
       : <span className="r set-status"><span className="set-dot ok" />{quota.planLabel ?? t('settings.plans.connected')}</span>}
-    <button type="button" role="switch" aria-checked={enabled} aria-label={t('settings.plans.liveQuotaAriaLabel', { provider: PROVIDER_NAMES[quota.provider] })} className={enabled ? 'switch on' : 'switch'} onClick={onToggle}><span className="switch-knob" /></button>
+    <button type="button" role="switch" aria-checked={enabled} aria-label={t('settings.plans.liveQuotaAriaLabel', { provider: PROVIDER_NAMES[quota.provider] })} className={enabled ? 'switch on' : 'switch'} disabled={!onToggle} onClick={onToggle}><span className="switch-knob" /></button>
   </div>
 }
 
@@ -630,7 +630,8 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
             key={provider}
             quota={row ?? { provider, connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] }}
             enabled={!disabledProviders.includes(provider)}
-            onToggle={() => toggleProvider(provider)}
+            // Both controls write consent and providers together. Wait for consent to settle.
+            onToggle={savingHistory ? undefined : () => toggleProvider(provider)}
             onReconnect={() => setReconnectNonce(value => value + 1)}
           />
         })}

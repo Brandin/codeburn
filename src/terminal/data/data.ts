@@ -13,7 +13,7 @@ import { dayOf, dayPeriod, type PeriodId, type State } from '../state.js'
 import type { ComputerView } from './computer.js'
 import { isRead } from './history.js'
 import { type Insight, insightOf } from './insight.js'
-import { type PeriodView, periodView, type SessionDetailRow, type SessionView, type Tokens, withSessionDetails } from './period.js'
+import { hasActivity, type PeriodView, periodView, type SessionDetailRow, type SessionView, type Tokens, withSessionDetails } from './period.js'
 import type { PlanReading } from './plans.js'
 import { type ReportView, reportView } from './report.js'
 
@@ -134,7 +134,7 @@ function takePeriod(period: PeriodId, data: Data, answer: unknown, now: Date): P
     firstDay: payload.overview!.firstDay ?? data.firstDay,
     readAt: { ...data.readAt, [period]: now },
     // Older days may still have something.
-    empty: payload.overview!.firstDay === null && view.calls === 0 && hydration?.complete !== false && !isPart(data.scope),
+    empty: payload.overview!.firstDay === null && !hasActivity(view) && hydration?.complete !== false && !isPart(data.scope),
     ...(period === 'today' ? { live: payload.liveSessions?.sessions ?? null } : {}),
   }
 }
@@ -215,7 +215,7 @@ export const isExplained = (session: SessionView): boolean => EXPLAINED.has(sess
 /// The first page shows the last 7 days while today is still empty.
 export function shownPeriodId({ state, data }: { state: State; data: Data }): PeriodId {
   const { today, week } = data.periods
-  return state.page === 'overview' && state.period === 'today' && today && !today.calls && week?.calls ? 'week' : state.period
+  return state.page === 'overview' && state.period === 'today' && today && !hasActivity(today) && hasActivity(week) ? 'week' : state.period
 }
 
 /// What is on screen, in the order it is needed. What is only read ahead comes last.

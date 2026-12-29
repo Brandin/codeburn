@@ -28,6 +28,8 @@ export type GranularValue = {
 export type GranularPoint = {
   timestamp: string
   cost: number
+  /// Daily invoices use a synthetic timestamp. Paired charts have no hour for them.
+  platformCost?: number
   tokens: number
   models: GranularValue[]
   sessions: GranularValue[]
@@ -44,6 +46,7 @@ type Totals = { cost: number; tokens: number }
 type RawBucket = {
   timestamp: string
   cost: number
+  platformCost?: number
   tokens: number
   models: Map<string, Totals>
   sessions: Map<string, Totals>
@@ -383,6 +386,7 @@ export function buildGranularHistory(
           const tokens = nonNegative(call.usage.inputTokens) + nonNegative(call.usage.outputTokens)
           const modelKey = call.model || 'unknown'
           bucket.cost += cost
+          if (call.provider === 'openai-platform') bucket.platformCost = (bucket.platformCost ?? 0) + cost
           bucket.tokens += tokens
           add(bucket.models, modelKey, cost, tokens)
           add(modelTotals, modelKey, cost, tokens)
@@ -439,6 +443,7 @@ export function buildGranularHistory(
     points: rawBuckets.map((bucket, i) => ({
       timestamp: bucket.timestamp,
       cost: bucket.cost,
+      ...(bucket.platformCost !== undefined ? { platformCost: bucket.platformCost } : {}),
       tokens: bucket.tokens,
       models: modelProjection.values[i] ?? [],
       sessions: sessionProjection.values[i] ?? [],
