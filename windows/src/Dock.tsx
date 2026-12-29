@@ -1558,12 +1558,12 @@ export function Dock() {
     [detailHoverChanged, railHoverChanged, rowHoverChanged]
   )
   const nativePointer = frame?.nativePointer ?? false
-  // On an end-anchored rail the leading row can change under a stationary cursor.
-  // The native poll only sends a new event if the index itself changes.
-  const hasInstabox = instabox !== null
+  // A returning ring can change the item under a stationary cursor without changing
+  // the index reported by the native poll. Recheck hover when the displayed IDs change.
+  const pointerRows = JSON.stringify(ordered.map((item) => item.id))
   useEffect(() => {
     if (nativePointer) applyPointer(pointerRef.current)
-  }, [nativePointer, hasInstabox, applyPointer])
+  }, [nativePointer, pointerRows, applyPointer])
 
   const domPointer = (patch: Partial<PointerSnapshot>) => {
     if (nativePointer) return
