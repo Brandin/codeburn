@@ -565,7 +565,7 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
       {IS_WINDOWS && (
         <Row
           label={<span className="stg-provider"><ProviderGlyph id="instabox" size={14} /> Instabox credits</span>}
-          hint="Uses your signed-in Instabox CLI. The ring shows the monthly allowance left."
+          hint="Uses your signed-in Instabox CLI. The monthly allowance follows your choice under Quota percentages."
           control={
             <Switch
               ariaLabel="Instabox credits"

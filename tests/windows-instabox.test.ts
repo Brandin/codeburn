@@ -13,7 +13,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen }))
 import { patchTrayFile, readTrayFile, sanitizeDockPatch } from '../app/electron/tray-settings'
 import { loadDockPrefs, parseDockPrefs, subscribeDockPrefs, writeDockPrefs } from '../windows/src/lib/dockPrefs'
 import {
-  allowanceLabel, allowanceLeft, allowanceTone, creditLabel, isStale, watchInstabox,
+  allowanceLabel, creditLabel, instaboxDisplay, isStale, watchInstabox,
   type InstaboxState, type InstaboxUsage,
 } from '../windows/src/lib/instabox'
 
@@ -130,17 +130,71 @@ describe('Instabox credits in the Windows dock', () => {
     for (const [prefs] of publish.mock.calls) expect(prefs.instaboxEnabled).toBe(false)
   })
 
-  it('keeps the credit balance independent from the allowance and missing figures distinct from zero', () => {
+  it('switches the same monthly reading between used by default and remaining, independent of balance and cost', () => {
+    const report = { ...usage, creditsUSD: 0, allowanceUSD: 100, creditRemainingUSD: 68, costUSD: 47.61 }
+    expect(instaboxDisplay(report, parseDockPrefs({}).percentMode)).toMatchObject({
+      figure: '$32', caption: '32% used', ring: { percent: 32, tone: 'normal' },
+      direction: 'used', monthly: '$32.00 of $100.00', balance: '$0.00',
+    })
+    expect(instaboxDisplay(report, parseDockPrefs({ percentMode: 'remaining' }).percentMode)).toMatchObject({
+      figure: '$68', caption: '68% left', ring: { percent: 68, tone: 'normal' },
+      direction: 'left', monthly: '$68.00 of $100.00', balance: '$0.00',
+    })
+  })
+
+  it('fills as allowance is consumed and warns on the amount left in either mode', () => {
     expect(creditLabel(usage.creditsUSD)).toBe('$84.35')
+    for (const [left, used, percent, tone] of [
+      [52, '$0', 0, 'normal'], [40, '$0', 0, 'normal'], [10.01, '$30', 74.975, 'normal'],
+      [10, '$30', 75, 'critical'], [6, '$34', 85, 'critical'], [4, '$36', 90, 'danger'], [0, '$40', 100, 'danger'],
+    ] as const) {
+      const report = { ...usage, creditRemainingUSD: left }
+      const consumed = instaboxDisplay(report, 'used')
+      const remaining = instaboxDisplay(report, 'remaining')
+      expect(consumed.figure).toBe(used)
+      expect(consumed.ring?.percent).toBeCloseTo(percent)
+      expect(remaining.ring?.percent).toBeCloseTo(100 - percent)
+      expect(consumed.ring?.tone).toBe(tone)
+      expect(remaining.ring?.tone).toBe(tone)
+    }
+    expect(instaboxDisplay({ ...usage, creditRemainingUSD: 52 }, 'remaining').monthly).toBe('$40.00 of $40.00')
+  })
+
+  it.each([
+    { allowanceUSD: undefined }, { allowanceUSD: 0 }, { allowanceUSD: -1 }, { allowanceUSD: Infinity },
+    { creditRemainingUSD: undefined }, { creditRemainingUSD: NaN }, { creditRemainingUSD: -1 },
+  ])('labels a separate credit balance without inventing allowance for %o', missing => {
+    const report = { ...usage, ...missing }
+    for (const mode of ['used', 'remaining'] as const) {
+      expect(instaboxDisplay(report, mode)).toMatchObject({ figure: '$84', caption: 'Credits', ring: null })
+      expect(instaboxDisplay({ ...report, creditsUSD: undefined }, mode)).toMatchObject({
+        figure: '--', caption: '', ring: null,
+      })
+    }
+  })
+
+  it('keeps missing readings distinct from zero and preserves small amounts without subtraction noise', () => {
     expect(creditLabel(undefined, true)).toBe('--')
     expect(creditLabel(0, true)).toBe('$0')
     expect(creditLabel(0.001)).toBe('<$0.01')
-    expect(allowanceLeft(usage)).toBe(15)
-    expect(allowanceTone(allowanceLeft(usage)!)).toBe('critical')
-    expect(allowanceTone(allowanceLeft({ ...usage, creditRemainingUSD: 0 })!)).toBe('danger')
     expect(allowanceLabel(0.05)).toBe('<1%')
-    expect(allowanceLeft({ ...usage, allowanceUSD: 0 })).toBeNull()
-    expect(allowanceLeft({ ...usage, creditRemainingUSD: undefined })).toBeNull()
+    expect(instaboxDisplay(null, 'used')).toMatchObject({ figure: '--', caption: '', ring: null })
+    expect(instaboxDisplay({ ...usage, allowanceUSD: 0.1 + 0.2, creditRemainingUSD: 0.3 }, 'used')).toMatchObject({
+      figure: '$0', caption: '0% used', monthly: '$0.00 of $0.30',
+    })
+    expect(instaboxDisplay({ ...usage, allowanceUSD: 29, creditRemainingUSD: 0.29 }, 'remaining').caption).toBe('1% left')
+    expect(instaboxDisplay({ ...usage, allowanceUSD: 2.8, creditRemainingUSD: 0.28 }, 'used').ring?.tone).toBe('danger')
+    const report = { ...usage, allowanceUSD: 100, creditsUSD: undefined }
+    expect(instaboxDisplay({ ...report, creditRemainingUSD: 99.9 }, 'used')).toMatchObject({
+      figure: '$0.1', caption: '<1% used', monthly: '$0.10 of $100.00',
+    })
+    expect(instaboxDisplay({ ...report, creditRemainingUSD: 99.99 }, 'used').monthly).toBe('$0.01 of $100.00')
+    expect(instaboxDisplay({ ...report, creditRemainingUSD: 99.999 }, 'used')).toMatchObject({
+      figure: '<$0.1', caption: '<1% used', monthly: '<$0.01 of $100.00',
+    })
+    expect(instaboxDisplay({ ...report, creditRemainingUSD: 0.004 }, 'remaining')).toMatchObject({
+      figure: '<$0.1', caption: '<1% left', monthly: '<$0.01 of $100.00',
+    })
   })
 
   it('refreshes hourly, coalesces manual requests and distinguishes stale data from sign-out', async () => {

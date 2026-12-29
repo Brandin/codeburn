@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import type { DockPercentMode } from './dockPrefs'
+import type { Severity } from './quota'
 
 const HOUR = 60 * 60 * 1000
 
@@ -75,18 +77,58 @@ export function isStale(state: InstaboxState, now: number): boolean {
     || (through != null && now - through > 2 * HOUR))
 }
 
-export function allowanceLeft(usage: InstaboxUsage | null): number | null {
+function validAmount(value: number | undefined): value is number {
+  return value != null && Number.isFinite(value) && value >= 0
+}
+
+// Correct floating-point noise at cent and percentage boundaries (100 - 99.99,
+// or $0.29 of $29) without rounding away real sub-cent usage.
+function snap(value: number, rounded: number, scale: number): number {
+  return Math.abs(value - rounded) <= Number.EPSILON * scale ? rounded : value
+}
+
+function allowancePercent(amount: number, total: number): number {
+  const percent = 100 * (amount / total)
+  return snap(percent, Math.round(percent), percent)
+}
+
+// The monthly allowance, separate credit balance and metered charges can all differ.
+export function instaboxDisplay(usage: InstaboxUsage | null, mode: DockPercentMode) {
   const total = usage?.allowanceUSD
   const left = usage?.creditRemainingUSD
-  if (total == null || total <= 0 || left == null) return null
-  return Math.min(100, 100 * (left / total))
+  const balance = validAmount(usage?.creditsUSD) ? creditLabel(usage.creditsUSD) : null
+  if (!validAmount(total) || total === 0 || !validAmount(left)) {
+    return {
+      balance,
+      figure: creditLabel(usage?.creditsUSD, true),
+      caption: balance ? 'Credits' : '',
+      ring: null,
+      direction: '',
+      monthly: validAmount(total) && total > 0 ? `-- of ${creditLabel(total)}` : '--',
+    }
+  }
+
+  const remaining = Math.min(left, total)
+  const used = total - remaining
+  const nearestCent = Math.round(used * 100) / 100
+  const amount = mode === 'remaining' ? remaining : Math.min(total, snap(used, nearestCent, total))
+  const direction = mode === 'remaining' ? 'left' : 'used'
+  const percent = allowancePercent(amount, total)
+  return {
+    balance,
+    figure: creditLabel(amount, true),
+    caption: `${allowanceLabel(percent)} ${direction}`,
+    ring: { percent, tone: allowanceTone(allowancePercent(remaining, total)) },
+    direction,
+    monthly: `${creditLabel(amount)} of ${creditLabel(total)}`,
+  }
 }
 
 export function allowanceLabel(percent: number): string {
   return percent > 0 && percent < 1 ? '<1%' : `${Math.round(percent)}%`
 }
 
-export function allowanceTone(percent: number) {
+function allowanceTone(percent: number): Severity {
   return percent <= 10 ? 'danger' : percent <= 25 ? 'critical' : 'normal'
 }
 
@@ -94,7 +136,7 @@ const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSig
 const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 
 export function creditLabel(value: number | undefined, short = false): string {
-  if (value == null) return '--'
+  if (!validAmount(value)) return '--'
   if (value > 0 && value < (short ? 0.1 : 0.01)) return short ? '<$0.1' : '<$0.01'
   if (!short) return dollars.format(value)
   if (value < 1000) return '$' + (value > 0 && value < 10 ? value.toFixed(1) : Math.round(value))
