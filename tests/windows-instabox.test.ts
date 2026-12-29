@@ -173,6 +173,18 @@ describe('Instabox credits in the Windows dock', () => {
     }
   })
 
+  it('keeps a known amount left in the hover card when the total is unavailable', () => {
+    const partial = { ...usage, allowanceUSD: undefined }
+    for (const mode of ['used', 'remaining'] as const) {
+      expect(instaboxDisplay(partial, mode)).toMatchObject({
+        direction: 'left', monthly: '$6.00', ring: null,
+      })
+      expect(instaboxDisplay({ ...partial, creditRemainingUSD: 0 }, mode)).toMatchObject({
+        direction: 'left', monthly: '$0.00', ring: null,
+      })
+    }
+  })
+
   it('keeps missing readings distinct from zero and preserves small amounts without subtraction noise', () => {
     expect(creditLabel(undefined, true)).toBe('--')
     expect(creditLabel(0, true)).toBe('$0')

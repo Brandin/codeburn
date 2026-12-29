@@ -103,8 +103,8 @@ export function instaboxDisplay(usage: InstaboxUsage | null, mode: DockPercentMo
       figure: creditLabel(usage?.creditsUSD, true),
       caption: balance ? 'Credits' : '',
       ring: null,
-      direction: '',
-      monthly: validAmount(total) && total > 0 ? `-- of ${creditLabel(total)}` : '--',
+      direction: validAmount(left) ? 'left' : '',
+      monthly: validAmount(total) && total > 0 ? `-- of ${creditLabel(total)}` : creditLabel(left),
     }
   }
 
