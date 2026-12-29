@@ -89,6 +89,15 @@ describe('sanitizeForSharing', () => {
     expect(JSON.stringify(clean)).not.toContain('secret-project')
   })
 
+  it('only accepts real calendar dates as the sender day and leaves older points undated', () => {
+    const payload = fixture()
+    const timeline = payload.history.timeline!
+    const point = timeline.points[0]!
+    timeline.points = [point, ...['2026-06-01', '2026-02-31', 'private-login'].map(senderDay => ({ ...point, senderDay }))]
+    const clean = sanitizeForSharing(payload)
+    expect(clean.history.timeline!.points.map(p => p.senderDay)).toEqual([undefined, '2026-06-01', undefined, undefined])
+  })
+
   it('drops labels or extra fields in place of anonymous invoice evidence', () => {
     const payload = fixture()
     const invoice = 'a'.repeat(64)

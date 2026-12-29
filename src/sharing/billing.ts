@@ -6,7 +6,7 @@ import type { DeviceUsage } from './host.js'
 
 type Bills = NonNullable<MenubarPayload['history']['platformCosts']>
 export type PlatformDay = { cost: number; estimated: number }
-type SessionDay = { cost: number; estimated: number; hours: Map<number, number> }
+type SessionDay = { cost: number; estimated: number; scale: number }
 type Contribution = { device: DeviceUsage; platformCost: number; platformDays?: Map<string, PlatformDay>; sessionDays?: Map<string, SessionDay> }
 
 // The same lines can arrive in a different order. Ignore floating point
@@ -68,28 +68,33 @@ export function validPlatformBill(bill: Bills[number]): boolean {
     && (bill[3] === null || (typeof bill[3] === 'string' && /^[a-f0-9]{64}$/.test(bill[3])))
 }
 
-export type SharedPoint = Pick<GranularPoint, 'timestamp' | 'cost' | 'platformCost' | 'sessionEstimate'>
+export type SharedPoint = Pick<GranularPoint, 'timestamp' | 'senderDay' | 'cost' | 'platformCost' | 'sessionEstimate'>
 
-function sessionPrices(points: SharedPoint[]) {
+// Price the whole sender day together, even when its hours fall on two
+// different days here. Older peers only supply the instant.
+export function sessionPrice(point: SharedPoint) {
+  const at = new Date(point.timestamp)
+  const senderDay = point.senderDay ?? toDateString(at)
+  const cost = point.cost - (point.platformCost ?? 0)
+  const estimate = point.sessionEstimate ?? 0
+  const estimated = Number.isFinite(estimate) ? Math.max(0, Math.min(cost, estimate)) : 0
+  return { at, senderDay, cost, estimated }
+}
+
+function sessionPricesByDay(points: SharedPoint[]) {
   const days = new Map<string, SessionDay>()
   let live = 0, known = 0, signed = false
   for (const point of points) {
-    const cost = point.cost - (point.platformCost ?? 0)
+    if (point.cost === (point.platformCost ?? 0)) continue
+    const { at, senderDay, cost, estimated } = sessionPrice(point)
     if (cost < 0) signed = true
-    if (!Number.isFinite(cost) || cost <= 0) continue
-    const at = new Date(point.timestamp)
-    if (!Number.isFinite(at.getTime())) continue
-    const date = toDateString(at)
-    const day = days.get(date) ?? { cost: 0, estimated: 0, hours: new Map<number, number>() }
+    if (!Number.isFinite(cost) || cost <= 0 || !Number.isFinite(at.getTime())) continue
+    const day = days.get(senderDay) ?? { cost: 0, estimated: 0, scale: 1 }
     day.cost += cost
     live += cost
-    if (point.sessionEstimate && point.sessionEstimate > 0 && Number.isFinite(point.sessionEstimate)) {
-      const estimate = Math.min(cost, point.sessionEstimate)
-      day.estimated += estimate
-      known += estimate
-      day.hours.set(at.getHours(), (day.hours.get(at.getHours()) ?? 0) + estimate)
-    }
-    days.set(date, day)
+    day.estimated += estimated
+    known += estimated
+    days.set(senderDay, day)
   }
   return { days, live, known, signed }
 }
@@ -112,7 +117,7 @@ function withEstimates(part: Contribution): Contribution {
   const reserved = [...(platformDays?.values() ?? [])].reduce((sum, day) => sum + day.estimated, 0)
   const other = reported - reserved
   if (other <= 0 || (!platformDays && platformCost !== 0)) return part
-  const { days, live, known, signed } = sessionPrices(history?.timeline?.points ?? [])
+  const { days, live, known, signed } = sessionPricesByDay(history?.timeline?.points ?? [])
   const target = current.cost - platformCost
   // Older payloads lack an estimate per hour. Only scale when the positive
   // series is known to exceed the stored amount, never against a signed net.
@@ -142,10 +147,9 @@ function withEstimates(part: Contribution): Contribution {
   let estimated = Math.max(0, other - known)
   for (const [date, day] of days) {
     const cost = stored.get(date)
-    const scale = cost === undefined ? remainingScale : scaleTo(day.cost, cost * dailyScale)
-    day.estimated *= scale
+    day.scale = cost === undefined ? remainingScale : scaleTo(day.cost, cost * dailyScale)
+    day.estimated *= day.scale
     estimated += day.estimated
-    for (const [hour, amount] of day.hours) day.hours.set(hour, amount * scale)
   }
   return result(reserved + Math.min(other, estimated), days)
 }

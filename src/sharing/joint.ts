@@ -2,7 +2,7 @@ import type { DailyHistoryEntry, JointChart } from '../menubar-json.js'
 import { columnsBetween, dayTokens, round, type OverviewBlock, type OverviewCell } from '../overview-block.js'
 import { toDateString } from '../daily-cache.js'
 import type { OtherDay } from '../recap.js'
-import { combinedCosts, type PlatformDay } from './billing.js'
+import { combinedCosts, sessionPrice, type PlatformDay } from './billing.js'
 import type { DeviceUsage } from './host.js'
 
 type Day = OtherDay & { cost: number; tokens: number }
@@ -96,11 +96,13 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
         // Without a split we know the day's spend, but not its distribution.
         const history = device.payload?.history
         const knownHours = from === to && (!platformCost || history?.platformCosts)
-        for (const { timestamp, cost, platformCost: bill } of knownHours ? history?.timeline?.points ?? [] : []) {
-          const at = new Date(timestamp)
-          if (toDateString(at) === to) put(at.getHours(), cost - (bill ?? 0), 0)
+        // Plot each charge and its repriced estimate at the same local hour.
+        for (const point of knownHours ? history?.timeline?.points ?? [] : []) {
+          const { at, senderDay, cost, estimated } = sessionPrice(point)
+          if (toDateString(at) !== to) continue
+          const scale = sessionDays?.get(senderDay)?.scale ?? 0
+          put(at.getHours(), cost, 0, undefined, estimated * scale)
         }
-        for (const [hour, column] of columns) column.estimated = sessionDays?.get(to)?.hours.get(hour) ?? 0
       } else {
         for (const day of days) if (day.date >= from && day.date <= to) {
           put(bucketOf(day.date), day.cost, day.tokens, platformDays?.get(day.date), sessionDays?.get(day.date)?.estimated)

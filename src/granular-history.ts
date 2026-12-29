@@ -1,5 +1,6 @@
 import stripAnsi from 'strip-ansi'
 
+import { toDateString } from './daily-cache.js'
 import { countsAsSession } from './session-output.js'
 import { toolOf } from './tools.js'
 import type { DateRange, ProjectSummary } from './types.js'
@@ -27,6 +28,8 @@ export type GranularValue = {
 
 export type GranularPoint = {
   timestamp: string
+  /// The day used for pricing on the computer that recorded the activity.
+  senderDay?: string
   cost: number
   /// Daily invoices use a synthetic timestamp. Paired charts have no hour for them.
   platformCost?: number
@@ -449,6 +452,7 @@ export function buildGranularHistory(
     sessionSeries: sessionProjection.series,
     points: rawBuckets.map((bucket, i) => ({
       timestamp: bucket.timestamp,
+      ...(bucket.cost > (bucket.platformCost ?? 0) ? { senderDay: toDateString(new Date(bucket.timestamp)) } : {}),
       cost: bucket.cost,
       ...(bucket.platformCost !== undefined ? { platformCost: bucket.platformCost } : {}),
       ...(bucket.sessionEstimate ? { sessionEstimate: bucket.sessionEstimate } : {}),

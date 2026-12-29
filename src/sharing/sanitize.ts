@@ -1,6 +1,12 @@
 import type { MenubarPayload } from '../menubar-json.js'
 import { validPlatformBill } from './billing.js'
 
+function validSenderDay(day: string | undefined): boolean {
+  if (typeof day !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(day)) return false
+  const date = new Date(day)
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(day)
+}
+
 // Strip identifying detail before usage leaves the device. We never share
 // project names, branch names, file paths, or per-session detail (the strongest
 // signal of "what you are working on"). We DO share aggregate numbers plus
@@ -42,7 +48,11 @@ export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
         timeline: {
           ...timeline,
           sessionSeries: [],
-          points: timeline.points.map(point => ({ ...point, sessions: [] })),
+          points: timeline.points.map(point => {
+            const clean = { ...point, sessions: [] }
+            if (!validSenderDay(clean.senderDay)) delete clean.senderDay
+            return clean
+          }),
         },
       } : {}),
     },
