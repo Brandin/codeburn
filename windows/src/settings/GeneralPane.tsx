@@ -10,13 +10,14 @@ import {
   type AppSettings, type DisplayMetric, type MenubarPeriod, type MenubarScope, type ThemeChoice,
 } from '../lib/appSettings'
 import { applyTheme } from '../lib/settings'
-import { TRAY_BADGE_SUPPORTED, homePath } from '../lib/platform'
+import { IS_WINDOWS, TRAY_BADGE_SUPPORTED, homePath } from '../lib/platform'
+import { instaboxMessage } from '../lib/instabox'
 import { dockPeriods, type QuotaState } from '../lib/quota'
 import { windowSecondsForLabel } from '../lib/plan'
 import {
   DEFAULT_DOCK_PREFS, DOCK_CLAUDE_PROFILES, DOCK_DETAIL_THEMES, DOCK_GAUGE_SHAPES, DOCK_RESET_TIME_MIN_PERCENT, DOCK_SCALE_MAX, DOCK_SCALE_MIN, DOCK_SCALE_STEP,
-  DOCK_THEMES, canDeselect, dockProviderAccounts, dockProviderAvailable, dockWindowMode, loadDockPrefs,
-  manageableProviders, onDockPrefsChanged, restingProvider, writeDockPrefs, type DockPrefs, type DockWindowMode,
+  DOCK_THEMES, canDeselect, dockProviderAccounts, dockProviderAvailable, dockWindowMode,
+  manageableProviders, restingProvider, subscribeDockPrefs, writeDockPrefs, type DockPrefs, type DockWindowMode,
 } from '../lib/dockPrefs'
 import {
   addClaudeAccount, cliMessage, loadClaudeAccounts, renameClaudeAccount, subscribeClaudeAccounts, type ClaudeAccount,
@@ -323,15 +324,12 @@ function periodLabel(label: string): string {
 function CapacityDockSection({ quota }: { quota: QuotaState }) {
   const [prefs, setPrefs] = useState<DockPrefs>(DEFAULT_DOCK_PREFS)
 
-  useEffect(() => {
-    void loadDockPrefs().then(setPrefs)
-    return onDockPrefsChanged(setPrefs)
-  }, [])
+  useEffect(() => subscribeDockPrefs(setPrefs), [])
 
   const apply = (patch: Partial<DockPrefs>) => {
     // Optimistic, so a slider stays under the pointer; the event corrects it either way.
     setPrefs(current => ({ ...current, ...patch }))
-    void writeDockPrefs(patch).then(setPrefs)
+    void writeDockPrefs(patch)
   }
 
   const isConnected = (id: string) => !quota.retrying && dockProviderAvailable(quota, id)
@@ -564,7 +562,71 @@ function CapacityDockSection({ quota }: { quota: QuotaState }) {
         })
       )}
       {manageable.includes('claude') && <ClaudeAccountRows />}
+      {IS_WINDOWS && (
+        <Row
+          label={<span className="stg-provider"><ProviderGlyph id="instabox" size={14} /> Instabox credits</span>}
+          hint="Uses your signed-in Instabox CLI. The ring shows the monthly allowance left."
+          control={
+            <Switch
+              ariaLabel="Instabox credits"
+              on={prefs.instaboxEnabled}
+              onToggle={() => apply({ instaboxEnabled: !prefs.instaboxEnabled })}
+            />
+          }
+        />
+      )}
+      {IS_WINDOWS && prefs.instaboxEnabled && (
+        prefs.enabled
+          ? <InstaboxWorkspace selected={prefs.instaboxWorkspace} onChange={instaboxWorkspace => apply({ instaboxWorkspace })} />
+          : <Note>Turn on the Capacity Dock to choose an Instabox workspace.</Note>
+      )}
     </Group>
+  )
+}
+
+function InstaboxWorkspace({ selected, onChange }: { selected: string; onChange: (id: string) => void }) {
+  const [options, setOptions] = useState<Array<{ id: string; label: string }>>([])
+  const [loading, setLoading] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const load = async () => {
+    setLoading(true)
+    setMessage(null)
+    try {
+      const list = await invoke<typeof options>('instabox_workspaces')
+      setOptions(list)
+      if (!list.length) setMessage('No workspaces found.')
+    } catch (error) {
+      setOptions([])
+      setMessage(instaboxMessage(error))
+    } finally {
+      setLoading(false)
+    }
+  }
+  const saved = selected && !options.some(o => o.id === selected)
+    ? [{ id: selected, label: 'Saved workspace' }] : []
+  const unavailable = !loading && options.length > 0 && saved.length > 0
+  return (
+    <Row
+      label="Instabox workspace"
+      hint={message ?? (unavailable ? 'Saved workspace unavailable.' : 'Choose a workspace or use the CLI default.')}
+      control={
+        <>
+          <select
+            className="stg-select stg-instabox-workspace"
+            aria-label="Instabox workspace"
+            value={selected}
+            disabled={loading}
+            onChange={event => { setMessage(null); onChange(event.target.value) }}
+          >
+            <option value="">CLI default</option>
+            {[...saved, ...options].map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <button type="button" className="btn" disabled={loading} onClick={load}>
+            {loading ? 'Loading…' : 'Load workspaces'}
+          </button>
+        </>
+      }
+    />
   )
 }
 

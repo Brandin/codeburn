@@ -259,7 +259,7 @@ pub struct DetailFrame {
 }
 
 /// Everything the page needs to paint: frames are relative to the window's top-left corner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DockFrame {
     #[serde(skip)]
@@ -274,6 +274,8 @@ pub struct DockFrame {
     pub vertical: bool,
     pub docked: bool,
     pub along_pad: i32,
+    /// Scale of the row stack inside the rail. The bubble and the saved size stay unchanged.
+    pub row_scale: f64,
     pub anchor: Anchor,
     pub bubble_side: Edge,
     pub detail: Option<DetailFrame>,
@@ -371,8 +373,12 @@ pub fn layout(area: Rect, placement: &Placement, request: &LayoutRequest, m: &Me
     let rest_start = denormalize(along_norm, along_low, rest_high, rest_fallback);
 
     let anchor = anchor_for(area_along, area_along_len, rest_start, rest_len);
+    // The start can move back as far as the leading inset. Only compress the rows if
+    // that still leaves the far end outside the work area. Size the window the same way
+    // while resting so expanding it never moves the window.
+    let rows_room = (area_along_len - EDGE_INSET - 2 * pad).max(1);
     let rail_along = |rows: u32| -> (i32, i32) {
-        let len = rail_length(m, rows, pad);
+        let len = 2 * pad + rows_extent(m, rows).min(rows_room);
         let high = (area_along + area_along_len - EDGE_INSET - len).max(along_low);
         let start = match anchor {
             Anchor::Start => rest_start,
@@ -431,14 +437,13 @@ pub fn layout(area: Rect, placement: &Placement, request: &LayoutRequest, m: &Me
     }
     let window = window.fit_within(&area);
 
-    let rows_start = match anchor {
-        Anchor::Start => rail_start + pad,
-        Anchor::End => rail_start + rail_len - pad - rows_extent(m, shown_rows),
-    };
+    let rows_start = rail_start + pad;
+    let row_scale = (rail_len - 2 * pad) as f64 / rows_extent(m, shown_rows) as f64;
     let detail = request.detail.map(|d| {
         let w = m.detail_width.min(window.w);
         let h = d.height.clamp(1, m.detail_max_height).min(window.h);
-        let row_mid = rows_start + d.row as i32 * (m.row_height + m.row_spacing) + m.row_height / 2;
+        let mid = d.row as i32 * (m.row_height + m.row_spacing) + m.row_height / 2;
+        let row_mid = rows_start + (mid as f64 * row_scale).round() as i32;
         let desired = match bubble_side {
             Edge::Left => Rect { x: rail.x - DETAIL_GAP - w, y: row_mid - h / 2, w, h },
             Edge::Right => Rect { x: rail.right() + DETAIL_GAP, y: row_mid - h / 2, w, h },
@@ -459,6 +464,7 @@ pub fn layout(area: Rect, placement: &Placement, request: &LayoutRequest, m: &Me
         vertical,
         docked,
         along_pad: pad,
+        row_scale,
         anchor,
         bubble_side,
         detail: detail.map(|(rect, tail)| {
@@ -637,10 +643,8 @@ pub fn read_prefs() -> serde_json::Map<String, serde_json::Value> {
     normalized(read_state())
 }
 
-pub fn patch_prefs(
-    values: serde_json::Map<String, serde_json::Value>,
-) -> Result<serde_json::Map<String, serde_json::Value>> {
-    let state = patch_state(|state| {
+pub fn patch_prefs(values: serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    patch_state(|state| {
         for (key, value) in values {
             if value.is_null() {
                 state.remove(&key);
@@ -649,7 +653,7 @@ pub fn patch_prefs(
             }
         }
     })?;
-    Ok(normalized(state))
+    Ok(())
 }
 
 pub fn is_enabled() -> bool {
@@ -933,7 +937,7 @@ fn relayout(window: &tauri::WebviewWindow) -> Option<DockFrame> {
 }
 
 /// What to do with a layout request the page has just sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum LayoutOutcome {
     /// Lay the window out for the stored request and move it if it changed.
     Relayout,
@@ -1274,6 +1278,8 @@ fn update_pointer(state: &mut DockState, frame: &DockFrame, cursor: (i32, i32), 
         if along < 0 {
             return None;
         }
+        // Map the cursor back into the same unscaled stack that the page draws.
+        let along = (along as f64 / frame.row_scale) as i32;
         let period = frame.row_extent + metrics.row_spacing;
         let slot = along / period;
         (slot < frame.rows as i32 && along - slot * period < frame.row_extent).then_some(slot as u32)
@@ -1790,6 +1796,43 @@ mod tests {
         // A rail taller than the room above it is pushed down rather than off the screen.
         let oversized = layout(area, &Placement::default(), &request(6, true, None), &m);
         assert_eq!(rail_on_screen(&oversized).y, area.y + EDGE_INSET);
+    }
+
+    #[test]
+    fn a_sixth_captioned_row_fits_and_each_bubble_points_to_a_hittable_ring() {
+        let m = Metrics::for_scale(1.0);
+        let area = Rect { x: -672, y: 80, w: 672, h: 672 };
+        for edge in [Edge::Right, Edge::Bottom] {
+            for (offset, anchor) in [(0.0, Anchor::Start), (1.0, Anchor::End)] {
+                let placement = Placement {
+                    attachment: edge, docked: Some(edge), x: Some(offset), y: Some(offset), monitor: None,
+                };
+                let five = LayoutRequest { captioned: true, ..request(5, true, None) };
+                let fits = layout(area, &placement, &five, &m);
+                assert_eq!(if fits.vertical { fits.rail.h } else { fits.rail.w }, 655);
+                let rest = layout(area, &placement, &LayoutRequest {
+                    captioned: true, total_rows: 6, ..INITIAL_REQUEST
+                }, &m);
+                let mut state = DockState { metrics: m, ..DockState::default() };
+                for row in 0..6 {
+                    let detail = Some(DetailRequest { row, height: 200 });
+                    let expanded = LayoutRequest { captioned: true, ..request(6, true, detail) };
+                    let frame = layout(area, &placement, &expanded, &m);
+                    assert_eq!(frame.anchor, anchor);
+                    assert_eq!(frame.window, rest.window);
+                    let rail = rail_on_screen(&frame);
+                    assert!(area.contains(rail.x, rail.y) && area.contains(rail.right() - 1, rail.bottom() - 1));
+                    let card = frame.detail.unwrap();
+                    let cursor = if frame.vertical {
+                        (rail.x + rail.w / 2, frame.window.y + card.y + card.tail)
+                    } else {
+                        (frame.window.x + card.x + card.tail, rail.y + rail.h / 2)
+                    };
+                    assert!(!update_pointer(&mut state, &frame, cursor, false).ignore);
+                    assert_eq!(state.pointer.row, Some(row));
+                }
+            }
+        }
     }
 
     #[test]

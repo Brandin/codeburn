@@ -904,3 +904,35 @@
 .dock-connect.is-quiet {
   background: rgba(255, 255, 255, 0.12);
 }
+
+.dock-instabox-row:focus-visible {
+  outline: 1px solid var(--dock-text);
+  border-radius: var(--dock-ring-gap);
+}
+
+.dock-instabox .dock-glance-plan {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dock-instabox .dock-window-col:first-child { flex-grow: 1.4; }
+.dock-instabox .dock-window-pct { overflow-wrap: anywhere; }
+
+.dock-instabox dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(min-content, 1fr) minmax(0, auto);
+  gap: var(--glance-block-gap);
+  font-size: 11px;
+  line-height: var(--glance-today-line);
+  font-variant-numeric: tabular-nums;
+}
+
+.dock-instabox dt { color: rgba(250, 242, 230, 0.72); }
+.dock-instabox dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+
+.dock-instabox .dock-conn {
+  height: auto;
+  padding-block: var(--glance-pad-top);
+}

@@ -3,6 +3,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { BadgedGlyph } from './providerIcons'
+import { InstaboxGlance } from './components/InstaboxGlance'
+import { allowanceLabel, allowanceLeft, allowanceTone, creditLabel, isStale, watchInstabox, type InstaboxState } from './lib/instabox'
+import { IS_WINDOWS } from './lib/platform'
 import { providerColor } from './components/AgentTabStrip'
 import { accountBadges } from './lib/accounts'
 import { dockPublisher } from './lib/missionControl'
@@ -53,10 +56,9 @@ import {
   keyRing,
   type DockPercentMode,
   type DockWindowMode,
-  loadDockPrefs,
   normalizedPreferred,
-  onDockPrefsChanged,
   showOnRail,
+  subscribeDockPrefs,
   writeDockPrefs,
   type DockPrefs,
 } from './lib/dockPrefs'
@@ -158,6 +160,7 @@ type Provider = {
   platform?: PlatformAccount
 }
 
+type RailItem = Provider | { id: 'instabox'; instabox: InstaboxState }
 type Rect = { x: number; y: number; w: number; h: number }
 type DockFrame = {
   rail: Rect
@@ -165,6 +168,7 @@ type DockFrame = {
   vertical: boolean
   docked: boolean
   alongPad: number
+  rowScale: number
   anchor: 'start' | 'end'
   bubbleSide: Edge
   detail: (Rect & { tail: number }) | null
@@ -401,6 +405,38 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, windowMode
           {provider.caption ?? reset}
         </span>
       ) : null}
+    </button>
+  )
+}
+
+function InstaboxRow({ m, shape, state, showResetLine, style, onEnter, onLeave, onClick }: Pick<
+  RowProps, 'm' | 'shape' | 'showResetLine' | 'style' | 'onEnter' | 'onLeave' | 'onClick'
+> & { state: InstaboxState }) {
+  const percent = allowanceLeft(state.usage)
+  const remaining = percent === null ? '' : `${allowanceLabel(percent)} left`
+  const values: RingValue[] = percent === null ? [] : [{ percent, tone: allowanceTone(percent) }]
+  const stale = isStale(state, Date.now())
+  const balance = state.usage?.creditsUSD
+  const description = [
+    balance == null ? 'Balance unavailable' : `${creditLabel(balance)} credit`,
+    remaining && `Monthly allowance ${remaining}`,
+    stale && 'Last known balance', state.error,
+  ].filter(Boolean).join(', ')
+  return (
+    <button
+      type="button" className="dock-row dock-instabox-row" style={style}
+      onMouseEnter={onEnter} onMouseLeave={onLeave} onClick={onClick}
+      aria-label="Instabox credits" aria-description={description} aria-busy={state.loading}
+    >
+      <span className="dock-gauge" style={{ width: m.ringSize, height: m.ringSize }}>
+        <Ring m={m} shape={shape} size={m.ringSize} values={values} />
+        <span className={`dock-glyph${state.loading ? ' is-loading' : ''}`}>
+          <BadgedGlyph id="instabox" size={m.providerIconSize} />
+        </span>
+        {state.error || stale ? <span className="dock-row-alert" /> : null}
+      </span>
+      <span className={`dock-pct is-${values[0]?.tone ?? 'empty'}`}>{creditLabel(balance, true)}</span>
+      {showResetLine && <span className="dock-row-caption is-tight">{remaining}</span>}
     </button>
   )
 }
@@ -1152,7 +1188,8 @@ export function Dock() {
   const phaseRef = useRef(detailPhase)
   phaseRef.current = detailPhase
   const pointerRef = useRef<PointerSnapshot>(NO_POINTER)
-  const orderedRef = useRef<Provider[]>([])
+  const pointedId = useRef<string | null>(null)
+  const orderedRef = useRef<RailItem[]>([])
   const detailRef = useRef<HTMLDivElement>(null)
   const press = useRef<{ x: number; y: number; dragged: boolean } | null>(null)
   const suppressClick = useRef(false)
@@ -1167,22 +1204,37 @@ export function Dock() {
   useEffect(() => subscribeGlance(setGlance), [])
   useEffect(() => subscribeDailyBudget(setBudget), [])
 
+  const [credits, setCredits] = useState<InstaboxState | null>(null)
+  const workspace = IS_WINDOWS && prefs.enabled && prefs.instaboxEnabled && presence !== 'leaving'
+    ? prefs.instaboxWorkspace : null
+  useEffect(() => {
+    if (workspace === null) {
+      setCredits(null)
+      return
+    }
+    return watchInstabox(workspace, setCredits)
+  }, [workspace])
+  const instabox = credits?.selection === workspace ? credits : null
+
   // The settings window writes these, so the rail follows a switch, a resting provider or a
   // size the moment it is changed rather than at the next refresh.
   useEffect(() => {
-    void loadDockPrefs().then((stored) => {
+    let first = true
+    return subscribeDockPrefs(stored => {
       setPrefs(stored)
-      setLayoutScale(stored.scale)
-      setPrefsLoaded(true)
+      if (first) {
+        first = false
+        setLayoutScale(stored.scale)
+        setPrefsLoaded(true)
+      }
     })
-    return onDockPrefsChanged(setPrefs)
   }, [])
   // A hide whose time has passed comes back on the next quota read, and the
   // file drops it so a later launch does not keep a finished timer.
   useEffect(() => {
     const active = activeHiddenRings(prefs.hiddenRings, Date.now())
     if (active.length === prefs.hiddenRings.length) return
-    void writeDockPrefs({ hiddenRings: active }).then(setPrefs)
+    void writeDockPrefs({ hiddenRings: active })
   }, [prefs.hiddenRings, quota.fetchedAt])
   // The size the rail is drawn at follows the frame rather than the preference: a rail drawn
   // at a size the window it sits in was not laid out for hangs off its own edge for as long
@@ -1221,7 +1273,7 @@ export function Dock() {
       .filter((p) => dockProviderAvailable(quota, p.id) || (p.id === 'claude' && hasClaudeReading))
       .map((p) => p.id)
     const patch = autoSeed(prefs, connected, quota.providers.map((p) => p.id))
-    if (patch) void writeDockPrefs(patch).then(setPrefs)
+    if (patch) void writeDockPrefs(patch)
   }, [prefsLoaded, quota, prefs, hasClaudeReading])
 
   // Providers: the ones the CLI reports signed in, narrowed to the settings window's choice
@@ -1364,11 +1416,15 @@ export function Dock() {
       cadenceSeconds: dockCadenceSeconds(),
     })
   }, [prefsLoaded, quota, railSignature, interaction.pinned, preferred.id])
-  const displayed = selected.length === 0
+  // Append infrastructure only after account selection, hiding and capacity export.
+  const displayed: RailItem[] = selected.length === 0
     ? []
     : presentationExpanded
       ? [preferred, ...selected.filter((p) => p.id !== preferred.id)]
       : [preferred]
+  if (instabox && (presentationExpanded || !selected.length)) {
+    displayed.push({ id: 'instabox', instabox })
+  }
   // Hit testing uses a uniform pitch, even when only one account needs a caption.
   const showResetLine = hasResetLine(prefs, layoutScale)
   const captioned = showResetLine || selected.some((p) => Boolean(p.caption))
@@ -1489,19 +1545,34 @@ export function Dock() {
     (next: PointerSnapshot) => {
       const prev = pointerRef.current
       pointerRef.current = next
-      const rows = orderedRef.current
       if (next.detailHovered !== prev.detailHovered) detailHoverChanged(next.detailHovered)
       if (next.railHovered !== prev.railHovered) railHoverChanged(next.railHovered)
-      if (next.row !== prev.row) {
-        const before = prev.row === null ? null : rows[prev.row]
-        const after = next.row === null ? null : rows[next.row]
-        if (before) rowHoverChanged(before.id, false)
-        if (after) rowHoverChanged(after.id, true)
+      const before = pointedId.current
+      const after = next.row === null ? null : orderedRef.current[next.row]?.id ?? null
+      if (before !== after) {
+        pointedId.current = after
+        if (before) rowHoverChanged(before, false)
+        if (after) rowHoverChanged(after, true)
       }
     },
     [detailHoverChanged, railHoverChanged, rowHoverChanged]
   )
   const nativePointer = frame?.nativePointer ?? false
+  // A returning ring can change the item under a stationary cursor without changing
+  // the index reported by the native poll. Compare the rail before preferred-first sorting.
+  const hasInstabox = instabox !== null
+  useEffect(() => {
+    if (nativePointer) applyPointer(pointerRef.current)
+  }, [nativePointer, railSignature, hasInstabox, anchor, presentationExpanded, applyPointer])
+
+  // A click already opened the chosen card. Only a preference change from elsewhere
+  // should replay the old index when the preferred ring moves.
+  const lastPreferred = useRef(preferred.id)
+  useEffect(() => {
+    if (nativePointer && preferred.id !== lastPreferred.current) applyPointer(pointerRef.current)
+    lastPreferred.current = preferred.id
+  }, [nativePointer, preferred.id, applyPointer])
+
   const domPointer = (patch: Partial<PointerSnapshot>) => {
     if (nativePointer) return
     applyPointer({ ...pointerRef.current, ...patch })
@@ -1593,6 +1664,7 @@ export function Dock() {
         hideDetail(false)
         setInteraction((i) => ({ ...REST, pinned: i.pinned }))
         pointerRef.current = NO_POINTER
+        pointedId.current = null
       }),
     ]
     return () => {
@@ -1606,7 +1678,13 @@ export function Dock() {
         setHideMenu(null)
         return
       }
-      if (event.key === 'Escape' && isExpanded(interactionRef.current)) dismiss()
+      // Enter can open the credits card without a pointer hover or a provider pin.
+      if (event.key === 'Escape' && hoveredRef.current === 'instabox') {
+        if (detailRef.current?.contains(document.activeElement)) {
+          document.querySelector<HTMLButtonElement>('.dock-instabox-row')?.focus()
+        }
+        dismiss()
+      } else if (event.key === 'Escape' && isExpanded(interactionRef.current)) dismiss()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -1652,7 +1730,7 @@ export function Dock() {
     const label = provider.platform ? `${OPENAI_PLATFORM_NAME} ${provider.platform.label}` : provider.name
     const hiddenRings = withHiddenRing(prefs.hiddenRings, { id: provider.id, until, label })
     setPrefs((current) => ({ ...current, hiddenRings }))
-    void writeDockPrefs({ hiddenRings }).then(setPrefs)
+    void writeDockPrefs({ hiddenRings })
     setHideMenu(null)
   }
 
@@ -1665,8 +1743,9 @@ export function Dock() {
     const pinAccount = (provider.baseId === 'grok' || provider.baseId === OPENAI_PLATFORM_ID)
       && (prefs.preferred === null || prefs.preferred === provider.baseId)
     if (switching || pinAccount) {
+      lastPreferred.current = provider.id
       setPrefs((current) => ({ ...current, preferred: provider.id, manualSelection: true }))
-      void writeDockPrefs({ preferred: provider.id, manualSelection: true }).then(setPrefs)
+      void writeDockPrefs({ preferred: provider.id, manualSelection: true })
     }
     if (switching) {
       track('dock_provider_switch', { provider: rowBase(provider) })
@@ -1685,10 +1764,10 @@ export function Dock() {
     }
     const el = detailRef.current
     if (el) setDetailHeight(Math.ceil(el.offsetHeight))
-  }, [hovered, quota, claudeAccounts, glance, budget, m, prefs.percentMode])
+  }, [hovered, quota, claudeAccounts, glance, budget, m, prefs.percentMode, instabox])
 
   const rows = ordered.length
-  const totalRows = Math.max(selected.length, 1)
+  const totalRows = Math.max(selected.length + (instabox ? 1 : 0), 1)
   const detailRow = hovered ? ordered.findIndex((p) => p.id === hovered) : -1
   const detailRequest = hovered && detailHeight > 0 && detailRow >= 0 ? { row: detailRow, height: detailHeight } : null
   // The window is sized from the last request Rust accepted. A later show() used to replace
@@ -1751,7 +1830,8 @@ export function Dock() {
   // The shape grows by the same caption allowance the rows and Rust's layout already carry.
   const rowM = captioned ? { ...m, rowHeight: rowExtent } : m
   const restLength = railLength(rowM, 1, attachment)
-  const targetLength = railLength(rowM, rows, attachment)
+  const rowScale = frame?.rowScale ?? 1
+  const targetLength = 2 * pad + (railLength(rowM, rows, attachment) - 2 * pad) * rowScale
   const bodyLength = Math.round(restLength + (targetLength - restLength) * progress)
   const railRect = frame?.rail ?? { x: 0, y: 0, w: cross, h: restLength }
   // The frame's rail is the target; the visual rail grows from the anchored end toward it.
@@ -1800,6 +1880,15 @@ export function Dock() {
         left: anchor === 'end' ? 'auto' : pad,
         right: anchor === 'end' ? pad : 'auto',
       }
+  if (rowScale < 1) {
+    // Keep circles round, including on horizontal rails where flex could shrink the
+    // buttons before the transform. Rust uses the same scale for hover and hit tests.
+    if (!vertical) rowsStyle.width = 'max-content'
+    rowsStyle.transformOrigin = vertical
+      ? (anchor === 'end' ? 'center bottom' : 'center top')
+      : (anchor === 'end' ? 'right center' : 'left center')
+    rowsStyle.transform = `scale(${1 + (rowScale - 1) * progress})`
+  }
 
   return (
     <div
@@ -1866,27 +1955,33 @@ export function Dock() {
         </svg>
         <div className="dock-rows" style={rowsStyle}>
           {ordered.map((provider, index) => {
-            const isPreferred = provider.id === preferred.id
+            const isPreferred = 'instabox' in provider ? selected.length === 0 : provider.id === preferred.id
             const reveal = isPreferred ? 0 : m.rowReveal * (1 - progress)
+            const rowProps = {
+              m,
+              shape: prefs.gaugeShape,
+              showResetLine,
+              style: {
+                width: vertical ? cross - m.railCrossPad * 2 : rowExtent,
+                height: rowExtent,
+                opacity: isPreferred ? 1 : progress,
+                transform: vertical ? `translateY(${reveal}px)` : `translateX(${reveal}px)`,
+              },
+              onEnter: () => domPointer({ row: index }),
+              onLeave: () => domPointer({ row: null }),
+            }
+            if ('instabox' in provider) {
+              return <InstaboxRow key={provider.id} {...rowProps} state={provider.instabox} onClick={() => showDetail(provider.id)} />
+            }
             return (
               <Row
                 key={provider.id}
-                m={m}
-                shape={prefs.gaugeShape}
+                {...rowProps}
                 provider={provider}
                 fetchedAt={quota.fetchedAt}
                 loading={loading}
-                showResetLine={showResetLine}
                 windowMode={dockWindowMode(prefs, rowBase(provider))}
                 percentMode={prefs.percentMode}
-                style={{
-                  width: vertical ? cross - m.railCrossPad * 2 : rowExtent,
-                  height: rowExtent,
-                  opacity: isPreferred ? 1 : progress,
-                  transform: vertical ? `translateY(${reveal}px)` : `translateX(${reveal}px)`,
-                }}
-                onEnter={() => domPointer({ row: index })}
-                onLeave={() => domPointer({ row: null })}
                 onClick={() => onRowClick(provider)}
                 onContextMenu={(event) => {
                   event.preventDefault()
@@ -1932,17 +2027,21 @@ export function Dock() {
               />
             </svg>
           ) : null}
-          <Detail
-            m={m}
-            provider={hoveredProvider}
-            quota={quota}
-            percentMode={prefs.percentMode}
-            accounts={hoveredProvider.id === 'claude' ? combinedClaude : []}
-            glance={glance}
-            budget={budget}
-            loading={loading}
-            fetchedAt={quota.fetchedAt}
-          />
+          {'instabox' in hoveredProvider ? (
+            <InstaboxGlance state={hoveredProvider.instabox} glyphSize={m.detailGlyphSize} />
+          ) : (
+            <Detail
+              m={m}
+              provider={hoveredProvider}
+              quota={quota}
+              percentMode={prefs.percentMode}
+              accounts={hoveredProvider.id === 'claude' ? combinedClaude : []}
+              glance={glance}
+              budget={budget}
+              loading={loading}
+              fetchedAt={quota.fetchedAt}
+            />
+          )}
         </div>
       ) : null}
     </div>
