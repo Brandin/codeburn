@@ -234,6 +234,65 @@ describe('the chart of all computers', () => {
     expect(jointChart([here(0), peer], block).estimated).toEqual([[8, 1]])
   })
 
+  it('reprices the timed portion of an older peer estimate once, reserving any daily estimate', () => {
+    const date = '2026-12-21'
+    const block = blockOf({ bucket: 'hour', buckets: hours, firstDay: date, from: date, to: date, cells: [] })
+    const peer = other(2, [day(date, 2)])
+    // The bill has a $10 estimate and an $11 credit. Only $3 of the $6
+    // live sessions is estimated. The stored day values the sessions at $3.
+    peer.payload!.history!.platformCosts = [[date, -1, true, null, 10]]
+    peer.payload!.current!.estimatedCostUSD = 13
+    peer.payload!.history!.timeline = { points: [4, 2].map((cost, i) => ({ timestamp: new Date(2026, 11, 21, 8 + i).toISOString(), cost })) }
+    const devices = [here(0), peer]
+    const chart = jointChart(devices, block)
+    expect(chart.split.cells).toEqual([[8, 1, 2, 0], [9, 1, 1, 0]])
+    expect(chart.unplaced?.cost).toBe(-1)
+    expect.soft(chart.estimated).toEqual([[8, 1], [9, 0.5]])
+    expect.soft(chart.split.rows[1]!.estimated).toBe(11.5)
+    expect.soft(summarizeDeviceUsage(devices).perDevice[1]!.estimatedCostUSD).toBe(11.5)
+    expect.soft(jointChart(devices, week([])).estimated).toEqual([[2, 11.5]])
+    expect(peer.payload!.current!.estimatedCostUSD).toBe(13)
+  })
+
+  it('uses the estimated hours of each day without shifting estimates onto other activity', () => {
+    const a = '2026-12-19', b = '2026-12-20'
+    const peer = other(8, [day(a, 1), day(b, 7)])
+    peer.payload!.history!.platformCosts = [[a, -2, true, null]]
+    peer.payload!.current!.estimatedCostUSD = 7
+    const points = [
+      { timestamp: new Date(2026, 11, 19, 8).toISOString(), cost: 4, sessionEstimate: 4 },
+      { timestamp: new Date(2026, 11, 19, 9).toISOString(), cost: 2 },
+      { timestamp: new Date(2026, 11, 20, 9).toISOString(), cost: 7, sessionEstimate: 3 },
+    ]
+    peer.payload!.history!.timeline = { points }
+    const devices = [here(0), peer]
+    expect.soft(jointChart(devices, week([])).estimated).toEqual([[0, 2], [1, 3]])
+    expect.soft(summarizeDeviceUsage(devices).perDevice[1]!.estimatedCostUSD).toBe(5)
+    peer.payload!.history!.daily = [day(a, 1)]
+    const partial = jointChart(devices, week([]))
+    expect(partial.unplaced?.cost).toBe(7)
+    expect.soft(partial.estimated).toEqual([[0, 2]])
+    expect.soft(partial.split.rows[1]!.estimated).toBe(5)
+    peer.payload!.current = { cost: 1, estimatedCostUSD: 4 }
+    peer.payload!.history!.timeline = { points: points.slice(0, 2) }
+    const block = blockOf({ bucket: 'hour', buckets: hours, firstDay: a, from: a, to: a, cells: [] })
+    expect(jointChart(devices, block).estimated).toEqual([[8, 2]])
+  })
+
+  it('respects a lower period total even if both the timeline and daily amount are stale', () => {
+    const date = '2026-12-21'
+    const peer = other(3, [day(date, 6)])
+    peer.payload!.current!.estimatedCostUSD = 4
+    const points = [0, 15].map(minute => ({ timestamp: new Date(2026, 11, 21, 8, minute).toISOString(), cost: 3, sessionEstimate: 2 }))
+    peer.payload!.history!.timeline = { points }
+    const block = blockOf({ bucket: 'hour', buckets: hours, firstDay: date, from: date, to: date, cells: [] })
+    const chart = jointChart([peer], block)
+    expect(chart.split.cells).toEqual([[8, 0, 3, 0]])
+    expect.soft(chart.estimated).toEqual([[8, 2]])
+    expect.soft(chart.split.rows[0]!.estimated).toBe(2)
+    expect(jointChart([peer], week([])).estimated).toEqual([[2, 2]])
+  })
+
   it('takes nothing for granted that another version sends', () => {
     const odd = [null, { date: '2026-04', cost: 1, calls: 1 }, { date: '2026-11-99', cost: 1, calls: 1 }, { cost: 1, calls: 1 }, { date: '2026-12-20', cost: 1, calls: 2, topModels: null }, { date: '2026-12-21', calls: 3, topModels: [null, { calls: 1 }, { name: 'Opus 5.5', calls: 2 }, { name: 'Haiku 5.5', calls: 0 }] }]
     expect(daysOf(other(1, odd as unknown as ReturnType<typeof day>[]))).toEqual([

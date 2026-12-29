@@ -62,17 +62,17 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
   const cells: OverviewCell[] = [], guesses = new Map<number, number>()
   const guess = (at: number, cost: number) => { if (cost > 0) guesses.set(at, (guesses.get(at) ?? 0) + cost) }
   const unplaced = { cost: 0, tokens: 0 }
-  const rows = here.map(({ device, days, platformCost, platformDays }, row) => {
+  const rows = here.map(({ device, days, platformCost, platformDays, sessionDays }, row) => {
     const columns = new Map<number, { cost: number; tokens: number; estimated: number; otherSpend: number }>()
     // A credit may be in the period but outside the peer's daily history.
     const bills = [...(platformDays?.values() ?? [])]
     let hasCredit = !isHours && bills.some(day => day.cost < 0)
-    const put = (at: number, cost: number, tokens: number, bill?: PlatformDay) => {
+    const put = (at: number, cost: number, tokens: number, bill?: PlatformDay, sessionEstimate = 0) => {
       if (cost < 0) hasCredit = true
       const column = columns.get(at) ?? { cost: 0, tokens: 0, estimated: 0, otherSpend: 0 }
       column.cost += cost
       column.tokens += tokens
-      column.estimated += bill?.estimated ?? 0
+      column.estimated += (bill?.estimated ?? 0) + sessionEstimate
       column.otherSpend += Math.max(0, cost - (bill?.cost ?? 0))
       columns.set(at, column)
     }
@@ -100,8 +100,11 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
           const at = new Date(timestamp)
           if (toDateString(at) === to) put(at.getHours(), cost - (bill ?? 0), 0)
         }
+        for (const [hour, column] of columns) column.estimated = sessionDays?.get(to)?.hours.get(hour) ?? 0
       } else {
-        for (const day of days) if (day.date >= from && day.date <= to) put(bucketOf(day.date), day.cost, day.tokens, platformDays?.get(day.date))
+        for (const day of days) if (day.date >= from && day.date <= to) {
+          put(bucketOf(day.date), day.cost, day.tokens, platformDays?.get(day.date), sessionDays?.get(day.date)?.estimated)
+        }
       }
       const placed = { cost: 0, tokens: 0, estimated: 0, otherSpend: 0 }
       for (const column of columns.values()) {
@@ -117,13 +120,19 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
       unplaced.cost += bill
       if (hasCredit || target < 0) unplaced.cost += target - placed.cost
       // Only a positive series can safely be scaled down after repricing.
-      else if (placed.cost > target) for (const column of columns.values()) column.cost *= target / placed.cost
-      else unplaced.cost += missing(target, placed.cost)
+      else if (placed.cost > target) {
+        const scale = target / placed.cost
+        for (const column of columns.values()) {
+          column.cost *= scale
+          column.otherSpend *= scale
+        }
+        placed.otherSpend *= scale
+      } else unplaced.cost += missing(target, placed.cost)
       if (!isHours) unplaced.tokens += missing(dayTokens(device.payload?.current ?? {}), placed.tokens)
       if (estimated !== undefined && estimated > 0 && Number.isFinite(estimated)) {
-        // Reserve every daily estimate, including bills outside the sent
-        // history. Only the rest can belong to a timed session or another tool.
-        const reserved = Math.min(estimated, bills.reduce((sum, day) => sum + day.estimated, 0))
+        // Only older peers need proportional allocation. Keep all known
+        // estimates on their own days, including those outside the chart.
+        const reserved = sessionDays ? estimated : Math.min(estimated, bills.reduce((sum, day) => sum + day.estimated, 0))
         // Credits cannot shrink the denominator. Missing spend gets its own
         // share of the estimate, which stays off the plotted columns.
         const basis = Math.max(placed.otherSpend, platformDays ? cost - platformCost : cost)

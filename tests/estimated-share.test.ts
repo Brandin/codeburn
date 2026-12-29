@@ -4,6 +4,7 @@ import { join } from 'path'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { buildMenubarPayload } from '../src/menubar-json.js'
+import { buildGranularHistory } from '../src/granular-history.js'
 import { aggregateModels } from '../src/models-report.js'
 import { calculateCost, loadPricing } from '../src/models.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
@@ -52,6 +53,9 @@ describe('estimated share of a call with estimated output only', () => {
     expect(output).toBeCloseTo(0.1)
 
     const projects = await parseAllSessions(RANGE, 'claude')
+    const point = buildGranularHistory(projects, RANGE).points.find(p => p.cost > 0)
+    expect(point?.sessionEstimate).toBeCloseTo(output)
+    expect(point?.cost).toBeCloseTo(input + output)
 
     const [row] = await aggregateModels(projects)
     expect(row!.costUSD).toBeCloseTo(1.1)

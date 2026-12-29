@@ -162,7 +162,7 @@ function splitRows(block: OverviewBlock, split: OverviewSplit, isUnpriced: (row:
     project: row.project ?? null,
     cost: row.cost === 0 && isUnpriced(row) ? null : row.cost,
     tokens: measured(row.name !== null && kinds?.has(row.name) ? counted(kinds.get(row.name)!) : sumOnly(row.tokens), row.cost),
-    estimated: isEstimatedCost(row.cost, row.estimated),
+    estimated: isEstimatedCost(Math.abs(row.cost), row.estimated),
     change: change(row),
     isNew: row.isNew === true,
     trend: trends.get(i) ?? null,
@@ -320,14 +320,17 @@ export function periodView(id: PeriodId, payload: MenubarPayload): PeriodView | 
   }
   const reworked = current.topReworkedFiles?.[0], sessionList = sessionViews(block, unpriced)
   const rows = (split: SplitId): SplitRow[] => splitRows(block, block.splits[split], split === 'model' ? row => row.name !== null && unpriced.has(row.name) : () => missingPrice.length > 0, split === 'model' ? kinds : undefined), model = rows('model')
+  // The Monday of a partial week can precede the selection. Long charts
+  // may instead start later, at the first week or day on record.
+  const first = block.buckets[0]
   return withMarks({
     id,
     unit: block.bucket,
-    from: typeof block.buckets[0] === 'string' ? block.buckets[0] : block.total.from,
+    from: typeof first === 'string' && (block.bucket === 'day' || first > block.total.from) ? first : block.total.from,
     to: block.total.to,
     cost: hasCost(block.total.cost) ? block.total.cost : 0,
     atLeast: missingPrice.length > 0 || partial,
-    estimated: isEstimatedCost(block.total.cost, current.estimatedCostUSD),
+    estimated: isEstimatedCost(Math.abs(block.total.cost), block.total.estimated ?? current.estimatedCostUSD),
     calls: block.total.calls,
     // The total counts every helper a session started as one more. Expired sessions are only in the total.
     sessions: Math.max(block.sessions.count, current.sessions - block.sessions.helpers),

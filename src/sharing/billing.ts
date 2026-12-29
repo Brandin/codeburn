@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto'
-import { platformShareCosts, platformShares, type AccountDaySlice, type DailyEntry } from '../daily-cache.js'
+import { platformShareCosts, platformShares, toDateString, type AccountDaySlice, type DailyEntry } from '../daily-cache.js'
+import type { GranularPoint } from '../granular-history.js'
 import type { MenubarPayload } from '../menubar-json.js'
 import type { DeviceUsage } from './host.js'
 
 type Bills = NonNullable<MenubarPayload['history']['platformCosts']>
 export type PlatformDay = { cost: number; estimated: number }
-type Contribution = { device: DeviceUsage; platformCost: number; platformDays?: Map<string, PlatformDay> }
+type SessionDay = { cost: number; estimated: number; hours: Map<number, number> }
+type Contribution = { device: DeviceUsage; platformCost: number; platformDays?: Map<string, PlatformDay>; sessionDays?: Map<string, SessionDay> }
 
 // The same lines can arrive in a different order. Ignore floating point
 // addition noise while keeping much more precision than the displayed cents.
@@ -64,6 +66,88 @@ export function validPlatformBill(bill: Bills[number]): boolean {
     && typeof bill[0] === 'string' && /^\d{4}-\d\d-\d\d$/.test(bill[0]) && Number.isFinite(Date.parse(bill[0]))
     && Number.isFinite(bill[1]) && typeof bill[2] === 'boolean'
     && (bill[3] === null || (typeof bill[3] === 'string' && /^[a-f0-9]{64}$/.test(bill[3])))
+}
+
+export type SharedPoint = Pick<GranularPoint, 'timestamp' | 'cost' | 'platformCost' | 'sessionEstimate'>
+
+function sessionPrices(points: SharedPoint[]) {
+  const days = new Map<string, SessionDay>()
+  let live = 0, known = 0, signed = false
+  for (const point of points) {
+    const cost = point.cost - (point.platformCost ?? 0)
+    if (cost < 0) signed = true
+    if (!Number.isFinite(cost) || cost <= 0) continue
+    const at = new Date(point.timestamp)
+    if (!Number.isFinite(at.getTime())) continue
+    const date = toDateString(at)
+    const day = days.get(date) ?? { cost: 0, estimated: 0, hours: new Map<number, number>() }
+    day.cost += cost
+    live += cost
+    if (point.sessionEstimate && point.sessionEstimate > 0 && Number.isFinite(point.sessionEstimate)) {
+      const estimate = Math.min(cost, point.sessionEstimate)
+      day.estimated += estimate
+      known += estimate
+      day.hours.set(at.getHours(), (day.hours.get(at.getHours()) ?? 0) + estimate)
+    }
+    days.set(date, day)
+  }
+  return { days, live, known, signed }
+}
+
+// The session timeline is priced live. The daily history and period total
+// can still hold an earlier price for those same calls. Reconcile once, by
+// day, so a chart and the summary beside it use the same estimate.
+function withEstimates(part: Contribution): Contribution {
+  const { device, platformCost, platformDays } = part
+  const { current, history, overview } = device.payload ?? {}
+  if (!current || device.error !== undefined) return part
+  const result = (estimated: number, sessionDays?: Map<string, SessionDay>): Contribution => ({
+    ...part, sessionDays,
+    device: { ...device, payload: { ...device.payload, current: { ...current, estimatedCostUSD: dollars(estimated) } } },
+  })
+  if (device.local && overview?.total.estimated !== undefined) return result(overview.total.estimated)
+  const reported = current.estimatedCostUSD
+  if (!reported || current.cost === undefined) return part
+  if (!Number.isFinite(reported) || reported < 0) return result(0)
+  const reserved = [...(platformDays?.values() ?? [])].reduce((sum, day) => sum + day.estimated, 0)
+  const other = reported - reserved
+  if (other <= 0 || (!platformDays && platformCost !== 0)) return part
+  const { days, live, known, signed } = sessionPrices(history?.timeline?.points ?? [])
+  const target = current.cost - platformCost
+  // Older payloads lack an estimate per hour. Only scale when the positive
+  // series is known to exceed the stored amount, never against a signed net.
+  if (!known) {
+    if (signed || target < 0) return part
+    if (!platformDays && (!live || history?.daily?.some(day => (day?.cost ?? 0) < 0))) return part
+    const basis = Math.max(live, other)
+    return basis > target ? result(reserved + other * target / basis) : part
+  }
+
+  const stored = new Map<string, number>()
+  for (const day of history?.daily ?? []) {
+    if (!day?.date || day.cost === undefined || !Number.isFinite(day.cost) || !days.has(day.date)) continue
+    stored.set(day.date, day.cost - (platformDays?.get(day.date)?.cost ?? 0))
+  }
+  // A truncated history may have no day for some of the timeline. Only
+  // the remainder of the period can belong to those points.
+  let represented = 0, missing = 0
+  for (const [date, day] of days) {
+    const cost = stored.get(date)
+    if (cost === undefined) missing += day.cost
+    else represented += cost
+  }
+  const scaleTo = (cost: number, limit: number) => !signed && limit >= 0 && cost > limit ? limit / cost : 1
+  const dailyScale = scaleTo(represented, target)
+  const remainingScale = target < 0 ? 1 : scaleTo(missing, Math.max(0, target - represented))
+  let estimated = Math.max(0, other - known)
+  for (const [date, day] of days) {
+    const cost = stored.get(date)
+    const scale = cost === undefined ? remainingScale : scaleTo(day.cost, cost * dailyScale)
+    day.estimated *= scale
+    estimated += day.estimated
+    for (const [hour, amount] of day.hours) day.hours.set(hour, amount * scale)
+  }
+  return result(reserved + Math.min(other, estimated), days)
 }
 
 // Prefer local, then configured peer order, only for matching invoices.
@@ -137,5 +221,5 @@ export function combinedCosts(devices: DeviceUsage[]): Contribution[] {
     }
     contributions[index] = { device: { ...device, payload }, platformCost, platformDays }
   }
-  return contributions
+  return contributions.map(withEstimates)
 }

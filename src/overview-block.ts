@@ -1,5 +1,5 @@
 import { parseDateRangeFlags, shiftDay } from './cli-date.js'
-import { CARRIED_MODEL_NAME, platformPeriodPrices, toDateString, type DailyEntry, type ProjectDayStats } from './daily-cache.js'
+import { CARRIED_MODEL_NAME, platformShareCosts, platformShares, toDateString, type DailyEntry, type ProjectDayStats } from './daily-cache.js'
 import { aggregateProjectsIntoDays } from './day-aggregator.js'
 import { isBehavioralTurn } from './behavioral-weight.js'
 import { hasCost } from './format.js'
@@ -50,7 +50,7 @@ export type OverviewRow = OverviewAmount & {
   before?: OverviewAmount
   /// Only when the period is held against its own first half.
   recent?: OverviewAmount
-  /// The part of `cost` that is an estimate, as far as its sessions still exist.
+  /// Estimated charges before credits.
   estimated?: number
   /// Used for the first time ever in the days that are compared. Never set for a branch: nobody keeps those.
   isNew?: true
@@ -69,6 +69,8 @@ export type OverviewTotals = {
   /// The hour and minute the last day was read to, when it is held against a day that is still running.
   until?: string
   cost: number
+  /// Includes estimates without an hour, at the prices of the stored days.
+  estimated?: number
   tokens: number
   calls: number
   sessions?: number
@@ -365,7 +367,7 @@ export class Split {
       return { ...(before ? { before } : {}), ...(recent ? { recent } : {}) }
     }
     return {
-      rows: rows.map(row => ({ name: row.name, ...(row.key !== undefined && row.key !== row.name ? { key: row.key } : {}), ...(row.project ? { project: row.project } : {}), ...(row.folders ? { folders: [...row.folders].slice(0, MAX_FOLDERS) } : {}), ...amount(row, tokens), ...sides([row]), ...(row.estimated ? { estimated: round(Math.min(row.cost, row.estimated)) } : {}), ...(row.isNew ? { isNew: true } : {}), ...more?.(row) })),
+      rows: rows.map(row => ({ name: row.name, ...(row.key !== undefined && row.key !== row.name ? { key: row.key } : {}), ...(row.project ? { project: row.project } : {}), ...(row.folders ? { folders: [...row.folders].slice(0, MAX_FOLDERS) } : {}), ...amount(row, tokens), ...sides([row]), ...(row.estimated ? { estimated: round(row.estimated) } : {}), ...(row.isNew ? { isNew: true } : {}), ...more?.(row) })),
       ...(rest.length ? { others: { count: rest.length, ...amount({ cost: rest.reduce((a, r) => a + r.cost, 0), tokens: rest.reduce((a, r) => a + r.tokens, 0) }, tokens), ...sides(rest) } } : {}),
       cells: [...cells.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([bucket, index, cost, count]) => [bucket, index, round(cost), Math.round(count)]),
     }
@@ -435,7 +437,61 @@ function splitUp(period: OverviewPeriod, calls: Call[], liveDays: DailyEntry[], 
   return splits
 }
 
-function monthsOf(period: OverviewPeriod, calls: Call[], excludedTools: readonly string[]): NonNullable<OverviewBlock['months']> {
+type Estimate = Pick<Call, 'day' | 'tool' | 'estimated' | 'hour'>
+
+// Use the same estimate inputs for the chart, monthly totals and split rows.
+// The daily cache can settle or retain Platform prices that the live scan missed.
+function markEstimates(input: OverviewInput, calls: Call[], splits: Splits): Estimate[] {
+  const { period } = input
+  const estimates: Estimate[] = [], priced = new Set<string>()
+  const credits = new Map<Row, number>()
+  const mark = (ids: Partial<Record<SplitName, string>>, cost: number, estimated: number) => {
+    for (const name of EVERY) {
+      const id = ids[name], row = id === undefined ? undefined : splits[name].rows.get(id)
+      if (!row) continue
+      if (cost < 0) credits.set(row, (credits.get(row) ?? 0) - cost)
+      if (estimated > 0) row.estimated = (row.estimated ?? 0) + estimated
+    }
+  }
+  if (!input.excludedTools.includes('openai-platform')) for (const day of period.days) {
+    const slice = day.providers['openai-platform']
+    if (!slice) continue
+    for (const share of platformShares(slice).values()) {
+      const prices = platformShareCosts(share)
+      if (!prices.length) continue
+      priced.add(day.date)
+      // Each Platform account normally owns one project and kind of work.
+      // Older caches may lack that attribution.
+      const projects = Object.entries(share.projects ?? {}), kinds = Object.keys(share.categories ?? {})
+      const ids: Partial<Record<SplitName, string>> = { tool: 'openai-platform' }
+      if (projects.length === 1) {
+        const [key, stats] = projects[0]!, project = period.dayProject(key, stats)
+        ids.project = project?.key ?? ''
+        if (period.dayFolder) ids.folder = folderOf(project, period.dayFolder(key, stats))
+      }
+      if (kinds.length === 1) ids.work = kinds[0]!
+      for (const price of prices) {
+        const estimated = price.estimated ? Math.max(0, price.cost) : 0
+        if (estimated) estimates.push({ day: day.date, tool: 'openai-platform', hour: null, estimated })
+        if (estimated || price.cost < 0) mark({ ...ids, model: modelRowKey(price.row) }, price.cost, estimated)
+      }
+    }
+  }
+  for (const call of calls) {
+    if (call.tool === 'openai-platform' && priced.has(call.day)) continue
+    const estimated = Math.max(0, Math.min(call.cost, call.estimated))
+    if (estimated) estimates.push({ day: call.day, tool: call.tool, hour: call.hour, estimated })
+    if (estimated || call.cost < 0) mark(idsOf(call), call.cost, estimated)
+  }
+  // A repriced session can exceed its stored row. Cap it against positive
+  // spend, since a refund is independent of the estimate.
+  for (const name of EVERY) for (const row of splits[name].rows.values()) {
+    if (row.estimated) row.estimated = Math.min(row.estimated, Math.max(0, row.cost + (credits.get(row) ?? 0)))
+  }
+  return estimates
+}
+
+function monthsOf(period: OverviewPeriod, estimates: Estimate[], excludedTools: readonly string[]): NonNullable<OverviewBlock['months']> {
   const months = new Map<string, [string, string, number, number]>()
   for (const day of period.days) for (const [id, slice] of Object.entries(day.providers)) {
     const tool = toolOf(id)
@@ -444,9 +500,9 @@ function monthsOf(period: OverviewPeriod, calls: Call[], excludedTools: readonly
     if (held) held[2] += slice.cost
     else months.set(`${month} ${tool}`, [month, tool, slice.cost, 0])
   }
-  for (const call of calls) {
-    const held = months.get(`${call.day.slice(0, 7)} ${call.tool}`)
-    if (held) held[3] += call.estimated
+  for (const { day, tool, estimated } of estimates) {
+    const held = months.get(`${day.slice(0, 7)} ${tool}`)
+    if (held) held[3] += estimated
   }
   return [...months.values()].map(([month, tool, cost, estimated]) => [month, tool, round(cost), round(estimated)])
 }
@@ -711,24 +767,12 @@ export function buildOverviewBlock(input: OverviewInput): OverviewBlock {
       recent = held(second, 'recent')
     }
   }
-  const placeOf = (call: Call): number | null => one ? call.hour : bucketOf(call.day), guessed = new Map<number, number>()
-  // The reconciled day can retain estimates or settle them even when the
-  // live scan is missing Usage or Costs. A daily bill never has an hour.
-  const priced = new Set<string>()
-  if (!one && !input.excludedTools.includes('openai-platform')) for (const day of period.days) {
-    if (!day.providers['openai-platform']) continue
-    const prices = platformPeriodPrices([day])
-    if (!prices.length) continue
-    priced.add(day.date)
-    const estimate = prices.reduce((sum, p) => p.costBasis === 'estimated' ? sum + p.costUSD : sum, 0)
-    const at = bucketOf(day.date)
-    if (estimate) guessed.set(at, (guessed.get(at) ?? 0) + estimate)
-  }
-  for (const call of calls) {
-    if (!call.estimated) continue
-    const ids = idsOf(call), at = placeOf(call)
-    if (at !== null && !(call.tool === 'openai-platform' && priced.has(call.day))) guessed.set(at, (guessed.get(at) ?? 0) + call.estimated)
-    for (const name of EVERY) { const row = splits[name].rows.get(ids[name]); if (row) row.estimated = (row.estimated ?? 0) + call.estimated }
+  const placeOf = (call: Estimate): number | null => one ? call.hour : bucketOf(call.day), guessed = new Map<number, number>()
+  const estimates = markEstimates(input, calls, splits)
+  if (estimates.length || everyCall.some(call => call.estimated)) total.estimated = round(estimates.reduce((sum, e) => sum + e.estimated, 0))
+  for (const estimate of estimates) {
+    const at = placeOf(estimate)
+    if (at !== null) guessed.set(at, (guessed.get(at) ?? 0) + estimate.estimated)
   }
   if (earlier && input.firstUse) for (const name of ['model', 'project', 'tool', 'work'] as const) for (const [id, row] of splits[name].rows) {
     if (row.name !== null && row.cost > 0 && (input.firstUse[name].get(id) ?? '') >= (recent?.from ?? from)) row.isNew = true
@@ -747,7 +791,7 @@ export function buildOverviewBlock(input: OverviewInput): OverviewBlock {
     ...(placed && (round(total.cost - placed.cost) !== 0 || total.tokens - placed.tokens >= 1) ? { unplaced: { cost: round(total.cost - placed.cost), tokens: Math.max(0, Math.round(total.tokens - placed.tokens)) } } : {}),
     ...(guessed.size ? { estimated: [...guessed].map(([bucket, cost]): [number, number] => [bucket, round(cost)]) } : {}),
     splits: { model: splits.model.out(true), project: splits.project.out(false), tool: splits.tool.out(tokens), work: splits.work.out(false), branch: splits.branch.out(true) },
-    ...(week ? { months: monthsOf(period, calls, input.excludedTools) } : {}),
+    ...(week ? { months: monthsOf(period, estimates, input.excludedTools) } : {}),
     models: perModel(period),
     flow: flowOf(calls, total.cost),
     hours: input.week ? hoursOf(input.week, callsWithin(callsOf(input.week), input.week, input)) : hoursOf(period, calls),

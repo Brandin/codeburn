@@ -275,6 +275,72 @@ describe('paired Platform invoices', () => {
     const restored = await read(true, '2026-10-24')
     expect(restored.current.estimatedCostUSD).toBe(10)
     expect(jointChart([{ id: 'b', name: 'B', local: true, payload: restored }], restored.overview!).estimated).toEqual([[2, 10]])
+    expect((await read(true, '2026-08-01')).overview!.months).toContainEqual(['2026-10', 'openai-platform', 8, 10])
+  })
+
+  it('shares the stored estimate of a repriced session even without a peer overview', async () => {
+    process.env.TZ = 'UTC'
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const base = join(home, 'paired-sessions')
+    process.env['CODEWHALE_HOME'] = base
+    await mkdir(join(base, 'sessions'), { recursive: true })
+    let online = true
+    stubHistoricalDay('paired-repricing', (_, costs) => online ? (costs ? [charge('File storage', -2)] : []) : null, 12)
+    const date = '2026-10-16'
+    const write = (tokens: number) => writeFile(join(base, 'sessions', 'closed.json'), JSON.stringify({
+      schema_version: 1, messages: [],
+      metadata: { id: 'timed', created_at: date + 'T08:00:00Z', updated_at: date + 'T08:01:00Z', message_count: 0,
+        total_tokens: tokens, model: 'gpt-4.1', model_provider: 'openai', workspace: join(home, 'project'), mode: 'agent' },
+    }, null, online ? 0 : 2))
+    const read = (overview: boolean) => buildMenubarPayloadForRange({ range: rangeOfDays(date, date), label: date }, { provider: 'all', overview, optimize: false })
+    await write(1_500_000)
+    expect((await read(false)).current.cost).toBe(1)
+    online = false
+    await write(3_000_000)
+    refresh()
+    const local = await read(true)
+    expect(local.overview!.estimated).toEqual([[8, 3]])
+    expect(local.overview!.total.estimated).toBe(3)
+    expect(local.overview!.splits.tool.rows.find(row => row.name === 'CodeWhale')?.estimated).toBe(3)
+    expect(summarizeDeviceUsage([{ id: 'a', name: 'A', local: true, payload: local }]).perDevice[0]!.estimatedCostUSD).toBe(3)
+    const remote = sanitizeForSharing(JSON.parse(JSON.stringify(sanitizeForSharing(await read(false)))))
+    const peer = { id: 'b', name: 'B', local: false, payload: remote }
+    const chart = jointChart([peer], local.overview!)
+    expect(chart.split.cells).toEqual([[8, 0, 3, 0]])
+    expect(chart.unplaced?.cost).toBe(-2)
+    expect.soft(chart.estimated).toEqual([[8, 3]])
+    expect.soft(chart.split.rows[0]!.estimated).toBe(3)
+    expect.soft(summarizeDeviceUsage([peer]).perDevice[0]!.estimatedCostUSD).toBe(3)
+    expect(remote.current).toMatchObject({ cost: 1, estimatedCostUSD: 6 })
+    setIncludeOpenAIPlatformInTotals(false)
+    refresh()
+    const excluded = sanitizeForSharing(await read(false))
+    expect(excluded.history.platformCosts).toBeUndefined()
+    expect(summarizeDeviceUsage([{ ...peer, payload: excluded }]).perDevice[0]).toMatchObject({ cost: 3, estimatedCostUSD: 3 })
+  })
+
+  it.each([-9, -10, -11])('keeps the positive estimate on signed tool and project rows with a %i USD bill', async credit => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    let online = true
+    stubHistoricalDay('split-' + credit, (_, costs, ago) => {
+      if (!online) return null
+      if (ago === 3) return costs ? [charge('File storage', credit)] : []
+      return costs ? [] : [usage('gpt-4.1', 1_000_000, 1_000_000)]
+    }, [3, 2])
+    for (const available of [true, false]) {
+      online = available
+      refresh()
+      const payload = await buildMenubarPayloadForRange({ range: rangeOfDays('2026-10-25', '2026-10-26'), label: 'signed' }, { provider: 'all', overview: true, optimize: false, timeline: false })
+      const view = periodView('custom', payload)!
+      expect(payload.overview!.estimated).toEqual([[1, 10]])
+      expect(view.estimated).toBe(credit !== -10)
+      for (const name of ['tool', 'project'] as const) {
+        expect.soft(payload.overview!.splits[name].rows[0]).toMatchObject({ cost: 10 + credit, estimated: 10 })
+        expect.soft(view.rows[name][0]?.estimated).toBe(credit !== -10)
+      }
+      expect.soft(payload.overview!.splits.model.rows.find(r => r.cost === 10)?.estimated).toBe(10)
+      expect(payload.overview!.splits.model.rows.find(r => r.cost === credit)?.estimated).toBeUndefined()
+    }
   })
 })
 
@@ -811,9 +877,12 @@ describe('openai-platform end to end', () => {
     expect((await report('all')).current).toMatchObject({ cost: 1, calls: 100 })
     outage = true
     refresh()
-    const result = await report('openai-platform', 'personal')
+    const result = await buildMenubarPayloadForRange(getDateRange('week'), { provider: 'openai-platform', account: 'personal', optimize: false, timeline: false, overview: true })
     expect(result.current).toMatchObject({ cost: 9, calls: 100, inputTokens: 6_000_000 })
     expect(result.current.topModels).toMatchObject([{ name: 'GPT-4.1', cost: 9, calls: 100 }])
+    for (const name of ['model', 'project', 'tool'] as const) {
+      expect(result.overview!.splits[name].rows[0]).toMatchObject({ cost: 9, estimated: 10 })
+    }
   })
 
   it.each([false, true])('rematches original Costs lines when Usage adds an exact model (two lines: %s)', async twoLines => {

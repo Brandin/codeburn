@@ -837,6 +837,48 @@ describe('one session opened', () => {
 })
 
 describe('what each day cost', () => {
+  it('keeps a partial week aligned to Monday without charging days outside the selection', () => {
+    const buckets = Array.from({ length: 11 }, (_, i) => new Date(Date.UTC(2026, 0, 5 + i * 7)).toISOString().slice(0, 10))
+    const answer = payload({ buckets, models: { storage: [0] }, sessions: [], before: 5 })
+    const block = answer.overview!
+    block.bucket = 'week'
+    block.total.from = '2026-01-06'
+    block.total.to = '2026-03-16'
+    block.total.calls = 0
+    block.offsettingDays = ['2026-01-07', '2026-01-08']
+    const custom = periodView('custom', answer)!
+    const charges = [['2026-01-05', 5], ['2026-01-07', 2], ['2026-01-08', -2], ['2026-03-17', 7]] as const
+    const daily = new Map(charges.map(([date, cost]) => [date, { cost, calls: 0, tokens: null }]))
+    const data = { ...DATA, periods: { ...DATA.periods, custom }, daily }
+    const state = { page: 'breakdown', tab: 'day', period: 'custom' } as const
+    expect(custom.buckets[0]!.id).toBe('2026-01-05')
+    expect(custom.change?.than).toBe('the 70 days before')
+    const screen = draw(state, 160, 46, data)
+    expect.soft(lines(screen)).not.toMatch(/Mon 5 Jan|Tue 17 Mar|Before these days/)
+    expect(lines(screen)).toMatch(/Thu 8 Jan .*?-[$]2[.]00[^]*Wed 7 Jan .*?[$]2[.]00/)
+    expect(screen.clicks.find(c => c.tip === 'Open Thu 8 Jan')?.action).toMatchObject({ period: 'day:2026-01-08' })
+    daily.delete('2026-01-07')
+    expect(lines(draw(state, 64, 46, data))).toMatch(/Before these days .*?[$]2[.]00/)
+    block.total.from = '1970-01-01'
+    expect(periodView('lifetime', answer)!.from).toBe('2026-01-05')
+  })
+
+  it('marks signed estimates at one percent and leaves a zero balance unmarked', () => {
+    const answer = payload({ models: { storage: [-10] }, sessions: [] })
+    const block = answer.overview!
+    answer.current.estimatedCostUSD = 1
+    block.splits.tool.rows = [{ name: 'OpenAI Platform', key: 'openai-platform', cost: -10, tokens: 10 }]
+    for (const [cost, estimated, label] of [[-10, 0.1, '~-$10.00'], [-10, 0.05, '-$10.00'], [0, 10, '$0.00']] as const) {
+      Object.assign(block.total, { cost, estimated })
+      Object.assign(block.splits.tool.rows[0]!, { cost, estimated })
+      const today = periodView('today', answer)!
+      const data = { ...DATA, periods: { ...DATA.periods, today } }
+      const line = draw({ page: 'breakdown', tab: 'tool' }, 160, 46, data, { plain: true }).text().find(row => row.startsWith('|') && row.includes('OpenAI Platform'))
+      expect.soft(line?.split('|')[1]?.trim().split(/\s+/).at(-1)).toBe(label)
+      expect.soft(today.estimated).toBe(label.startsWith('~'))
+    }
+  })
+
   it('renders signed sub-cent amounts in hourly detail and the chart footer without floating point dust', () => {
     const answer = payload({ models: { small: [0.002, 0.1 + 0.2 - 0.3] }, sessions: [], unplaced: -0.002, before: null })
     const block = answer.overview!
