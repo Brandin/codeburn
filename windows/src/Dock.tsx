@@ -1559,11 +1559,19 @@ export function Dock() {
   )
   const nativePointer = frame?.nativePointer ?? false
   // A returning ring can change the item under a stationary cursor without changing
-  // the index reported by the native poll. Recheck hover when the displayed IDs change.
-  const pointerRows = JSON.stringify(ordered.map((item) => item.id))
+  // the index reported by the native poll. Compare the rail before preferred-first sorting.
+  const hasInstabox = instabox !== null
   useEffect(() => {
     if (nativePointer) applyPointer(pointerRef.current)
-  }, [nativePointer, pointerRows, applyPointer])
+  }, [nativePointer, railSignature, hasInstabox, anchor, presentationExpanded, applyPointer])
+
+  // A click already opened the chosen card. Only a preference change from elsewhere
+  // should replay the old index when the preferred ring moves.
+  const lastPreferred = useRef(preferred.id)
+  useEffect(() => {
+    if (nativePointer && preferred.id !== lastPreferred.current) applyPointer(pointerRef.current)
+    lastPreferred.current = preferred.id
+  }, [nativePointer, preferred.id, applyPointer])
 
   const domPointer = (patch: Partial<PointerSnapshot>) => {
     if (nativePointer) return
@@ -1735,6 +1743,7 @@ export function Dock() {
     const pinAccount = (provider.baseId === 'grok' || provider.baseId === OPENAI_PLATFORM_ID)
       && (prefs.preferred === null || prefs.preferred === provider.baseId)
     if (switching || pinAccount) {
+      lastPreferred.current = provider.id
       setPrefs((current) => ({ ...current, preferred: provider.id, manualSelection: true }))
       void writeDockPrefs({ preferred: provider.id, manualSelection: true })
     }
