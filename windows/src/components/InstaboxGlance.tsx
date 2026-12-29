@@ -1,12 +1,17 @@
-import { allowanceLabel, allowanceLeft, allowanceTone, creditLabel, isStale, type InstaboxState } from '../lib/instabox'
+import type { DockPercentMode } from '../lib/dockPrefs'
+import { allowanceLabel, creditLabel, instaboxDisplay, isStale, type InstaboxState } from '../lib/instabox'
 import { ProviderGlyph } from '../providerIcons'
 
 const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 const when = (time: number | null) => time == null ? 'Unavailable' : localTime.format(time)
 
-export function InstaboxGlance({ state, glyphSize }: { state: InstaboxState; glyphSize: number }) {
+export function InstaboxGlance({ state, glyphSize, percentMode }: {
+  state: InstaboxState
+  glyphSize: number
+  percentMode: DockPercentMode
+}) {
   const { usage, loading, updated, error } = state
-  const remaining = allowanceLeft(usage)
+  const { ring, direction, monthly, balance } = instaboxDisplay(usage, percentMode)
   const stale = isStale(state, Date.now())
   return (
     <div className="dock-glance dock-instabox">
@@ -22,22 +27,21 @@ export function InstaboxGlance({ state, glyphSize }: { state: InstaboxState; gly
           <section className="dock-glance-block has-rule">
             <div className="dock-window-row">
               <div className="dock-window-col">
-                <strong className="dock-window-pct">{creditLabel(usage.creditsUSD)}</strong>
+                <strong className="dock-window-pct">{balance ?? '--'}</strong>
                 <span className="dock-window-label">Credit balance</span>
               </div>
               <div className="dock-window-col">
-                <strong className={`dock-window-pct dock-pct is-${remaining === null ? 'empty' : allowanceTone(remaining)}`}>
-                  {remaining === null ? '--' : allowanceLabel(remaining)}
+                <strong className={`dock-window-pct dock-pct is-${ring?.tone ?? 'empty'}`}>
+                  {ring ? allowanceLabel(ring.percent) : '--'}
                 </strong>
-                <span className="dock-window-label">Allowance left</span>
+                <span className="dock-window-label">Allowance {direction}</span>
               </div>
             </div>
             <span className="dock-window-detail">Earliest expiry · {when(usage.creditsExpireAt)}</span>
           </section>
           <dl className="dock-glance-block has-rule">
-            <dt>Monthly allowance left</dt>
-            <dd>{creditLabel(usage.creditRemainingUSD)} of {creditLabel(usage.allowanceUSD)}</dd>
-            <dt>Usage this month</dt><dd>{creditLabel(usage.costUSD)}</dd>
+            <dt>Monthly allowance {direction}</dt><dd>{monthly}</dd>
+            <dt>Metered cost this month</dt><dd>{creditLabel(usage.costUSD)}</dd>
             <dt>Compute</dt><dd>{creditLabel(usage.runtimeUSD)}</dd>
             <dt>Storage</dt><dd>{creditLabel(usage.storageUSD)}</dd>
             <dt>Bandwidth</dt><dd>{creditLabel(usage.egressUSD)}</dd>

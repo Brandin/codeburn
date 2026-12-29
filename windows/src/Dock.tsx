@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { BadgedGlyph } from './providerIcons'
 import { InstaboxGlance } from './components/InstaboxGlance'
-import { allowanceLabel, allowanceLeft, allowanceTone, creditLabel, isStale, watchInstabox, type InstaboxState } from './lib/instabox'
+import { instaboxDisplay, isStale, watchInstabox, type InstaboxState } from './lib/instabox'
 import { IS_WINDOWS } from './lib/platform'
 import { providerColor } from './components/AgentTabStrip'
 import { accountBadges } from './lib/accounts'
@@ -409,18 +409,15 @@ function Row({ m, shape, provider, fetchedAt, loading, showResetLine, windowMode
   )
 }
 
-function InstaboxRow({ m, shape, state, showResetLine, style, onEnter, onLeave, onClick }: Pick<
-  RowProps, 'm' | 'shape' | 'showResetLine' | 'style' | 'onEnter' | 'onLeave' | 'onClick'
+function InstaboxRow({ m, shape, state, percentMode, showResetLine, style, onEnter, onLeave, onClick }: Pick<
+  RowProps, 'm' | 'shape' | 'percentMode' | 'showResetLine' | 'style' | 'onEnter' | 'onLeave' | 'onClick'
 > & { state: InstaboxState }) {
-  const percent = allowanceLeft(state.usage)
-  const remaining = percent === null ? '' : `${allowanceLabel(percent)} left`
-  const values: RingValue[] = percent === null ? [] : [{ percent, tone: allowanceTone(percent) }]
+  const { figure, caption, ring, monthly, balance } = instaboxDisplay(state.usage, percentMode)
   const stale = isStale(state, Date.now())
-  const balance = state.usage?.creditsUSD
   const description = [
-    balance == null ? 'Balance unavailable' : `${creditLabel(balance)} credit`,
-    remaining && `Monthly allowance ${remaining}`,
-    stale && 'Last known balance', state.error,
+    ring && `Monthly allowance ${caption}, ${monthly}`,
+    balance ? `${balance} credit balance` : 'Credit balance unavailable',
+    stale && 'Last known figures', state.error,
   ].filter(Boolean).join(', ')
   return (
     <button
@@ -429,14 +426,14 @@ function InstaboxRow({ m, shape, state, showResetLine, style, onEnter, onLeave, 
       aria-label="Instabox credits" aria-description={description} aria-busy={state.loading}
     >
       <span className="dock-gauge" style={{ width: m.ringSize, height: m.ringSize }}>
-        <Ring m={m} shape={shape} size={m.ringSize} values={values} />
+        <Ring m={m} shape={shape} size={m.ringSize} values={ring ? [ring] : []} />
         <span className={`dock-glyph${state.loading ? ' is-loading' : ''}`}>
           <BadgedGlyph id="instabox" size={m.providerIconSize} />
         </span>
         {state.error || stale ? <span className="dock-row-alert" /> : null}
       </span>
-      <span className={`dock-pct is-${values[0]?.tone ?? 'empty'}`}>{creditLabel(balance, true)}</span>
-      {showResetLine && <span className="dock-row-caption is-tight">{remaining}</span>}
+      <span className={`dock-pct is-${ring?.tone ?? 'empty'}`}>{figure}</span>
+      {showResetLine && <span className="dock-row-caption is-tight">{caption}</span>}
     </button>
   )
 }
@@ -1961,6 +1958,7 @@ export function Dock() {
               m,
               shape: prefs.gaugeShape,
               showResetLine,
+              percentMode: prefs.percentMode,
               style: {
                 width: vertical ? cross - m.railCrossPad * 2 : rowExtent,
                 height: rowExtent,
@@ -1981,7 +1979,6 @@ export function Dock() {
                 fetchedAt={quota.fetchedAt}
                 loading={loading}
                 windowMode={dockWindowMode(prefs, rowBase(provider))}
-                percentMode={prefs.percentMode}
                 onClick={() => onRowClick(provider)}
                 onContextMenu={(event) => {
                   event.preventDefault()
@@ -2028,7 +2025,7 @@ export function Dock() {
             </svg>
           ) : null}
           {'instabox' in hoveredProvider ? (
-            <InstaboxGlance state={hoveredProvider.instabox} glyphSize={m.detailGlyphSize} />
+            <InstaboxGlance state={hoveredProvider.instabox} glyphSize={m.detailGlyphSize} percentMode={prefs.percentMode} />
           ) : (
             <Detail
               m={m}

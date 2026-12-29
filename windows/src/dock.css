@@ -910,6 +910,9 @@
   border-radius: var(--dock-ring-gap);
 }
 
+/* Let "100% used" extend into the rail padding at narrow sizes. */
+.dock-instabox-row .dock-row-caption { max-width: calc(100% + 1em); }
+
 .dock-instabox .dock-glance-plan {
   min-width: 0;
   overflow: hidden;

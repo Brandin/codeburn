@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "codeburn-menubar"
-version = "0.10.1-custom.2"
+version = "0.10.1-custom.3"
 dependencies = [
  "anyhow",
  "chrono",

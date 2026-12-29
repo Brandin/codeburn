@@ -153,9 +153,16 @@ choose **Load workspaces** and select a workspace. The dock saves its ID in
 
 The tile uses the signed-in global npm installation of the Instabox CLI. It reads
 `usage --json` on activation and hourly, or when you choose **Refresh** in the hover card.
-The [credit balance](https://instabox.sh/docs/account/billing) is in USD. The ring always
-shows the percentage of monthly allowance left, turning amber at 25% and red at 10%.
-These figures stay separate from AI usage, quotas and exports.
+**Quota percentages** also controls the Instabox ring, dollar amount and hover card.
+**Used** (default) shows the monthly allowance minus the amount left. **Remaining**
+shows the amount left. Switching modes updates the current reading immediately.
+With **Show reset time** on and a dock size of at least 80%, the caption shows the
+matching percentage. The ring turns amber at 25% left and red at 10% left in either mode.
+
+The hover card lists the separate [credit balance](https://instabox.sh/docs/account/billing),
+expiry and metered costs in USD. If the monthly allowance or amount left is missing,
+or the allowance is zero, the tile shows the credit balance when available with a
+dashed ring and no percentage. These figures stay separate from AI usage, quotas and exports.
 
 ## Build a production package
 
