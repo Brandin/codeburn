@@ -79,6 +79,9 @@ export type DockPrefs = {
   percentMode: DockPercentMode
   /// Rings the user hid from the rail, each with when it comes back.
   hiddenRings: HiddenRing[]
+  /// Infrastructure is independent of the AI provider set. Empty uses the CLI default.
+  instaboxEnabled: boolean
+  instaboxWorkspace: string
 }
 
 export const DEFAULT_DOCK_PREFS: DockPrefs = {
@@ -96,6 +99,8 @@ export const DEFAULT_DOCK_PREFS: DockPrefs = {
   glanceWindows: {},
   percentMode: 'used',
   hiddenRings: [],
+  instaboxEnabled: false,
+  instaboxWorkspace: '',
 }
 
 // Preserve the compact dual rings when upgrading from a build without period controls.
@@ -127,6 +132,8 @@ export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
     glanceWindows: parsePeriods(raw.glanceWindows),
     percentMode: raw.percentMode === 'remaining' ? 'remaining' : 'used',
     hiddenRings: parseHiddenRings(raw.hiddenRings),
+    instaboxEnabled: raw.instaboxEnabled === true,
+    instaboxWorkspace: typeof raw.instaboxWorkspace === 'string' ? raw.instaboxWorkspace : '',
   }
 }
 

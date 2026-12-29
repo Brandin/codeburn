@@ -11,6 +11,7 @@ mod taskbar;
 mod fx;
 mod glance;
 mod i18n;
+mod instabox;
 mod mission_control;
 mod plan;
 mod quota_crossing;
@@ -296,6 +297,8 @@ pub fn run() {
             commands::launch_at_login,
             commands::set_launch_at_login,
             commands::dock_quota,
+            commands::instabox_usage,
+            commands::instabox_workspaces,
             mission_control::publish_mission_capacity,
             commands::dock_set_layout,
             commands::dock_set_preferred,
@@ -867,6 +870,9 @@ fn set_dock_enabled(app: &AppHandle, enabled: bool) {
     if let Some(item) = DOCK_MENU_ITEM.get() {
         let _ = item.set_checked(enabled);
     }
+    // The tray menu can switch the dock on while its settings window is open.
+    // Keep the workspace picker and a reused dock in step with the saved opt-ins.
+    let _ = app.emit("codeburn://dock-settings-changed", dock::read_prefs());
     // Reported here rather than from the settings pane because this is the one funnel: the
     // tray item, the settings toggle and the dock's own Hide item all arrive through it.
     telemetry::track(
@@ -894,6 +900,7 @@ fn reload_settings(app: &AppHandle) {
     if let Some(item) = DOCK_MENU_ITEM.get() {
         let _ = item.set_checked(enabled);
     }
+    let _ = app.emit("codeburn://dock-settings-changed", dock::read_prefs());
     settings::broadcast(app, &settings::read());
     sync_localized_menu_items();
 }
@@ -1423,6 +1430,22 @@ mod commands {
         crate::dock::close(&app, generation);
     }
 
+    #[tauri::command]
+    pub async fn instabox_usage(window: tauri::WebviewWindow, workspace: String) -> Result<Value, &'static str> {
+        if window.label() != crate::dock::DOCK_LABEL {
+            return Err("disabled");
+        }
+        crate::instabox::read(crate::instabox::Request::Usage(&workspace)).await
+    }
+
+    #[tauri::command]
+    pub async fn instabox_workspaces(window: tauri::WebviewWindow) -> Result<Value, &'static str> {
+        if window.label() != crate::settings::SETTINGS_LABEL {
+            return Err("disabled");
+        }
+        crate::instabox::read(crate::instabox::Request::Workspaces).await
+    }
+
     /// Everything the Capacity Dock reads out of `windows-dock.json`: whether it is on, its
     /// scale, appearance, gauge shape and provider set. One free-form object, so a new dock
     /// preference costs no Rust.
@@ -1455,7 +1478,9 @@ mod commands {
         // here; the page re-renders from the event.
         crate::dock::prefs_changed(&app);
         let value = Value::Object(merged);
-        let _ = app.emit("codeburn://dock-settings-changed", &value);
+        if enabled.is_none() {
+            let _ = app.emit("codeburn://dock-settings-changed", &value);
+        }
         Ok(value)
     }
 

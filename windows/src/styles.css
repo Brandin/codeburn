@@ -2134,6 +2134,8 @@ code { font-family: var(--font-mono); }
 .stg-search-field { width: 100%; }
 .stg-search-field::-webkit-search-cancel-button { cursor: default; }
 .stg-select { min-width: 132px; }
+.stg-instabox-workspace { max-width: 172px; }
+.stg-row:has(.stg-instabox-workspace) { flex-wrap: wrap; gap: 8px; }
 .stg-quota-mode .period { position: relative; min-width: 70px; text-align: center; cursor: pointer; }
 .stg-quota-mode input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 .stg-quota-mode .period:focus-within { outline: 2px solid var(--brand-accent); outline-offset: 1px; }

@@ -141,8 +141,21 @@ In Settings > General > Capacity Dock, providers with two comparable quota perio
 a period menu. `glanceWindows` stores each provider's choice (`burst` for the shorter period,
 `billing` for the longer one, or `both`, the default). Both puts the shorter period on the
 outer ring and lists it first. A blocking limit still takes precedence and shows its wait.
-`percentMode` switches all dock rings and hover cards between `used` (default) and
+`percentMode` switches AI quota rings and hover cards between `used` (default) and
 `remaining`. Warning colors and forecasts always follow actual usage.
+
+### Instabox credits
+
+On Windows, turn on **Show Capacity Dock** and **Instabox credits** in the tray app's
+Settings > General > Capacity Dock. The tile is off by default. Keep **CLI default** or
+choose **Load workspaces** and select a workspace. The dock saves its ID in
+`windows-dock.json` and checks it against the usage response.
+
+The tile uses the signed-in global npm installation of the Instabox CLI. It reads
+`usage --json` on activation and hourly, or when you choose **Refresh** in the hover card.
+The [credit balance](https://instabox.sh/docs/account/billing) is in USD. The ring always
+shows the percentage of monthly allowance left, turning amber at 25% and red at 10%.
+These figures stay separate from AI usage, quotas and exports.
 
 ## Build a production package
 

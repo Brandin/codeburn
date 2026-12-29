@@ -1,7 +1,7 @@
 {
   "name": "codeburn-menubar",
   "private": true,
-  "version": "0.10.1-custom.1",
+  "version": "0.10.1-custom.2",
   "description": "CodeBurn menubar (tray) app for Windows, with experimental Linux support. Shares design tokens with the native macOS app under mac/.",
   "type": "module",
   "scripts": {
