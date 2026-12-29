@@ -211,14 +211,22 @@ export class QuotaService {
 
   private async fetchAll(allowKeychain: boolean, disabled: Set<ProviderName>, background: boolean): Promise<QuotaProvider[]> {
     if (disabled.has('claude')) forgetClaudeLogin()
+    const startingGenerations = { ...this.generations }
+    const localCurrent = () => LOCAL_PROVIDERS.every(p => startingGenerations[p] === this.generations[p])
+    let published = false
     const onFresh = this.onFresh
     const fresh: FreshQuota[] = []
+    const deliver = (batch: FreshQuota[]) => {
+      if (onFresh && this.onFresh === onFresh && localCurrent()) onFresh(batch)
+    }
     const remember = (result: FetchResult, home?: CodexAccountHome) => {
       if (!onFresh || result.partial || result.retryAfterSeconds !== undefined || result.quota.connection !== 'connected') return
       const account = result.account ?? (home ? accountMarker(home.authPath) : undefined)
-      fresh.push({ quota: result.quota, account, accountName: result.accountName, at: this.deps.now() })
+      const reading = { quota: result.quota, account, accountName: result.accountName, at: this.deps.now() }
+      // Antigravity can finish after the other readings have already been handed to history.
+      if (published) deliver([reading])
+      else fresh.push(reading)
     }
-    const startingGenerations = { ...this.generations }
     const prior = this.cache?.value ?? []
     const blocked = await this.readBlocked()
     // A keychain-allowed run is the user retrying, and a block taken under a
@@ -313,7 +321,6 @@ export class QuotaService {
       if (next.platformAccounts || !previousPlatform?.platformAccounts) return next
       return next.connection === 'transientFailure' ? { ...previousPlatform, connection: 'transientFailure' } : next
     }
-    let published = false
     // No backoff entry: this process never calls OpenAI, the CLI does. Null
     // when the run was replaced, or invalidated after it had already answered.
     const runPlatform = async (): Promise<PlatformRead | null> => {
@@ -335,7 +342,7 @@ export class QuotaService {
         // Invalidated mid-read: a key or balance changed. Read again while this
         // run has not answered, so a caller that joined it gets the new key set
         // instead of the aborted read. A full invalidate replaced the whole run.
-        if (published || LOCAL_PROVIDERS.some(p => startingGenerations[p] !== this.generations[p])) return null
+        if (published || !localCurrent()) return null
       }
     }
     // The other cards do not wait for a slow agy. Its row is the last one, or unknown, until the answer
@@ -370,16 +377,15 @@ export class QuotaService {
     published = true
     const platformRow = platformRead === LATE ? previousPlatform ?? null : platformRead?.row ?? null
     const value = platformRow ? [...local, platformRow] : local
-    const localCurrent = LOCAL_PROVIDERS.every(p => startingGenerations[p] === this.generations[p])
     const platformCurrent = platformRead === null || platformRead === LATE
       || platformRead.generation === this.generations['openai-platform']
-    if (fresh.length > 0 && localCurrent && this.onFresh === onFresh) {
+    if (fresh.length > 0) {
       // The order of network replies must not decide the numbering in history.
       fresh.sort((a, b) => pollable.indexOf(a.quota.provider) - pollable.indexOf(b.quota.provider)
         || (a.account ?? '').localeCompare(b.account ?? ''))
-      onFresh?.(fresh)
+      deliver(fresh)
     }
-    if (!background && localCurrent && platformCurrent) {
+    if (!background && localCurrent() && platformCurrent) {
       const disabledKey = [...disabled].sort().join(',')
       const entry = { at: this.deps.now(), value, disabledKey }
       this.cache = entry

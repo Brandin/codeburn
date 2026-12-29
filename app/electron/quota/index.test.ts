@@ -1,11 +1,12 @@
 import { createCipheriv, pbkdf2Sync } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { claudeKeychainService } from './claude'
 import { fetchCodexQuota } from './codex'
 import { getQuota, QuotaService, quotaService } from './index'
+import type { FreshQuota } from './limit-history'
 import { forgetKeychainRefusals, readKeychainPassword } from './security'
 import type { ProviderName, QuotaProvider } from './types'
 
@@ -100,7 +101,7 @@ describe('QuotaService', () => {
           return { quota: { ...quota('codex'), planLabel: 'Plus', details: [{ label: 'Weekly', percent: primary ? 0.1 : 0.6, resetsAt: null }] } }
         },
       })
-      const fresh: import('./limit-history').FreshQuota[] = []
+      const fresh: FreshQuota[] = []
       made.onFresh = rows => fresh.push(...rows)
       await made.getQuota({ disabled: only('codex'), background: true })
       expect(fresh.map(row => row.quota.details[0]!.percent).sort()).toEqual([0.1, 0.6])
@@ -136,6 +137,66 @@ describe('QuotaService', () => {
         expect(row!.provider).toBe('codex')
       }
       expect(seen).toHaveLength(1)
+    })
+
+    describe('Antigravity history across the display deadline', () => {
+      beforeEach(() => { vi.useFakeTimers({ now: 1000 }) })
+      afterEach(() => { vi.useRealTimers() })
+
+      const answer = { quota: { ...quota('antigravity'), details: [{ label: 'Weekly', percent: 0.4, resetsAt: null }] }, account: 'abc' }
+      const after = <T>(ms: number, result: T) => () => new Promise<T>(resolve => setTimeout(resolve, ms, result))
+      const slow = (extra: object = {}) => service({ now: Date.now, antigravityWaitMs: 10, antigravity: after(20, answer), ...extra })
+
+      it.each([false, true])('delivers a late success once without changing the first batch (background %s)', async background => {
+        const { made } = slow()
+        const batches: FreshQuota[][] = []
+        made.onFresh = rows => batches.push(rows)
+        const disabled = only('antigravity', 'kimi')
+        const page = made.getQuota({ disabled, background })
+        await vi.advanceTimersByTimeAsync(10)
+        expect((await page)[0]).toMatchObject({ provider: 'antigravity', connection: 'transientFailure' })
+        const first = [{ quota: quota('kimi'), at: 1000 }]
+        expect(batches).toEqual([first])
+        await vi.advanceTimersByTimeAsync(10)
+        if (!background) expect((await made.getQuota({ disabled }))[0]).toEqual({ ...answer.quota, readAt: 1020 })
+        expect(batches).toEqual([first, [{ ...answer, at: 1020 }]])
+      })
+
+      it.each([5, 15])('keeps an answer at %i ms in the sorted batch when another card is still pending', async ms => {
+        const { made } = slow({ antigravity: after(ms, answer), gemini: after(20, { quota: quota('gemini') }) })
+        const batches: ProviderName[][] = []
+        made.onFresh = rows => batches.push(rows.map(row => row.quota.provider))
+        const page = made.getQuota({ disabled: only('gemini', 'antigravity', 'kimi') })
+        await vi.advanceTimersByTimeAsync(20)
+        await page
+        expect(batches).toEqual([['gemini', 'antigravity', 'kimi']])
+      })
+
+      it.each(['opt-out', 'new subscription', 'local invalidation'])('drops a late answer after %s', async change => {
+        const { made, seen } = slow()
+        const replacement = vi.fn()
+        const page = made.getQuota({ disabled: only('antigravity'), background: true })
+        await vi.advanceTimersByTimeAsync(10)
+        await page
+        if (change === 'opt-out') made.onFresh = null
+        else if (change === 'new subscription') made.onFresh = replacement
+        else made.invalidate('gemini')
+        await vi.advanceTimersByTimeAsync(10)
+        expect(seen).toEqual([])
+        expect(replacement).not.toHaveBeenCalled()
+      })
+
+      it.each([
+        { ...answer, partial: true },
+        { quota: { ...answer.quota, connection: 'transientFailure' } },
+        { ...answer, retryAfterSeconds: 60 },
+      ])('ignores a late partial, failed or throttled response %#', async result => {
+        const { made, seen } = slow({ antigravity: after(20, result) })
+        const page = made.getQuota({ disabled: only('antigravity') })
+        await vi.advanceTimersByTimeAsync(20)
+        await page
+        expect(seen).toEqual([])
+      })
     })
 
     it('drops what an overtaken read still brings', async () => {
