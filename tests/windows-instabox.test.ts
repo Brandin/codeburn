@@ -3,12 +3,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(async () => () => {}) }))
+const { invoke, listen } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(async (_event: string, _listener: (event: { payload: unknown }) => void) => () => {}),
+}))
 vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen }))
 
 import { patchTrayFile, readTrayFile, sanitizeDockPatch } from '../app/electron/tray-settings'
-import { loadDockPrefs, parseDockPrefs, writeDockPrefs } from '../windows/src/lib/dockPrefs'
+import { loadDockPrefs, parseDockPrefs, subscribeDockPrefs, writeDockPrefs } from '../windows/src/lib/dockPrefs'
 import {
   allowanceLabel, allowanceLeft, allowanceTone, creditLabel, isStale, watchInstabox,
   type InstaboxState, type InstaboxUsage,
@@ -44,6 +47,87 @@ describe('Instabox credits in the Windows dock', () => {
     await writeDockPrefs({ instaboxEnabled: false })
     expect(await loadDockPrefs()).toMatchObject({ ...existing, instaboxEnabled: false, instaboxWorkspace: 'org_example' })
     expect(invoke.mock.calls.every(([cmd]) => ['dock_prefs', 'set_dock_prefs'].includes(cmd))).toBe(true)
+  })
+
+  it.each([{ instaboxEnabled: false }, { instaboxWorkspace: 'org_new' }])(
+    'keeps a newer choice %o through delayed auto-selection, reads and broadcasts',
+    async change => {
+      vi.useFakeTimers()
+      const original = { enabled: true, instaboxEnabled: true, instaboxWorkspace: 'org_old' }
+      const saved = { ...original }
+      let finishRead!: () => void
+      let finishWrite!: () => void
+      invoke.mockReturnValueOnce(new Promise(resolve => { finishRead = () => resolve(original) }))
+        .mockImplementation((command, args) => {
+          if (command === 'dock_prefs') return { ...saved }
+          Object.assign(saved, args.patch)
+          const snapshot = { ...saved }
+          return new Promise(resolve => { finishWrite = () => resolve(snapshot) })
+        })
+      const publish = vi.fn()
+      onTestFinished(subscribeDockPrefs(publish))
+      const changed = listen.mock.calls[0][1]
+      await vi.advanceTimersByTimeAsync(0)
+      const providers = ['claude', 'codex']
+      const writing = writeDockPrefs({ providers })
+      await vi.advanceTimersByTimeAsync(0)
+      Object.assign(saved, change)
+      await changed({ payload: { ...saved } })
+      expect(publish.mock.lastCall?.[0]).toMatchObject({ ...original, ...change, providers })
+
+      finishRead()
+      finishWrite()
+      await writing
+      await changed({ payload: original })
+      await vi.advanceTimersByTimeAsync(0)
+      for (const [prefs] of publish.mock.calls) expect(prefs).toMatchObject({ ...original, ...change, providers })
+    },
+  )
+
+  it('keeps a queued opt-out visible in Settings and still accepts unrelated saved changes', async () => {
+    vi.useFakeTimers()
+    let finish!: () => void
+    const saved = { instaboxEnabled: true, instaboxWorkspace: 'org_old', preferred: 'claude' }
+    invoke.mockImplementation((command, args) => {
+      if (command === 'dock_prefs') return { ...saved }
+      Object.assign(saved, args.patch)
+      if (args.patch.scale) return new Promise<void>(resolve => { finish = resolve })
+    })
+    const publish = vi.fn()
+    onTestFinished(subscribeDockPrefs(publish))
+    void writeDockPrefs({ scale: 0.9 })
+    await vi.advanceTimersByTimeAsync(0)
+    const pending = writeDockPrefs({ instaboxEnabled: false })
+    saved.preferred = 'codex:business'
+    await listen.mock.calls[0][1]({ payload: null })
+    expect(publish.mock.lastCall?.[0]).toMatchObject({ ...saved, instaboxEnabled: false })
+    finish()
+    await pending
+    expect(saved).toMatchObject({ instaboxEnabled: false, instaboxWorkspace: 'org_old', preferred: 'codex:business' })
+  })
+
+  it('discards a pre-opt-out read even while the next settings write is waiting for its reply', async () => {
+    vi.useFakeTimers()
+    let finishRead!: () => void
+    let finishWrite!: () => void
+    invoke.mockReturnValueOnce(new Promise(resolve => { finishRead = () => resolve({ instaboxEnabled: true }) }))
+      .mockImplementation(command => command === 'dock_prefs'
+        ? { instaboxEnabled: false }
+        : new Promise<void>(resolve => { finishWrite = resolve }))
+    const publish = vi.fn()
+    onTestFinished(subscribeDockPrefs(publish))
+    await vi.advanceTimersByTimeAsync(0)
+    void writeDockPrefs({ instaboxEnabled: false })
+    await vi.advanceTimersByTimeAsync(0)
+    const next = writeDockPrefs({ keepExpanded: true })
+    finishWrite()
+    await vi.advanceTimersByTimeAsync(0)
+    finishRead()
+    await vi.advanceTimersByTimeAsync(0)
+    finishWrite()
+    await next
+    expect(publish).toHaveBeenCalled()
+    for (const [prefs] of publish.mock.calls) expect(prefs.instaboxEnabled).toBe(false)
   })
 
   it('keeps the credit balance independent from the allowance and missing figures distinct from zero', () => {

@@ -2,7 +2,7 @@
 ///
 /// They live in `windows-dock.json` rather than `windows-settings.json` because the rail's
 /// placement is already there and the dock reads the file from Rust before the page exists.
-/// `codeburn://dock-settings-changed` carries the whole object after every write.
+/// `codeburn://dock-settings-changed` tells both windows to read the latest saved choices.
 
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -155,10 +155,12 @@ export async function loadDockPrefs(): Promise<DockPrefs> {
 /// the rail at a size the slider does not show. Writes queue behind each other, and a patch
 /// that is still waiting is merged into the one ahead of it rather than costing another round
 /// trip, which is also what keeps the rail moving smoothly under the slider.
-let writeChain: Promise<DockPrefs> = Promise.resolve(DEFAULT_DOCK_PREFS)
+let writeChain: Promise<void> = Promise.resolve()
+let writing: Partial<DockPrefs> | null = null
 let pending: Partial<DockPrefs> | null = null
+const refreshers = new Set<() => void>()
 
-export function writeDockPrefs(patch: Partial<DockPrefs>): Promise<DockPrefs> {
+export function writeDockPrefs(patch: Partial<DockPrefs>): Promise<void> {
   if (pending) {
     Object.assign(pending, patch)
     return writeChain
@@ -167,27 +169,38 @@ export function writeDockPrefs(patch: Partial<DockPrefs>): Promise<DockPrefs> {
   pending = queued
   writeChain = writeChain.then(async () => {
     pending = null
+    writing = queued
     try {
-      return parseDockPrefs(await invoke<Record<string, unknown>>('set_dock_prefs', { patch: queued }) ?? {})
+      await invoke('set_dock_prefs', { patch: queued })
     } catch {
-      return loadDockPrefs()
+      // The read below also rolls back optimistic changes if the write failed.
     }
+    writing = null
+    // Supersede reads that began before this save, even if a different key is queued.
+    refreshers.forEach(refresh => refresh())
   })
   return writeChain
 }
 
-export function onDockPrefsChanged(listener: (prefs: DockPrefs) => void): () => void {
-  let stop: (() => void) | null = null
+// A provider write can finish after a workspace switch in another window. Neither its
+// reply nor a delayed broadcast is authoritative. Subscribe before the first read and
+// accept only the newest read. Local edits take priority until their writes finish.
+export function subscribeDockPrefs(listener: (prefs: DockPrefs) => void): () => void {
+  let generation = 0
   let cancelled = false
-  void listen<Record<string, unknown>>('codeburn://dock-settings-changed', event => {
-    listener(parseDockPrefs(event.payload ?? {}))
-  }).then(fn => {
-    if (cancelled) fn()
-    else stop = fn
-  })
+  const refresh = async () => {
+    if (cancelled) return
+    const request = ++generation
+    const prefs = await loadDockPrefs()
+    if (!cancelled && request === generation) listener({ ...prefs, ...writing, ...pending })
+  }
+  refreshers.add(refresh)
+  const unlisten = listen('codeburn://dock-settings-changed', refresh)
+  void unlisten.then(refresh, refresh)
   return () => {
     cancelled = true
-    if (stop) stop()
+    refreshers.delete(refresh)
+    void unlisten.then(stop => stop(), () => {})
   }
 }
 

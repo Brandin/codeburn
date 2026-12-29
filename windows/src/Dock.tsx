@@ -56,10 +56,9 @@ import {
   keyRing,
   type DockPercentMode,
   type DockWindowMode,
-  loadDockPrefs,
   normalizedPreferred,
-  onDockPrefsChanged,
   showOnRail,
+  subscribeDockPrefs,
   writeDockPrefs,
   type DockPrefs,
 } from './lib/dockPrefs'
@@ -169,6 +168,7 @@ type DockFrame = {
   vertical: boolean
   docked: boolean
   alongPad: number
+  rowScale: number
   anchor: 'start' | 'end'
   bubbleSide: Edge
   detail: (Rect & { tail: number }) | null
@@ -1188,6 +1188,7 @@ export function Dock() {
   const phaseRef = useRef(detailPhase)
   phaseRef.current = detailPhase
   const pointerRef = useRef<PointerSnapshot>(NO_POINTER)
+  const pointedId = useRef<string | null>(null)
   const orderedRef = useRef<RailItem[]>([])
   const detailRef = useRef<HTMLDivElement>(null)
   const press = useRef<{ x: number; y: number; dragged: boolean } | null>(null)
@@ -1218,19 +1219,22 @@ export function Dock() {
   // The settings window writes these, so the rail follows a switch, a resting provider or a
   // size the moment it is changed rather than at the next refresh.
   useEffect(() => {
-    void loadDockPrefs().then((stored) => {
+    let first = true
+    return subscribeDockPrefs(stored => {
       setPrefs(stored)
-      setLayoutScale(stored.scale)
-      setPrefsLoaded(true)
+      if (first) {
+        first = false
+        setLayoutScale(stored.scale)
+        setPrefsLoaded(true)
+      }
     })
-    return onDockPrefsChanged(setPrefs)
   }, [])
   // A hide whose time has passed comes back on the next quota read, and the
   // file drops it so a later launch does not keep a finished timer.
   useEffect(() => {
     const active = activeHiddenRings(prefs.hiddenRings, Date.now())
     if (active.length === prefs.hiddenRings.length) return
-    void writeDockPrefs({ hiddenRings: active }).then(setPrefs)
+    void writeDockPrefs({ hiddenRings: active })
   }, [prefs.hiddenRings, quota.fetchedAt])
   // The size the rail is drawn at follows the frame rather than the preference: a rail drawn
   // at a size the window it sits in was not laid out for hangs off its own edge for as long
@@ -1269,7 +1273,7 @@ export function Dock() {
       .filter((p) => dockProviderAvailable(quota, p.id) || (p.id === 'claude' && hasClaudeReading))
       .map((p) => p.id)
     const patch = autoSeed(prefs, connected, quota.providers.map((p) => p.id))
-    if (patch) void writeDockPrefs(patch).then(setPrefs)
+    if (patch) void writeDockPrefs(patch)
   }, [prefsLoaded, quota, prefs, hasClaudeReading])
 
   // Providers: the ones the CLI reports signed in, narrowed to the settings window's choice
@@ -1541,19 +1545,26 @@ export function Dock() {
     (next: PointerSnapshot) => {
       const prev = pointerRef.current
       pointerRef.current = next
-      const rows = orderedRef.current
       if (next.detailHovered !== prev.detailHovered) detailHoverChanged(next.detailHovered)
       if (next.railHovered !== prev.railHovered) railHoverChanged(next.railHovered)
-      if (next.row !== prev.row) {
-        const before = prev.row === null ? null : rows[prev.row]
-        const after = next.row === null ? null : rows[next.row]
-        if (before) rowHoverChanged(before.id, false)
-        if (after) rowHoverChanged(after.id, true)
+      const before = pointedId.current
+      const after = next.row === null ? null : orderedRef.current[next.row]?.id ?? null
+      if (before !== after) {
+        pointedId.current = after
+        if (before) rowHoverChanged(before, false)
+        if (after) rowHoverChanged(after, true)
       }
     },
     [detailHoverChanged, railHoverChanged, rowHoverChanged]
   )
   const nativePointer = frame?.nativePointer ?? false
+  // On an end-anchored rail the leading row can change under a stationary cursor.
+  // The native poll only sends a new event if the index itself changes.
+  const hasInstabox = instabox !== null
+  useEffect(() => {
+    if (nativePointer) applyPointer(pointerRef.current)
+  }, [nativePointer, hasInstabox, applyPointer])
+
   const domPointer = (patch: Partial<PointerSnapshot>) => {
     if (nativePointer) return
     applyPointer({ ...pointerRef.current, ...patch })
@@ -1645,6 +1656,7 @@ export function Dock() {
         hideDetail(false)
         setInteraction((i) => ({ ...REST, pinned: i.pinned }))
         pointerRef.current = NO_POINTER
+        pointedId.current = null
       }),
     ]
     return () => {
@@ -1710,7 +1722,7 @@ export function Dock() {
     const label = provider.platform ? `${OPENAI_PLATFORM_NAME} ${provider.platform.label}` : provider.name
     const hiddenRings = withHiddenRing(prefs.hiddenRings, { id: provider.id, until, label })
     setPrefs((current) => ({ ...current, hiddenRings }))
-    void writeDockPrefs({ hiddenRings }).then(setPrefs)
+    void writeDockPrefs({ hiddenRings })
     setHideMenu(null)
   }
 
@@ -1724,7 +1736,7 @@ export function Dock() {
       && (prefs.preferred === null || prefs.preferred === provider.baseId)
     if (switching || pinAccount) {
       setPrefs((current) => ({ ...current, preferred: provider.id, manualSelection: true }))
-      void writeDockPrefs({ preferred: provider.id, manualSelection: true }).then(setPrefs)
+      void writeDockPrefs({ preferred: provider.id, manualSelection: true })
     }
     if (switching) {
       track('dock_provider_switch', { provider: rowBase(provider) })
@@ -1809,7 +1821,8 @@ export function Dock() {
   // The shape grows by the same caption allowance the rows and Rust's layout already carry.
   const rowM = captioned ? { ...m, rowHeight: rowExtent } : m
   const restLength = railLength(rowM, 1, attachment)
-  const targetLength = railLength(rowM, rows, attachment)
+  const rowScale = frame?.rowScale ?? 1
+  const targetLength = 2 * pad + (railLength(rowM, rows, attachment) - 2 * pad) * rowScale
   const bodyLength = Math.round(restLength + (targetLength - restLength) * progress)
   const railRect = frame?.rail ?? { x: 0, y: 0, w: cross, h: restLength }
   // The frame's rail is the target; the visual rail grows from the anchored end toward it.
@@ -1858,6 +1871,15 @@ export function Dock() {
         left: anchor === 'end' ? 'auto' : pad,
         right: anchor === 'end' ? pad : 'auto',
       }
+  if (rowScale < 1) {
+    // Keep circles round, including on horizontal rails where flex could shrink the
+    // buttons before the transform. Rust uses the same scale for hover and hit tests.
+    if (!vertical) rowsStyle.width = 'max-content'
+    rowsStyle.transformOrigin = vertical
+      ? (anchor === 'end' ? 'center bottom' : 'center top')
+      : (anchor === 'end' ? 'right center' : 'left center')
+    rowsStyle.transform = `scale(${1 + (rowScale - 1) * progress})`
+  }
 
   return (
     <div

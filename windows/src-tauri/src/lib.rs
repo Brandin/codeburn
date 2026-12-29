@@ -859,6 +859,13 @@ fn set_dock_enabled(app: &AppHandle, enabled: bool) {
         crate::log_line!("codeburn: failed to persist the Capacity Dock setting: {err}");
         return;
     }
+    apply_dock_enabled(app);
+}
+
+// Settings already persisted the switch in its patch. Applying it must not write an
+// older choice over one another window has since saved.
+fn apply_dock_enabled(app: &AppHandle) {
+    let enabled = dock::is_enabled();
     if enabled {
         if let Err(err) = dock::show(app) {
             crate::log_line!("codeburn: failed to show the Capacity Dock: {err}");
@@ -872,7 +879,7 @@ fn set_dock_enabled(app: &AppHandle, enabled: bool) {
     }
     // The tray menu can switch the dock on while its settings window is open.
     // Keep the workspace picker and a reused dock in step with the saved opt-ins.
-    let _ = app.emit("codeburn://dock-settings-changed", dock::read_prefs());
+    let _ = app.emit("codeburn://dock-settings-changed", ());
     // Reported here rather than from the settings pane because this is the one funnel: the
     // tray item, the settings toggle and the dock's own Hide item all arrive through it.
     telemetry::track(
@@ -900,7 +907,7 @@ fn reload_settings(app: &AppHandle) {
     if let Some(item) = DOCK_MENU_ITEM.get() {
         let _ = item.set_checked(enabled);
     }
-    let _ = app.emit("codeburn://dock-settings-changed", dock::read_prefs());
+    let _ = app.emit("codeburn://dock-settings-changed", ());
     settings::broadcast(app, &settings::read());
     sync_localized_menu_items();
 }
@@ -1465,23 +1472,19 @@ mod commands {
     pub async fn set_dock_prefs(
         app: AppHandle,
         patch: serde_json::Map<String, Value>,
-    ) -> Result<Value, String> {
-        let enabled = patch.get("enabled").and_then(Value::as_bool);
-        let mut merged = crate::dock::patch_prefs(patch).map_err(|e| e.to_string())?;
-        if let Some(enabled) = enabled {
-            super::set_dock_enabled(&app, enabled);
-            // `set_dock_enabled` persists the key itself, so read it back rather than
-            // reporting the value we asked for and a failed write nobody saw.
-            merged = crate::dock::read_prefs();
+    ) -> Result<(), String> {
+        let toggled = patch.get("enabled").is_some_and(Value::is_boolean);
+        crate::dock::patch_prefs(patch).map_err(|e| e.to_string())?;
+        if toggled {
+            super::apply_dock_enabled(&app);
         }
         // The rail's own window is sized from the scale, so the geometry has to be redone
         // here; the page re-renders from the event.
         crate::dock::prefs_changed(&app);
-        let value = Value::Object(merged);
-        if enabled.is_none() {
-            let _ = app.emit("codeburn://dock-settings-changed", &value);
+        if !toggled {
+            let _ = app.emit("codeburn://dock-settings-changed", ());
         }
-        Ok(value)
+        Ok(())
     }
 
     /// The popover's More menu comes through here; the tray items call `settings::open`

@@ -16,8 +16,8 @@ import { dockPeriods, type QuotaState } from '../lib/quota'
 import { windowSecondsForLabel } from '../lib/plan'
 import {
   DEFAULT_DOCK_PREFS, DOCK_CLAUDE_PROFILES, DOCK_DETAIL_THEMES, DOCK_GAUGE_SHAPES, DOCK_RESET_TIME_MIN_PERCENT, DOCK_SCALE_MAX, DOCK_SCALE_MIN, DOCK_SCALE_STEP,
-  DOCK_THEMES, canDeselect, dockProviderAccounts, dockProviderAvailable, dockWindowMode, loadDockPrefs,
-  manageableProviders, onDockPrefsChanged, restingProvider, writeDockPrefs, type DockPrefs, type DockWindowMode,
+  DOCK_THEMES, canDeselect, dockProviderAccounts, dockProviderAvailable, dockWindowMode,
+  manageableProviders, restingProvider, subscribeDockPrefs, writeDockPrefs, type DockPrefs, type DockWindowMode,
 } from '../lib/dockPrefs'
 import {
   addClaudeAccount, cliMessage, loadClaudeAccounts, renameClaudeAccount, subscribeClaudeAccounts, type ClaudeAccount,
@@ -324,15 +324,12 @@ function periodLabel(label: string): string {
 function CapacityDockSection({ quota }: { quota: QuotaState }) {
   const [prefs, setPrefs] = useState<DockPrefs>(DEFAULT_DOCK_PREFS)
 
-  useEffect(() => {
-    void loadDockPrefs().then(setPrefs)
-    return onDockPrefsChanged(setPrefs)
-  }, [])
+  useEffect(() => subscribeDockPrefs(setPrefs), [])
 
   const apply = (patch: Partial<DockPrefs>) => {
     // Optimistic, so a slider stays under the pointer; the event corrects it either way.
     setPrefs(current => ({ ...current, ...patch }))
-    void writeDockPrefs(patch).then(setPrefs)
+    void writeDockPrefs(patch)
   }
 
   const isConnected = (id: string) => !quota.retrying && dockProviderAvailable(quota, id)
@@ -598,7 +595,6 @@ function InstaboxWorkspace({ selected, onChange }: { selected: string; onChange:
       const list = await invoke<typeof options>('instabox_workspaces')
       setOptions(list)
       if (!list.length) setMessage('No workspaces found.')
-      else if (selected && !list.some(o => o.id === selected)) setMessage('Saved workspace unavailable.')
     } catch (error) {
       setOptions([])
       setMessage(instaboxMessage(error))
@@ -608,10 +604,11 @@ function InstaboxWorkspace({ selected, onChange }: { selected: string; onChange:
   }
   const saved = selected && !options.some(o => o.id === selected)
     ? [{ id: selected, label: 'Saved workspace' }] : []
+  const unavailable = !loading && options.length > 0 && saved.length > 0
   return (
     <Row
       label="Instabox workspace"
-      hint={message ?? 'Choose a workspace or use the CLI default.'}
+      hint={message ?? (unavailable ? 'Saved workspace unavailable.' : 'Choose a workspace or use the CLI default.')}
       control={
         <>
           <select
