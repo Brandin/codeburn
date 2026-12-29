@@ -53,6 +53,13 @@ function fixture(): MenubarPayload {
         }],
       },
     },
+    claudeConfigs: {
+      selectedId: null,
+      options: [
+        { id: 'claude-config:1', label: 'Default Claude', path: '/Users/me/.claude' },
+        { id: 'claude-config:2', label: 'claude-secret-client', path: '/Users/me/.claude-secret-client' },
+      ],
+    },
   } as unknown as MenubarPayload
 }
 
@@ -70,9 +77,41 @@ describe('sanitizeForSharing', () => {
     expect(clean.history.timeline?.points[0]!.models).toHaveLength(1)
   })
 
+  it('does not send account or project splits in an overview or nested device payload', () => {
+    const payload = fixture()
+    payload.overview = { splits: { account: { rows: [{ name: 'private-login' }] } } } as unknown as MenubarPayload['overview']
+    payload.combinedDevices = [{ id: 'local', name: 'Here', local: true, payload: fixture() }]
+    expect(JSON.stringify(sanitizeForSharing(payload))).not.toMatch(/private-login|secret-project/)
+  })
+
   it('leaks no project name anywhere in the shared payload', () => {
     const clean = sanitizeForSharing(fixture())
     expect(JSON.stringify(clean)).not.toContain('secret-project')
+  })
+
+  it('only accepts real calendar dates as the sender day and leaves older points undated', () => {
+    const payload = fixture()
+    const timeline = payload.history.timeline!
+    const point = timeline.points[0]!
+    timeline.points = [point, ...['2026-06-01', '2026-02-31', 'private-login'].map(senderDay => ({ ...point, senderDay }))]
+    const clean = sanitizeForSharing(payload)
+    expect(clean.history.timeline!.points.map(p => p.senderDay)).toEqual([undefined, '2026-06-01', undefined, undefined])
+  })
+
+  it('drops labels or extra fields in place of anonymous invoice evidence', () => {
+    const payload = fixture()
+    const invoice = 'a'.repeat(64)
+    payload.history.platformCosts = [
+      ['2026-06-01', 7, true, invoice],
+      ['2026-06-02', 3, true, 'login-label'],
+      ['2026-06-03', 2, true, invoice, 'private-account'] as unknown as [string, number, boolean, string],
+      ['2026-06-04', 8, true, invoice, 2],
+      ['2026-06-05', 8, true, invoice, -2],
+      ['2026-06-06', 8, true, invoice, Infinity],
+    ]
+    expect(sanitizeForSharing(payload).history.platformCosts).toEqual([['2026-06-01', 7, true, invoice], ['2026-06-04', 8, true, invoice, 2]])
+    Object.assign(payload.history, { platformCosts: { name: 'private-account' } })
+    expect(sanitizeForSharing(payload).history.platformCosts).toBeUndefined()
   })
 
   it('drops the per-branch rows: branch names encode tickets, customers and codenames', () => {
@@ -84,6 +123,13 @@ describe('sanitizeForSharing', () => {
   it('leaks no working-directory key from the session rows', () => {
     const clean = sanitizeForSharing(fixture())
     expect(JSON.stringify(clean)).not.toContain('-Users-me-Projects-secret-project')
+  })
+
+  it('drops the Claude folder selector: it names each folder and its full path', () => {
+    const clean = sanitizeForSharing(fixture())
+    expect(clean.claudeConfigs).toBeUndefined()
+    expect(JSON.stringify(clean)).not.toContain('secret-client')
+    expect(JSON.stringify(clean)).not.toContain('/Users/me')
   })
 
   it('drops the pull-request rows: their urls and labels name the repository', () => {

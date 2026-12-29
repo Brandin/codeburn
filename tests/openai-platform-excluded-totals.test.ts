@@ -1,10 +1,13 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { buildDurablePeriod, buildMenubarPayloadForRange, excludeAggregateOnlyFromDays, excludedProviderTotals, providerAccountsForPeriod } from '../src/usage-aggregator.js'
+import { buildDurablePeriod, buildMenubarPayloadForRange, costByTool, excludeAggregateOnlyFromDays, excludedProviderTotals, providerAccountsForPeriod } from '../src/usage-aggregator.js'
 import { aggregateProjectsIntoDays } from '../src/day-aggregator.js'
 import { getDateRange } from '../src/cli-date.js'
 import { loadPricing } from '../src/models.js'
 import { setIncludeGatewayInTotals, setIncludeOpenAIPlatformInTotals } from '../src/config.js'
+import { summarizeDeviceUsage, type DeviceUsage } from '../src/sharing/host.js'
+import { jointChart, jointHistory } from '../src/sharing/joint.js'
+import { sanitizeForSharing } from '../src/sharing/sanitize.js'
 import type { DailyCache } from '../src/daily-cache.js'
 import { renderOverview } from '../src/overview.js'
 import { excludedProviderNotes } from '../src/format.js'
@@ -35,7 +38,7 @@ const LOCAL_MODEL = 'gpt-4o'
 const ts = new Date().toISOString()
 const emptyCat = { turns: 0, costUSD: 0, savingsUSD: 0, retries: 0, editTurns: 0, oneShotTurns: 0 }
 
-type CallOpts = { requestCount?: number; account?: string; timestamp?: string }
+type CallOpts = { requestCount?: number; account?: string; timestamp?: string; chargeModel?: string }
 
 function modelFor(provider: string): string {
   if (provider === 'openai-platform') return PLATFORM_MODEL
@@ -69,6 +72,7 @@ function makeCall(provider: string, costUSD: number, key: string, opts: CallOpts
     deduplicationKey: key,
     ...(opts.requestCount != null ? { requestCount: opts.requestCount } : {}),
     ...(opts.account ? { account: opts.account } : {}),
+    ...(opts.chargeModel ? { platformCharges: [{ source: 'token', model: opts.chargeModel, cost: costUSD }] } : {}),
   }
 }
 
@@ -268,6 +272,51 @@ describe('openai-platform: org usage is shown but not totalled', () => {
 
     const durable = await buildDurablePeriod(getDateRange('today'), opts)
     expect(durable.excludedProviders).toEqual([])
+  })
+
+  it('counts an included Platform invoice once across the paired headline, forecast days and hourly chart', async () => {
+    setIncludeOpenAIPlatformInTotals(true)
+    const invoice = makeProject('openai-platform', 'Private invoice project', 7, 'private-bill', { account: 'private-login' })
+    const period = getDateRange('today')
+    corpus = [makeProject('claude', 'first', 2, 'a'), invoice]
+    const local = await buildMenubarPayloadForRange(period, { ...opts, overview: true })
+    corpus = [makeProject('codex', 'second', 3, 'b'), invoice]
+    const remote = sanitizeForSharing(await buildMenubarPayloadForRange(period, { ...opts, timeline: true }))
+    const devices: DeviceUsage[] = [
+      { id: 'peer', name: 'Laptop', local: false, payload: remote },
+      { id: 'local', name: 'Here', local: true, payload: local },
+    ]
+    const summary = summarizeDeviceUsage(devices)
+    expect.soft(summary.combined.cost).toBe(12)
+    expect.soft(summary.perDevice.map(row => row.cost)).toEqual([3, 9])
+    expect.soft(jointHistory(devices)).toMatchObject([{ cost: 12 }])
+    const chart = jointChart(devices, local.overview!)
+    expect.soft(chart.total.cost).toBe(12)
+    expect.soft(chart.daily).toMatchObject([{ cost: 12 }])
+    expect(chart.split.cells.reduce((sum, cell) => sum + cell[2], 0)).toBe(5)
+    expect(chart.unplaced?.cost).toBe(7)
+    expect([local.current.cost, remote.current.cost]).toEqual([9, 10])
+    expect(JSON.stringify(remote)).not.toMatch(/Private invoice project|private-login|private-bill/)
+  })
+
+  it('keeps distinct same-day bills and credits when only one invoice overlaps across differently named keys', async () => {
+    setIncludeOpenAIPlatformInTotals(true)
+    const period = getDateRange('today')
+    const bill = (account: string, cost: number, chargeModel: string) =>
+      makeProject('openai-platform', 'Private ' + account, cost, 'key-' + account, { account, chargeModel })
+    corpus = [bill('here-key', 7, 'gpt-4.1'), bill('second-key', 7, 'gpt-4o')]
+    const local = await buildMenubarPayloadForRange(period, { ...opts, overview: true })
+    corpus = [bill('other-key', 7, 'gpt-4.1'), bill('credit-key', -2, 'credit'), bill('third-key', 7, 'gpt-5')]
+    const peer = sanitizeForSharing(await buildMenubarPayloadForRange(period, { ...opts, timeline: true }))
+    const devices: DeviceUsage[] = [
+      { id: 'local', name: 'Here', local: true, payload: local },
+      { id: 'peer', name: 'Laptop', local: false, payload: peer },
+    ]
+    expect([local.current.cost, peer.current.cost]).toEqual([14, 12])
+    expect.soft(summarizeDeviceUsage(devices).combined.cost).toBe(19)
+    expect.soft(jointHistory(devices)).toMatchObject([{ cost: 19 }])
+    expect.soft(jointChart(devices, local.overview!)).toMatchObject({ total: { cost: 19 }, unplaced: { cost: 19 } })
+    expect(JSON.stringify(peer)).not.toMatch(/Private |other-key|credit-key|third-key|key-other/)
   })
 
   it('leaves --provider openai-platform reporting the full amount', async () => {
@@ -499,6 +548,8 @@ describe('vercel-gateway + openai-platform: every opt-in combination reconciles'
       expect(payload.current.topActivities.reduce((s, a) => s + a.cost, 0)).toBeCloseTo(expected, 8)
       expect(payload.current.topProjects.reduce((s, p) => s + p.cost, 0)).toBeCloseTo(expected, 8)
       expect(payload.history.daily.reduce((s, d) => s + d.cost, 0)).toBeCloseTo(expected, 8)
+      expect(sanitizeForSharing(payload).history.platformCosts).toEqual(platform
+        ? [[payload.history.daily[0]!.date, PLATFORM_COST, true, expect.stringMatching(/^[a-f0-9]{64}$/)]] : undefined)
 
       const durable = await buildDurablePeriod(getDateRange('today'), opts)
       expect(durable.data.cost).toBeCloseTo(expected, 8)
@@ -520,6 +571,25 @@ describe('vercel-gateway + openai-platform: every opt-in combination reconciles'
 
       const corpusTotal = excludeAggregateOnlyProjects(corpus, 'all').reduce((s, p) => s + p.totalCostUSD, 0)
       expect(corpusTotal).toBeCloseTo(expected, 8)
+    })
+
+    it(`${name}: the terminal chart and month report use the same billing choices`, async () => {
+      cachedDays = aggregateProjectsIntoDays([gatewayProject(), platformProject(), localProject()], yesterdayKey)
+      setIncludeGatewayInTotals(gateway)
+      setIncludeOpenAIPlatformInTotals(platform)
+      const period = getDateRange('week')
+      const { overview } = await buildMenubarPayloadForRange(period, { ...opts, overview: true })
+      const rows = overview!.splits.tool.rows
+      expect(rows.reduce((sum, row) => sum + row.cost, 0)).toBeCloseTo(expected)
+      for (const id of excluded) expect(rows.some(row => (row.key ?? row.name) === id)).toBe(false)
+      const totals = costByTool(await buildDurablePeriod(period, opts))
+      expect(Object.keys(totals).filter(id => totals[id]!.excludedFromTotal).sort()).toEqual([...excluded].sort())
+      const end = new Date(), start = new Date(end)
+      start.setDate(start.getDate() - 90)
+      const long = await buildMenubarPayloadForRange({ range: { start, end }, label: '91 days' }, { ...opts, overview: true })
+      const months = long.overview!.months!
+      expect(months.reduce((sum, [, , cost]) => sum + cost, 0)).toBeCloseTo(expected)
+      for (const id of excluded) expect(months.some(([, tool]) => tool === id)).toBe(false)
     })
 
     it(`${name}: sealed days re-include with no re-fetch`, async () => {

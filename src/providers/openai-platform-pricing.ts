@@ -18,10 +18,20 @@ function matchUsageModel(name: string, dayUsage: ReadonlyMap<string, unknown>): 
   return undefined
 }
 
+// A Costs description can contain free text. Keep only a recognized token
+// kind after the model name, never the description or an arbitrary suffix.
+const TOKEN_KINDS = ['input', 'output', 'cached input', 'cache write', 'cache read'] as const
+export function platformTokenKind(value: unknown) {
+  if (typeof value !== 'string') return undefined
+  const kind = value.trim().toLowerCase().replace(/ tokens?$/, '')
+  return TOKEN_KINDS.find(candidate => candidate === kind)
+}
+
 export type PlatformCharge = {
   model: string
   cost: number
   source: 'token' | 'other'
+  kind?: typeof TOKEN_KINDS[number]
   // Coverage belongs to the bill we received. An outage cannot settle a
   // partial bill, and a replacement storage line cannot inherit coverage.
   settled?: true
@@ -33,6 +43,8 @@ export type PlatformPrice = { row: string; utcDay?: string; isLocalSavings?: tru
   model: string | null
   cost: number
   source: 'estimated'
+  // Keep the Usage counters together before display aliases fold models.
+  usage?: [calls: number, input: number, output: number, read: number, written: number]
 })
 
 /** Match one UTC bucket against actual Usage only. Keep the original lines

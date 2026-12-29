@@ -1,7 +1,8 @@
 import { Chalk } from 'chalk'
-import { maxOf } from './math-utils.js'
+import stripAnsi from 'strip-ansi'
 
-export type TableColumn = { header: string; right?: boolean }
+import { maxOf } from './math-utils.js'
+import { cut, textWidth, wrap } from './terminal/draw/text.js'
 
 /** A row whose text runs from column `lead.length` to the table's right edge,
  *  word-wrapped to that width: a note too long for one column. `lead` fills
@@ -9,88 +10,101 @@ export type TableColumn = { header: string; right?: boolean }
 export type TableSpanRow = { lead: string[]; span: string }
 export type TableRow = string[] | TableSpanRow
 
-// Visible width, ignoring ANSI color codes, so padding stays aligned.
-function vlen(s: string): number {
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/\[[0-9;]*m/g, '').length
+export type TableColumn = {
+  header: string
+  right?: boolean
+  /// A name that may be cut to this many cells where the table is wider than the terminal.
+  min?: number
+  /// Left out where cutting names isn't enough, the highest number first.
+  leaves?: number
 }
 
-function isSpan(row: TableRow): row is TableSpanRow {
-  return !Array.isArray(row)
+/// Text that goes to a file or another program is never cut or left out.
+export function terminalWidth(): number {
+  return process.stdout.columns || Infinity
 }
 
-/** `text` in lines of at most `width` characters, broken at spaces. A word
- *  longer than the width (a URL) keeps a line of its own, unbroken. */
-export function wrapText(text: string, width: number): string[] {
-  const words = text.split(/\s+/).filter(Boolean)
-  if (words.length === 0) return ['']
-  const lines: string[] = []
-  let line = ''
-  for (const word of words) {
-    if (!line) line = word
-    else if (vlen(line) + 1 + vlen(word) <= width) line += ` ${word}`
-    else { lines.push(line); line = word }
-  }
-  lines.push(line)
-  return lines
+const cells = (text: string): number => textWidth(stripAnsi(text))
+const sum = (values: number[]): number => values.reduce((total, value) => total + value, 0)
+const measured = (columns: TableColumn[], rows: TableRow[]) => columns.map((column, i) => ({ ...column, i, width: maxOf(rows.map(row => cells((Array.isArray(row) ? row : row.lead)[i] ?? '')), cells(column.header)) }))
+const frame = (count: number, padding: number): number => count * (2 * padding + 1) + 1
+
+/// The room a table needs with nothing cut or left out.
+export function tableWidth(columns: TableColumn[], rows: TableRow[]): number {
+  return sum(measured(columns, rows).map(({ width }) => width)) + frame(columns.length, 1)
 }
 
-// Box-drawing table with roomy 2-space cell padding, right-aligned numeric
-// columns, and optional bold rows (e.g. a Combined/total row). Color is
-// auto-detected; pass color:false to force plain text.
-//
-// The column widths come from the headers and the ordinary rows. A span row
-// wraps to the width those leave it, widened to `minSpanWidth` and to its
-// longest word when narrower, so a long note never stretches the table into
-// one line hundreds of columns wide.
+/// Box-drawing table with right-aligned numeric columns and optional bold rows (e.g. a Combined/total row). In a
+/// terminal too narrow for it, it gives up its roomy padding, then letters of names, then whole columns, which it
+/// names below. Color is auto-detected; pass color:false to force plain text.
 export function renderTable(
   columns: TableColumn[],
   rows: TableRow[],
-  opts: { color?: boolean; boldRows?: ReadonlySet<number>; minSpanWidth?: number } = {},
+  opts: { color?: boolean; boldRows?: ReadonlySet<number>; minSpanWidth?: number; width?: number } = {},
 ): string {
   const c = new Chalk(opts.color === false ? { level: 0 } : {})
   const bold = opts.boldRows ?? new Set<number>()
-  const cellsOf = (row: TableRow): string[] => (isSpan(row) ? row.lead : row)
-  const widths = columns.map((col, i) => maxOf(rows.map((r) => vlen(cellsOf(r)[i] ?? '')), vlen(col.header)))
-  const gap = '  '
-  const sep = gap + '│' + gap
-  const spanWidth = (from: number): number =>
-    widths.slice(from).reduce((sum, w) => sum + w, 0) + sep.length * (columns.length - 1 - from)
+  const room = opts.width ?? terminalWidth()
+  const all = measured(columns, rows)
+  const padding = sum(all.map(column => column.width)) + frame(all.length, 2) <= room ? 2 : 1
+
+  let shown = all
+  const least = (): number => sum(shown.map(({ width, min }) => min === undefined ? width : Math.min(min, width))) + frame(shown.length, padding)
+  for (const column of all.filter(({ leaves }) => leaves !== undefined).sort((a, b) => b.leaves! - a.leaves!)) {
+    if (least() <= room) break
+    shown = shown.filter(one => one !== column)
+  }
+  const left = all.filter(column => !shown.includes(column)).map(column => column.header)
+  for (let over = sum(shown.map(column => column.width)) + frame(shown.length, padding) - room; over > 0; over--) {
+    const widest = shown.filter(({ width, min }) => min !== undefined && width > min).sort((a, b) => b.width - a.width)[0]
+    if (!widest) break
+    widest.width--
+  }
+
+  const spanStart = (row: TableSpanRow) => Math.min(row.lead.length, shown.length - 1)
+  const spanWidth = (from: number) => sum(shown.slice(from).map(column => column.width))
+    + (shown.length - from - 1) * (padding * 2 + 1)
+  // Use spare room for billing links without widening a narrow terminal.
   for (const row of rows) {
-    if (!isSpan(row)) continue
-    const from = Math.min(row.lead.length, columns.length - 1)
-    const longestWord = maxOf(row.span.split(/\s+/).map(vlen), 0)
-    const wanted = Math.max(opts.minSpanWidth ?? 0, longestWord)
-    const short = wanted - spanWidth(from)
-    if (short > 0) widths[from] = widths[from]! + short
+    if (Array.isArray(row)) continue
+    const from = spanStart(row)
+    const desired = Math.max(opts.minSpanWidth ?? 0, maxOf(row.span.split(/\s+/).map(cells), 0))
+    const remaining = room - frame(shown.length, padding) - sum(shown.map(column => column.width))
+    shown[from]!.width += Math.max(0, Math.min(remaining, desired - spanWidth(from)))
   }
-  const pad = (s: string, w: number, right?: boolean): string => {
-    const fill = ' '.repeat(Math.max(0, w - vlen(s)))
-    return right ? fill + s : s + fill
-  }
-  const bar = (l: string, mid: string, r: string): string => l + widths.map((w) => '─'.repeat(w + 4)).join(mid) + r
-  const line = (cells: string[], makeBold: boolean): string =>
-    '│' + gap + columns.map((col, i) => {
-      const padded = pad(cells[i] ?? '', widths[i]!, col.right)
-      return makeBold ? c.bold(padded) : padded
-    }).join(sep) + gap + '│'
-  const spanLines = (row: TableSpanRow, makeBold: boolean): string[] => {
-    const from = Math.min(row.lead.length, columns.length - 1)
+  const gap = ' '.repeat(padding)
+  const bar = (from: string, between: string, to: string): string => from + shown.map(({ width }) => '─'.repeat(width + 2 * padding)).join(between) + to
+  const line = (row: string[], isBold: boolean, layout = shown): string => `│${gap}${layout.map(({ i, width, right }) => {
+    const text = cells(row[i] ?? '') > width ? cut(stripAnsi(row[i]!), width) : row[i] ?? ''
+    const fill = ' '.repeat(Math.max(0, width - cells(text)))
+    const cell = right ? fill + text : text + fill
+    return isBold ? c.bold(cell) : cell
+  }).join(`${gap}│${gap}`)}${gap}│`
+  const spanLines = (row: TableSpanRow, makeBold: boolean) => {
+    const from = spanStart(row)
     const width = spanWidth(from)
-    return wrapText(row.span, width).map((text, n) => {
-      const lead = columns.slice(0, from).map((col, i) => {
-        const padded = pad(n === 0 ? row.lead[i] ?? '' : '', widths[i]!, col.right)
-        return makeBold ? c.bold(padded) : padded
-      })
-      const body = makeBold ? c.bold(pad(text, width)) : pad(text, width)
-      return '│' + gap + [...lead, body].join(sep) + gap + '│'
+    const layout = [...shown.slice(0, from), { header: '', i: columns.length, width }]
+    return wrap(row.span, width).map((text, index) => {
+      const fields = index ? [] : [...row.lead]
+      fields[columns.length] = text
+      return line(fields, makeBold, layout)
     })
   }
   return [
     bar('┌', '┬', '┐'),
-    line(columns.map((col) => col.header), false),
+    line(columns.map(column => column.header), false),
     bar('├', '┼', '┤'),
-    ...rows.flatMap((r, i) => (isSpan(r) ? spanLines(r, bold.has(i)) : [line(r, bold.has(i))])),
+    ...rows.flatMap((r, i) => Array.isArray(r) ? [line(r, bold.has(i))] : spanLines(r, bold.has(i))),
     bar('└', '┴', '┘'),
+    ...(left.length ? [wrapLines(`No room for ${left.join(', ')}. A wider window shows ${left.length === 1 ? 'it' : 'them'}.`, room)] : []),
   ].join('\n')
+}
+
+/// Notes under a table, broken between words. What belongs to a "- " point or to a label with room behind it stays there.
+export function wrapLines(text: string, room = terminalWidth()): string {
+  return text.split('\n').flatMap(line => {
+    if (textWidth(line) <= room) return [line]
+    const start = /^(?:.* {2,})?(?:- )?/.exec(line)![0]
+    return wrap(line.slice(start.length), room - start.length).map((part, i) => (i ? ' '.repeat(start.length) : start) + part)
+  }).join('\n')
 }

@@ -1,4 +1,11 @@
 import type { MenubarPayload } from '../menubar-json.js'
+import { validPlatformBill } from './billing.js'
+
+function validSenderDay(day: string | undefined): boolean {
+  if (typeof day !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(day)) return false
+  const date = new Date(day)
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(day)
+}
 
 // Strip identifying detail before usage leaves the device. We never share
 // project names, branch names, file paths, or per-session detail (the strongest
@@ -9,10 +16,12 @@ import type { MenubarPayload } from '../menubar-json.js'
 export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
   // Older peers may predate the history field even though current producers
   // always include it, so keep the boundary tolerant while sanitizing.
-  const timeline = payload.history?.timeline
+  const { timeline, platformCosts, ...history } = payload.history ?? {}
   // Live sessions name the project and branch in flight, the most identifying
-  // block of all.
-  const { liveSessions: _liveSessions, ...rest } = payload
+  // block of all. The Claude folder selector holds each folder's name and full
+  // path. Overview splits and nested device payloads can contain both.
+  const { liveSessions: _liveSessions, claudeConfigs: _claudeConfigs, overview: _overview,
+    combined: _combined, combinedDevices: _devices, ...rest } = payload
   // Per-branch rows are keyed by the raw git branch, which encodes ticket ids,
   // customer names and feature codenames as readily as a project name does, so
   // they leave with the project and session rows rather than travelling verbatim.
@@ -33,12 +42,17 @@ export function sanitizeForSharing(payload: MenubarPayload): MenubarPayload {
       topSessions: [],
     },
     history: {
-      ...payload.history,
+      ...history,
+      ...(Array.isArray(platformCosts) ? { platformCosts: platformCosts.filter(validPlatformBill) } : {}),
       ...(timeline ? {
         timeline: {
           ...timeline,
           sessionSeries: [],
-          points: timeline.points.map(point => ({ ...point, sessions: [] })),
+          points: timeline.points.map(point => {
+            const clean = { ...point, sessions: [] }
+            if (!validSenderDay(clean.senderDay)) delete clean.senderDay
+            return clean
+          }),
         },
       } : {}),
     },

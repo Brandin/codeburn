@@ -254,7 +254,7 @@ describe('day merges carry the split with its slice', () => {
 
 describe('daily cache version for the account split', () => {
   // v115 can already have an account split, but the wrong login owned the calls.
-  it.each([76, 77, 103, 114, 115])('re-derives a v%i day to pick up the split and carries days without sources', async previous => {
+  it.each([76, 77, 103, 114, 115, 116, 120])('re-derives a v%i day to pick up the split and carries days without sources', async previous => {
     const settled = daysAgo(10)
     const gone = daysAgo(12)
     const stale = previous === 115 ? { [PERSONAL]: share(5, 3) } : undefined
@@ -289,20 +289,20 @@ describe('daily cache version for the account split', () => {
       days: [dayOf(daysAgo(10), { codex: slice(5, 3) })], complete: true, watermarkTrusted: true,
     }))
     const loaded = await loadDailyCache()
-    expect(loaded.version).toBe(116)
+    expect(loaded.version).toBe(DAILY_CACHE_VERSION)
     expect(loaded.complete).toBe(false)
     expect(loaded.days[0]!.carried).toBe(true)
   })
 
-  it('keeps both account shares when only the local v80 cache still has the day', async () => {
+  it.each([80, 116])('keeps both account shares when only the local v%i cache still has the day', async previous => {
     const accounts = { [PERSONAL]: share(3, 2), [BUSINESS]: share(2, 1) }
     const date = daysAgo(12)
-    await writeFile(join(cacheRoot, 'daily-cache.v80.json'), JSON.stringify({
-      version: 80, savingsConfigHash: 'cfg', tzKey: currentTzKey(), lastComputedDate: daysAgo(1),
+    await writeFile(join(cacheRoot, `daily-cache.v${previous}.json`), JSON.stringify({
+      version: previous, savingsConfigHash: 'cfg', tzKey: currentTzKey(), lastComputedDate: daysAgo(1),
       days: [dayOf(date, { codex: slice(5, 3, accounts) })], complete: true, watermarkTrusted: true,
     }))
     const hydrated = await ensureCacheHydrated(async () => [], () => [], 'cfg', () => true)
-    expect(hydrated.version).toBe(116)
+    expect(hydrated.version).toBe(DAILY_CACHE_VERSION)
     expect(hydrated.days.find(day => day.date === date)?.providers.codex).toMatchObject({ cost: 5, calls: 3, accounts })
   })
 })

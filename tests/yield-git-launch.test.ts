@@ -73,7 +73,7 @@ it('keeps parent secrets and search paths out of attribution Git launches', asyn
   expect(Object.keys(env).filter(key => env[key] === marker)).toEqual([])
   expect(file).toBe('/usr/bin/git')
   expect(env.PATH).toBe('/usr/bin:/bin')
-  expect(args).toEqual(['-c', 'log.showSignature=false', '-c', 'protocol.allow=never', 'rev-parse', '--is-inside-work-tree', '--git-common-dir'])
+  expect(args).toEqual(['-c', 'log.showSignature=false', '-c', 'protocol.allow=never', '-c', 'core.fsmonitor=false', '-c', 'diff.submodule=short', 'rev-parse', '--is-inside-work-tree', '--git-common-dir'])
   expect(env).toMatchObject({
     HOME: process.env.HOME, TMPDIR: cwd, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '',
     GIT_CONFIG_KEY_1: 'safe.directory', GIT_CONFIG_VALUE_1: cwd,

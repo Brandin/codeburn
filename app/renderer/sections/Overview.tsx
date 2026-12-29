@@ -506,8 +506,7 @@ function RoutingWhatIf({ routing, onNavigate }: {
   )
 }
 
-function deriveStats(data: MenubarPayload, now: Date, anchorKey = localDateKey(now)) {
-  const daily = data.history.daily
+function deriveStats(daily: DailyHistoryEntry[], now: Date, anchorKey = localDateKey(now)) {
   const todayKey = localDateKey(now)
   const todayEntry = daily.find(day => day.date === todayKey)
   const monthPrefix = todayKey.slice(0, 7)
@@ -1177,9 +1176,8 @@ export function OverviewContent({
 
   const now = new Date()
   const rangeActive = !!range
-  // Combined scope shows the paired-device aggregate in the hero KPIs, mirroring
-  // the menubar. Only the hero totals are aggregated; the detailed panels below
-  // (daily chart, models) stay local — the combined payload carries totals only.
+  // The hero, charts and forecast share a scope. Older CLIs only supplied
+  // aggregate totals. The local model audit still uses local rows.
   const combined = scope === 'combined' ? data.combined : undefined
   // One generation behind every period the user can switch to. `periodTotals`
   // is emitted only for an unscoped, unfiltered request, so its presence on THIS
@@ -1222,16 +1220,17 @@ export function OverviewContent({
   const animateKey = heroSelectionKey
   const anchorKey = rangeActive ? range.to : localDateKey(now)
   const anchorIsToday = anchorKey === localDateKey(now)
-  const stats = deriveStats(data, now, anchorKey)
-  const periodDaily = sliceDailyToPeriod(data.history.daily, period, now)
+  const daily = combined?.daily ?? data.history.daily
+  const stats = deriveStats(daily, now, anchorKey)
+  const periodDaily = sliceDailyToPeriod(daily, period, now)
   // Daily chart: contiguous zero-filled calendar window. A custom range spans
   // [from..to]; otherwise the trend covers at least the last 30 days, extended
   // back to the earliest active day already in the period window.
   const defaultChartStart = localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29))
   const chartDaily = rangeActive
-    ? contiguousDailyWindow(data.history.daily, range.from, range.to)
+    ? contiguousDailyWindow(daily, range.from, range.to)
     : contiguousDailyWindow(
-        data.history.daily,
+        daily,
         periodDaily[0] && periodDaily[0].date < defaultChartStart ? periodDaily[0].date : defaultChartStart,
         localDateKey(now),
       )
@@ -1261,8 +1260,8 @@ export function OverviewContent({
     ? topModelsToAggregated(genModels)
     : provider !== 'all' || topModelsCarryCounts
       ? topModelsToAggregated(data.current.topModels)
-      : aggregateModels(rangeActive ? sliceDailyToRange(data.history.daily, range.from, range.to) : periodDaily)
-  const recent14 = data.history.daily.slice(-14)
+      : aggregateModels(rangeActive ? sliceDailyToRange(data.history.daily, range.from, range.to) : sliceDailyToPeriod(data.history.daily, period, now))
+  const recent14 = daily.slice(-14)
   const weekNow = mean(recent14.slice(-7).map(day => day.cost))
   const weekPrior = mean(recent14.slice(-14, -7).map(day => day.cost))
   const weeklyPct = weekPrior > 0 ? Math.round(Math.abs((weekNow - weekPrior) / weekPrior * 100)) : null
@@ -1301,7 +1300,7 @@ export function OverviewContent({
         <div className="ov-panel-head">
           <Icon name="circle-dollar-sign" />
           <h3>{combined ? `${t('overview.hero.combined')} · ${data.current.label}` : data.current.label}</h3>
-          <span className="r"><span className="ov-streak">{t('overview.hero.streakPrefix')}<b>{rememberStreak(data.streak) ?? streakDays(data.history.daily, now)}</b>{t('overview.hero.streakSuffix')}</span></span>
+          <span className="r"><span className="ov-streak">{t('overview.hero.streakPrefix')}<b>{combined?.daily ? streakDays(daily, now) : rememberStreak(data.streak) ?? streakDays(daily, now)}</b>{t('overview.hero.streakSuffix')}</span></span>
         </div>
         <div className="ov-card-inner ov-hero-split" aria-label={t('overview.hero.kpiAria')}>
           <div className="ov-hero-main">
@@ -1333,7 +1332,7 @@ export function OverviewContent({
               <div><span>{anchorIsToday ? t('overview.day.vsYesterday') : t('overview.day.vsPreviousDay')}</span><strong className={stats.dayOverDayPct === null ? undefined : `tone-${paceDirection(stats.dayOverDayPct)}`}>{stats.dayOverDayPct === null ? t('overview.common.na') : `${stats.dayOverDayPct >= 0 ? '+' : '-'}${Math.abs(Math.round(stats.dayOverDayPct))}%`}</strong></div>
             </div>
           </div>
-          <ActivityHeatmap daily={data.history.daily} bare />
+          <ActivityHeatmap daily={daily} bare />
           <EfficiencyScorecard current={data.current} bare />
         </div>
       </div>
@@ -1382,8 +1381,8 @@ export function OverviewContent({
       )}
 
       <div className="ov-card ov-panel ov-chart-widget">
-        <div className="ov-panel-head"><Icon name="chart-column" /><h3>{t('overview.chartWidget.dailySpend')}</h3>{data.history.daily.length ? <span className="r"><DailySummaries daily={drawnDaily} anchorIsToday={anchorIsToday} bucketed={chartBucketSize > 1} /></span> : null}</div>
-        <div className="ov-panel-body">{data.history.daily.length ? <DailyChart daily={drawnDaily} bucketed={chartBucketSize > 1} dataStart={dataStartKey(data.history.daily)} animateKey={animateKey} onSelectDay={date => onInvestigate?.({ filters: dayFilters(date) })} /> : <EmptyNote>{t('overview.chartWidget.noSpendYet')}</EmptyNote>}</div>
+        <div className="ov-panel-head"><Icon name="chart-column" /><h3>{t('overview.chartWidget.dailySpend')}</h3>{daily.length ? <span className="r"><DailySummaries daily={drawnDaily} anchorIsToday={anchorIsToday} bucketed={chartBucketSize > 1} /></span> : null}</div>
+        <div className="ov-panel-body">{daily.length ? <DailyChart daily={drawnDaily} bucketed={chartBucketSize > 1} dataStart={dataStartKey(daily)} animateKey={animateKey} onSelectDay={date => onInvestigate?.({ filters: dayFilters(date) })} /> : <EmptyNote>{t('overview.chartWidget.noSpendYet')}</EmptyNote>}</div>
       </div>
 
       <WorkflowCard current={data.current} />

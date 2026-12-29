@@ -8,6 +8,10 @@ import { behavioralCallCount } from './behavioral-weight.js'
 import { formatCost } from './currency.js'
 export { formatCost }
 
+// Ignore floating point residue when adding charges and credits. The money
+// formatter can still describe amounts much smaller than a displayed cent.
+export const hasCost = (usd: number): boolean => Math.abs(usd) > 1e-9
+
 /// Prefix a formatted cost with the estimated marker (`~`) when the figure is
 /// priced from estimated tokens rather than metered. Keeps the marker identical
 /// across the report, overview, and MCP surfaces so a legend line can explain it
@@ -68,6 +72,20 @@ export function excludedProviderNote(provider: string, excludedCostUSD: number):
 /// Every footnote for a period's held-out providers, in the given order.
 export function excludedProviderNotes(excluded: ReadonlyArray<{ provider: string; costUSD: number }>): string[] {
   return excluded.flatMap(e => excludedProviderNote(e.provider, e.costUSD) ?? [])
+}
+
+/// "$25477.82" as "$25,477.82". The digits behind the point stay as they are.
+export const withCommas = (amount: string): string => amount.replace(/(?<!\.\d*)(\d)(?=(\d{3})+(\.|$))/g, '$1,')
+
+/// A moment as lists show it, in the reader's own time. Empty when there is none.
+export function localMinute(iso: string): string {
+  const at = new Date(iso), two = (value: number): string => String(value).padStart(2, '0')
+  return Number.isNaN(at.getTime()) ? '' : `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`
+}
+
+export function fileSize(bytes: number): string {
+  const mb = bytes / 1024 ** 2
+  return mb < 1 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : mb < 1024 ? `${mb.toFixed(1)} MB` : `${(mb / 1024).toFixed(1)} GB`
 }
 
 export function formatTokens(n: number): string {

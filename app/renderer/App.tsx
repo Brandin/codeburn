@@ -42,7 +42,7 @@ import { trackEvent } from './lib/track'
 import { isIdeHost, isMacPlatform, isModifierChord, shortcutLabel } from './lib/platform'
 import { localDateKey, PERIOD_LABELS } from './lib/period'
 import { generationAt } from './lib/generation'
-import { detectedProviders as detectedProviderList, providerLabel, readDisabledProviders, type DetectedProvider } from './lib/providers'
+import { detectedProviders as detectedProviderList, providerLabel, planHistoryEnabled, readDisabledProviders, type DetectedProvider } from './lib/providers'
 import { reportMemoKey } from './lib/reportMemoKey'
 import { persistRefreshValue, readRefreshValue, resolveCadenceMs, useOnBattery, RefreshCadenceContext, type RefreshCadence } from './lib/refreshCadence'
 import { OverviewContent, type InvestigateRequest } from './sections/Overview'
@@ -292,6 +292,10 @@ export function refreshedLabel(lastSuccessAt: number | null, loading: boolean, n
 /** Provides the app-wide refresh cadence (read persisted at boot, applied live)
  *  so every usePolled below reads it as its default interval. */
 export function App() {
+  useEffect(() => {
+    if (!isIdeHost()) void codeburn.watchLimits?.(planHistoryEnabled(), readDisabledProviders()).catch(() => undefined)
+  }, [])
+
   const [refreshValue, setRefreshValue] = useState(readRefreshValue)
   const setValue = useCallback((value: string) => {
     setRefreshValue(value)

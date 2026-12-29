@@ -30,6 +30,12 @@ export const PROVIDER_OWNERS: Record<ProviderName, string> = {
 }
 
 const ALL_PROVIDERS = Object.keys(PROVIDER_NAMES) as ProviderName[]
+export const PLAN_HISTORY_KEY = 'codeburn.planHistory'
+
+export function planHistoryEnabled(): boolean {
+  try { return globalThis.localStorage?.getItem(PLAN_HISTORY_KEY) === 'true' } catch { return false }
+}
+
 const DISABLED_KEY = 'codeburn.quotaDisabled'
 
 /** Display order for quota rows (matches the electron poll order). */

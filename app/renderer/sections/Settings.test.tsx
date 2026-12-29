@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   getDevices: vi.fn<(period: string) => Promise<CombinedUsage>>(),
   getDevicesScan: vi.fn<() => Promise<DeviceScanResult>>(),
   getShareStatus: vi.fn<() => Promise<ShareStatus>>(),
+  watchLimits: vi.fn<() => Promise<void>>(),
   getQuota: vi.fn<(force?: boolean) => Promise<QuotaProvider[]>>(),
   getPlans: vi.fn<(period: string) => Promise<StatusJson>>(),
   getOverview: vi.fn<(period: string, provider: string) => Promise<MenubarPayload>>(),
@@ -94,6 +95,7 @@ describe('Settings', () => {
     mocks.getDevices.mockResolvedValue(devices)
     mocks.getDevicesScan.mockResolvedValue(scan)
     mocks.getShareStatus.mockResolvedValue({ sharing: true, name: 'Studio MacBook Pro', port: 9732, always: false, peers: 1, pending: [] })
+    mocks.watchLimits.mockResolvedValue(undefined)
     mocks.getQuota.mockResolvedValue(quotaProviders)
     mocks.getPlans.mockResolvedValue({ currency: 'EUR', today: { cost: 0, savings: 0, calls: 0 }, month: { cost: 0, savings: 0, calls: 0 }, plans: { claude: { id: 'claude-max', provider: 'claude', budget: 200, spent: 48, percentUsed: 24, status: 'under', projectedMonthEnd: 120, daysUntilReset: 19, periodStart: '2026-07-01', periodEnd: '2026-08-01' } } })
     mocks.getOverview.mockResolvedValue(overview)
@@ -796,6 +798,44 @@ describe('Settings', () => {
     await user.click(screen.getByRole('option', { name: 'Cursor Pro' }))
     await user.click(screen.getByRole('button', { name: 'Add' }))
     expect(mocks.setPlan).toHaveBeenCalledWith('cursor-pro', 'cursor')
+  })
+
+  it.each([undefined, 'false', 'true', 'invalid'])('respects the plan history preference %s and changes it only on request', async saved => {
+    const user = userEvent.setup()
+    if (saved !== undefined) localStorage.setItem('codeburn.planHistory', saved)
+    render(<Settings period="month" />)
+    await user.click(screen.getByRole('button', { name: 'Plans' }))
+    const history = await screen.findByRole('switch', { name: 'Plan history' })
+    expect(history).toHaveAttribute('aria-checked', String(saved === 'true'))
+    expect(mocks.watchLimits).not.toHaveBeenCalled()
+    await user.click(history)
+    expect(mocks.watchLimits).toHaveBeenLastCalledWith(saved !== 'true', [])
+    expect(localStorage.getItem('codeburn.planHistory')).toBe(String(saved !== 'true'))
+    await user.click(screen.getByRole('switch', { name: 'Codex live quota' }))
+    expect(mocks.watchLimits).toHaveBeenLastCalledWith(saved !== 'true', ['codex'])
+  })
+
+  it.each([true, false])('keeps provider changes from racing a pending history save (success: %s)', async success => {
+    const user = userEvent.setup()
+    localStorage.setItem('codeburn.planHistory', 'true')
+    localStorage.setItem('codeburn.quotaDisabled', '["claude"]')
+    let finish!: () => void
+    mocks.watchLimits.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+      finish = () => success ? resolve() : reject(new Error('save failed'))
+    }))
+    render(<Settings period="month" />)
+    await user.click(screen.getByRole('button', { name: 'Plans' }))
+    const history = await screen.findByRole('switch', { name: 'Plan history' })
+    const codex = await screen.findByRole('switch', { name: 'Codex live quota' })
+    await user.click(history)
+    await user.click(codex)
+    expect(mocks.watchLimits.mock.calls).toEqual([[false, ['claude']]])
+    finish()
+    await waitFor(() => expect(history).toBeEnabled())
+    expect(history).toHaveAttribute('aria-checked', String(!success))
+    expect(localStorage.getItem('codeburn.planHistory')).toBe(String(!success))
+    await user.click(codex)
+    expect(mocks.watchLimits).toHaveBeenLastCalledWith(!success, ['claude', 'codex'])
   })
 
   it('shows detected subscriptions with an auto-detected tier and a disconnected hint', async () => {

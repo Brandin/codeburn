@@ -23,7 +23,7 @@ import { projectHidePattern, projectNamedBy, projectPattern, projectVisible } fr
 import { displayVersion, isIdeHost, shortcutLabel } from '../lib/platform'
 import { motionClass } from '../lib/motion'
 import { clearOverviewHeadlines } from '../lib/overviewSnapshot'
-import { accountHint, accountLabel, detectedProviders, PROVIDER_NAMES, QUOTA_PROVIDERS, readDisabledProviders, writeDisabledProviders } from '../lib/providers'
+import { accountHint, accountLabel, detectedProviders, PROVIDER_NAMES, QUOTA_PROVIDERS, PLAN_HISTORY_KEY, planHistoryEnabled, readDisabledProviders, writeDisabledProviders } from '../lib/providers'
 import { REFRESH_OPTIONS, useRefreshCadence } from '../lib/refreshCadence'
 import { reportMemoKey } from '../lib/reportMemoKey'
 import { showToast } from '../lib/toast'
@@ -539,7 +539,7 @@ function planSummaries(status: StatusJson): JsonPlanSummary[] {
   return status.plan ? [status.plan] : []
 }
 
-function DetectedRow({ quota, enabled, onToggle, onReconnect }: { quota: QuotaProvider; enabled: boolean; onToggle: () => void; onReconnect: () => void }) {
+function DetectedRow({ quota, enabled, onToggle, onReconnect }: { quota: QuotaProvider; enabled: boolean; onToggle?: () => void; onReconnect: () => void }) {
   return <div className="about-row">
     <ProviderLogo provider={quota.provider} />
     <span className="tx">{PROVIDER_NAMES[quota.provider]}</span>
@@ -556,7 +556,7 @@ function DetectedRow({ quota, enabled, onToggle, onReconnect }: { quota: QuotaPr
       : quota.connection !== 'connected' && !quota.primary
       ? <span className="r set-status"><span className="set-dot" />{t('plans.quota.waitingOnCli')}</span>
       : <span className="r set-status"><span className="set-dot ok" />{quota.planLabel ?? t('settings.plans.connected')}</span>}
-    <button type="button" role="switch" aria-checked={enabled} aria-label={t('settings.plans.liveQuotaAriaLabel', { provider: PROVIDER_NAMES[quota.provider] })} className={enabled ? 'switch on' : 'switch'} onClick={onToggle}><span className="switch-knob" /></button>
+    <button type="button" role="switch" aria-checked={enabled} aria-label={t('settings.plans.liveQuotaAriaLabel', { provider: PROVIDER_NAMES[quota.provider] })} className={enabled ? 'switch on' : 'switch'} disabled={!onToggle} onClick={onToggle}><span className="switch-knob" /></button>
   </div>
 }
 
@@ -565,6 +565,8 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
   // Steady poll serves cached quota (force=false); ⌘R and the Connect
   // affordance's Refresh force a keychain-allowed fetch, as in Plans.tsx.
   const [reconnectNonce, setReconnectNonce] = useState(0)
+  const [history, setHistory] = useState(planHistoryEnabled)
+  const [savingHistory, setSavingHistory] = useState(false)
   const [disabledProviders, setDisabledProviders] = useState<ProviderName[]>(() => readDisabledProviders())
   const lastForced = useRef(`${userRefreshToken}:${reconnectNonce}`)
   const quota = usePolled<QuotaProvider[]>(() => {
@@ -594,6 +596,19 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
       : [...disabledProviders, provider]
     writeDisabledProviders(next)
     setDisabledProviders(next)
+    void codeburn.watchLimits?.(history, next).catch(toastRejection(t('settings.plans.actionFailed')))
+  }
+  const toggleHistory = async () => {
+    if (!codeburn.watchLimits) return
+    setSavingHistory(true)
+    try {
+      localStorage.setItem(PLAN_HISTORY_KEY, String(!history))
+      await codeburn.watchLimits(!history, disabledProviders)
+      setHistory(!history)
+    } catch {
+      try { localStorage.setItem(PLAN_HISTORY_KEY, String(history)) } catch { /* unavailable */ }
+      showToast(t('settings.plans.actionFailed'), 'error')
+    } finally { setSavingHistory(false) }
   }
   const add = () => {
     const preset = MANUAL_PLAN_PRESETS.find(item => item.id === presetId)!
@@ -615,10 +630,17 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
             key={provider}
             quota={row ?? { provider, connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] }}
             enabled={!disabledProviders.includes(provider)}
-            onToggle={() => toggleProvider(provider)}
+            // Both controls write consent and providers together. Wait for consent to settle.
+            onToggle={savingHistory ? undefined : () => toggleProvider(provider)}
             onReconnect={() => setReconnectNonce(value => value + 1)}
           />
         })}
+        {!isIdeHost() && codeburn.watchLimits && <SettingRow
+          title={t('plans.history.title')}
+          description={t('plans.history.hint')}
+          control={labelId => <button type="button" role="switch" aria-checked={history} aria-labelledby={labelId} disabled={savingHistory}
+            className={history ? 'switch on' : 'switch'} onClick={() => void toggleHistory()}><span className="switch-knob" /></button>}
+        />}
       </div>
     </div>
     <div className="card">

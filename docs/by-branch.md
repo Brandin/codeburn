@@ -2,7 +2,7 @@
 
 The Spend view in CodeBurn Desktop has a **By branch** panel: pick a project and
 see where its AI spend went — per git branch, with the recorded worktrees and
-the individual sessions behind each branch.
+the individual sessions behind each branch. Run `codeburn spend` for the full report.
 
 ## What each branch row shows
 
@@ -21,8 +21,8 @@ the individual sessions behind each branch.
 
 ## Coverage (the fine print, kept visible)
 
-Branch metadata is captured per turn and, today, only Claude transcripts carry
-it. The coverage note under the rows therefore splits the project's spend:
+Branch metadata is captured per turn when a tool records it. The coverage note
+shows how much of the project's spend could be attributed.
 
 - **On branches** — spend attributed to named branches.
 - **Unknown, before first branch** — spend inside a branch-bearing session that
@@ -30,8 +30,8 @@ it. The coverage note under the rows therefore splits the project's spend:
   range still carries forward into the range; only spend that genuinely
   predates every recorded branch lands here. It is *Unknown*, never relabeled
   as `main`.
-- **No branch data** — spend from sessions that never recorded a branch
-  (non-Claude sources). Listed with the providers and session count.
+- **No branch data** lists spend from sessions that never recorded a branch,
+  grouped by provider with session counts.
 
 A session on several branch rows counts **once** in the distinct-session total
 (rows overlap; they are not summed). Costs do reconcile: known + unknown +

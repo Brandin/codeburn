@@ -241,9 +241,10 @@ export function mergeCodexAccounts(
   }
 }
 
-export function readCodexAccount(authPath: string, signal: AbortSignal): ReturnType<typeof fetchCodexQuota> {
+export function readCodexAccount(authPath: string, signal: AbortSignal, background = false): ReturnType<typeof fetchCodexQuota> {
   return fetchCodexQuota({
     signal,
+    background,
     allowKeychain: false,
     authPath,
     openaiAuthPath: `${authPath}.unused-app-support`,

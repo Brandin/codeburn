@@ -6,6 +6,8 @@ import { killAll, reapOrphanServe, resolveCodeburnPath, serveUsage, shutdownAll,
 import { MenubarCompanion, readDockEnabled, STARTUP_APPS_SETTINGS_URL } from './menubar'
 import { MacMenubar, type InstallPhase } from './mac-menubar'
 import { getQuota, quotaService } from './quota'
+import { LimitHistory } from './quota/limit-history'
+import { PlanHistory } from './quota/plan-history'
 import { Telemetry } from './telemetry'
 import { autoUpdateSupported, createAutoUpdateChecker, releaseFeedOverride, type AutoUpdateChecker } from './auto-update'
 import { createCompanionUpdater, type CompanionUpdater, type CompanionUpdateStatus } from './companion-update'
@@ -158,6 +160,12 @@ function registerHandlers(): void {
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, (_event, ...args) => handler(...args))
   }
+  const history = new PlanHistory(quotaService, new LimitHistory(path.join(app.getPath('userData'), 'limit-history.json')))
+  ipcMain.handle('codeburn:watchLimits', (_event, enabled, disabled) => {
+    history.configure(enabled, disabled)
+    return { ok: true, value: undefined }
+  })
+  ipcMain.handle('codeburn:getLimitHistory', async () => ({ ok: true, value: await history.read() }))
   ipcMain.handle('codeburn:chooseDirectory', async () => {
     const res = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
     return { ok: true, value: res.canceled ? null : (res.filePaths[0] ?? null) }

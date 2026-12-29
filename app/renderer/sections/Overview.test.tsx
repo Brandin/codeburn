@@ -951,6 +951,26 @@ describe('Overview', () => {
     expect(screen.queryByText('Saved to date')).not.toBeInTheDocument()
   })
 
+  it('uses the paired daily history for the chart, monthly total and forecast only in combined mode', async () => {
+    const now = new Date(2026, 6, 15, 12)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(now)
+    const payload = makePayload(now)
+    payload.combined = {
+      perDevice: [],
+      combined: { cost: 90, calls: 60, sessions: 2, inputTokens: 0, outputTokens: 0, cacheCreateTokens: 0, cacheReadTokens: 0, totalTokens: 0, deviceCount: 2, reachableCount: 2 },
+      daily: payload.history.daily.map(day => ({ ...day, calls: 2, cost: 3 })),
+    }
+    const props = { period: '30days' as const, provider: 'all', overview: polled(payload) }
+    const { rerender } = render(<OverviewContent {...props} scope="combined" />)
+    const card = (name: string) => within(screen.getByText(name).closest('.ov-card') as HTMLElement)
+    expect(card('Month to date').getByText('$45.00')).toBeInTheDocument()
+    expect(card('Projected month').getByText('$93.00')).toBeInTheDocument()
+    expect(card('Daily spend').getAllByText('$3.00').length).toBeGreaterThan(0)
+    rerender(<OverviewContent {...props} scope="local" />)
+    expect(card('Month to date').getByText('$99.20')).toBeInTheDocument()
+  })
+
   it('shows paired-device aggregate totals in the hero under combined scope', async () => {
     const now = new Date()
     const payload = makePayload(now)

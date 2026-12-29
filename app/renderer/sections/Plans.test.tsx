@@ -7,13 +7,14 @@ import { __resetPolledMemo } from '../hooks/usePolled'
 import type { JsonPlanSummary, QuotaProvider, StatusJson } from '../lib/types'
 import { Plans } from './Plans'
 
-const { getPlans, getQuota } = vi.hoisted(() => ({
+const { getPlans, getQuota, getLimitHistory } = vi.hoisted(() => ({
+  getLimitHistory: vi.fn(),
   getPlans: vi.fn<(period: string) => Promise<StatusJson>>(),
   getQuota: vi.fn<(force?: boolean) => Promise<QuotaProvider[]>>(),
 }))
 vi.mock('../lib/ipc', async orig => {
   const actual = await orig<typeof import('../lib/ipc')>()
-  return { ...actual, codeburn: { getPlans, getQuota } }
+  return { ...actual, codeburn: { getPlans, getQuota, getLimitHistory } }
 })
 
 const periodStart = new Date(2026, 5, 15).toISOString()
@@ -104,6 +105,24 @@ describe('Plans', () => {
     getPlans.mockReset()
     getQuota.mockReset()
     getQuota.mockResolvedValue(quotaProviders())
+  })
+
+  it('shows daily peaks by numbered account only after enabling history', async () => {
+    getPlans.mockResolvedValue(statusWithPlans)
+    const at = new Date(2026, 11, 12, 12).getTime()
+    getLimitHistory.mockResolvedValue([{ provider: 'codex', account: 1, window: 'Weekly', readings: [
+      { at, until: at, usedFraction: 0.31 }, { at: at + 60000, until: at + 60000, usedFraction: 0.62 },
+    ] }])
+    const hidden = render(<Plans period="month" />)
+    await screen.findByText('Max 20x')
+    expect(getLimitHistory).not.toHaveBeenCalled()
+    expect(screen.queryByText('Plan history')).not.toBeInTheDocument()
+    hidden.unmount()
+    localStorage.setItem('codeburn.planHistory', 'true')
+    render(<Plans period="month" />)
+    fireEvent.click(await screen.findByText('Codex · Account 2 · Weekly'))
+    expect(screen.getByText('62%')).toBeVisible()
+    expect(screen.queryByText('31%')).not.toBeInTheDocument()
   })
 
   it('renders live quota windows, tier, severity, disconnected hint, and manual plans below', async () => {

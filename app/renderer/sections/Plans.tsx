@@ -16,7 +16,7 @@ import { accountBadges } from '../lib/accountBadge'
 import { codeburn } from '../lib/ipc'
 import { motionClass } from '../lib/motion'
 import { entryDay, PLATFORM_BILLING_URL, platformUsd, ringLabel, ringUsedPct } from '../lib/openaiPlatform'
-import { PROVIDER_NAMES, PROVIDER_OWNERS, readDisabledProviders } from '../lib/providers'
+import { PROVIDER_NAMES, PROVIDER_OWNERS, planHistoryEnabled, readDisabledProviders } from '../lib/providers'
 import { reportMemoKey } from '../lib/reportMemoKey'
 import type { JsonPlanSummary, Period, PlanId, PlanProvider, PlatformAccountReport, QuotaProvider, QuotaWindow, StatusJson } from '../lib/types'
 import type { SettingsPane } from './Settings'
@@ -208,10 +208,45 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
       <div className={motionClass('body', 'section-fade')}>
         {budgetReport.data && budgetReport.error && <StaleBanner error={budgetReport.error} />}
         {renderQuota(stableQuota, quota.error, reconnect, onNavigate)}
+        {planHistoryEnabled() && codeburn.getLimitHistory && <PlanHistory refreshToken={refreshToken} quota={quota.data} />}
         {renderBudgetPlans(budgetReport.data, budgetReport.error, manualPlans)}
       </div>
     </>
   )
+}
+
+function PlanHistory({ refreshToken, quota }: { refreshToken: number; quota: QuotaProvider[] | null }) {
+  // Keep history out of the report snapshot cache. Read again once a quota refresh settles.
+  const { data, error } = usePolled(() => codeburn.getLimitHistory!(), [refreshToken, quota])
+  const date = new Intl.DateTimeFormat(localeTag(), { year: 'numeric', month: 'short', day: 'numeric' })
+  const percent = new Intl.NumberFormat(localeTag(), { style: 'percent', maximumFractionDigits: 1 })
+  return <Panel title={t('plans.history.title')} right={t('plans.history.peaks')}>
+    {error || !data?.length
+      ? <p className="quota-connection-note">{t(error ? 'plans.quota.unavailable' : data ? 'plans.history.empty' : 'plans.quota.loading')}</p>
+      : data.map(({ provider, account, window, readings }) => {
+        const peaks = new Map<string, number>()
+        const add = (at: number, fraction: number) => {
+          const day = date.format(at)
+          peaks.set(day, Math.max(peaks.get(day) ?? 0, fraction))
+        }
+        for (const reading of readings) {
+          add(reading.at, reading.usedFraction)
+          // Repeated samples at one level are compressed into an interval.
+          const cursor = new Date(reading.at)
+          cursor.setHours(0, 0, 0, 0)
+          while (cursor.setDate(cursor.getDate() + 1) <= reading.until) add(cursor.getTime(), reading.usedFraction)
+        }
+        const label = PROVIDER_NAMES[provider as QuotaProvider['provider']] ?? provider
+        return <details key={JSON.stringify([provider, account, window])} className="plan-history">
+          <summary>{label} · {t('plans.history.account', { number: account + 1 })} · {window}</summary>
+          {[...peaks].reverse().map(([day, peak]) => <div key={day}>
+            <span>{day}</span>
+            <span className="track" aria-hidden="true"><i className={quotaSeverity(peak)} style={{ width: `${peak * 100}%` }} /></span>
+            <span>{percent.format(peak)}</span>
+          </div>)}
+        </details>
+      })}
+  </Panel>
 }
 
 type Navigate = (section: Section, pane?: SettingsPane) => void
@@ -346,12 +381,16 @@ function QuotaContent({ quota, onReconnect }: { quota: QuotaProvider; onReconnec
   )
 }
 
+function quotaSeverity(fraction: number, estimate = false) {
+  return fraction >= 0.9 && !estimate ? 'bad' : fraction >= 0.7 ? 'warn' : 'accent'
+}
+
 /** `estimate` caps the colour at a warning and marks the figure ≈: a ring drawn
  *  from the user's own balance entry is a guess, and a guess never reads as
  *  exhausted. Its caller also holds the fill short of full (ringUsedPct). */
 function QuotaMeter({ window, estimate = false }: { window: QuotaWindow; estimate?: boolean }) {
   const percent = Math.round(window.percent * 100)
-  const severity = window.percent >= 0.9 && !estimate ? 'bad' : window.percent >= 0.7 ? 'warn' : 'accent'
+  const severity = quotaSeverity(window.percent, estimate)
   const reset = formatResetTime(window.resetsAt)
   return (
     <div className="quota-window">
