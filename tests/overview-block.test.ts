@@ -170,6 +170,23 @@ describe('the Overview block', () => {
     expect(cost(block.splits.branch, null)).toBe(5)
   })
 
+  it('caps repriced sessions at the timed spend and keeps cached credits out of the named branch', () => {
+    const date = '2026-12-20'
+    const live = [project('app', [session([{ branch: 'main', calls: [{ at: local(date, '08:00'), cost: 6 }] }])])]
+    const stored = day(date, 1, { tools: { claude: { cost: 3 }, 'openai-platform': { cost: -2 } }, models: { Claude: { cost: 3 } }, projects: { app: 3 }, work: { coding: 3 } })
+    const block = build(period(date, date, [stored], live))
+    expect.soft(block.hours.cells).toEqual([[0, 8, 3]])
+    expect.soft(block.unplaced?.cost).toBe(-2)
+    expect.soft(cost(block.splits.branch, 'main')).toBe(3)
+    expect.soft(cost(block.splits.branch, null)).toBe(-2)
+    expectWhole(block)
+    const expired = build(period(date, '2026-12-21', [stored]))
+    expect.soft(cost(expired.splits.model, 'Claude')).toBe(3)
+    expect.soft(cost(expired.splits.project, 'app')).toBe(3)
+    expect.soft(cost(expired.splits.work, 'Coding')).toBe(3)
+    expectWhole(expired)
+  })
+
   it('carries a branch from turn to turn and tells the same name in two projects apart', () => {
     const at = (h: string): string => local('2026-12-20', h)
     const live = [
@@ -273,6 +290,9 @@ describe('the Overview block', () => {
     for (const split of Object.values(block.splits)) {
       expect(split.rows.reduce((sum, row) => sum + row.cost, 0)).toBe(-2)
     }
+    const offset = build(period('2026-12-20', '2026-12-21', [2, -2].map((cost, i) =>
+      day('2026-12-2' + i, cost, { tools: { 'openai-platform': { cost } } }))))
+    for (const split of Object.values(offset.splits)) expect(split.cells.map(cell => cell[2])).toEqual([2, -2])
   })
 
   it('shows readers of one tool as that tool', () => {

@@ -1,5 +1,5 @@
 import { parseDateRangeFlags, shiftDay } from './cli-date.js'
-import { CARRIED_MODEL_NAME, toDateString, type DailyEntry, type ProjectDayStats } from './daily-cache.js'
+import { CARRIED_MODEL_NAME, platformPeriodPrices, toDateString, type DailyEntry, type ProjectDayStats } from './daily-cache.js'
 import { aggregateProjectsIntoDays } from './day-aggregator.js'
 import { isBehavioralTurn } from './behavioral-weight.js'
 import { hasCost } from './format.js'
@@ -91,7 +91,7 @@ export type OverviewBlock = {
   buckets: Array<string | number>
   /// First day CodeBurn knows anything about.
   firstDay: string | null
-  /// Days with real charges and credits but no requests or net spend.
+  /// Days with activity hidden by offsetting charges in a day or week.
   offsettingDays?: string[]
   total: OverviewTotals
   before: OverviewTotals | null
@@ -257,21 +257,38 @@ function callsOf({ projects, liveProject }: OverviewPeriod, accountOf?: Breakdow
   return list
 }
 
-/// The calls of a period's days, never above what the day itself adds up to: a session priced again since its
-/// day was stored would otherwise put more into a chart than the total beside it.
+/// Cap repriced sessions at the stored spend for timed calls. Each daily
+/// bill has its own total, even if its API supplied no calls on this read.
 function callsWithin(all: Call[], period: OverviewPeriod, input: OverviewInput): Call[] {
-  const days = new Map(period.days.map(day => [day.date, { day, cost: 0, tokens: 0 }]))
+  const group = (cost: number, tokens: number) => ({ cost, tokens, knownCost: 0, knownTokens: 0 })
+  const days = new Map(period.days.map(day => {
+    const timed = group(day.cost, dayTokens(day))
+    const bills = new Map<string, ReturnType<typeof group>>()
+    for (const id of AGGREGATE_ONLY_PROVIDERS) {
+      const slice = day.providers[id]
+      if (!slice || input.excludedTools.includes(id)) continue
+      const bill = group(slice.cost, dayTokens(slice))
+      bills.set(id, bill)
+      timed.cost -= bill.cost
+      timed.tokens -= bill.tokens
+    }
+    return [day.date, { timed, bills }]
+  }))
+  const groupOf = (call: Call) => {
+    const day = days.get(call.day)
+    return call.hour === null ? day?.bills.get(call.tool) ?? day?.timed : day?.timed
+  }
   const calls = all.filter(call => {
     if (input.excludedTools.includes(call.tool)) return false
-    const held = days.get(call.day)
-    if (held) { held.cost += call.cost; held.tokens += call.tokens }
+    const held = groupOf(call)
+    if (held) { held.knownCost += call.cost; held.knownTokens += call.tokens }
     return held !== undefined
   })
   const over = (known: number, total: number): number => total >= 0 && known > total * (1 + 1e-9) ? total / known : 1
-  const scale = new Map([...days].map(([date, held]) => [date, { cost: over(held.cost, held.day.cost), tokens: input.projectFilter ? 1 : over(held.tokens, dayTokens(held.day)) }]))
   return calls.map(call => {
-    const by = scale.get(call.day)!
-    return by.cost === 1 && by.tokens === 1 ? call : { ...call, cost: call.cost * by.cost, estimated: call.estimated * by.cost, tokens: call.tokens * by.tokens }
+    const held = groupOf(call)!
+    const price = over(held.knownCost, held.cost), tokens = input.projectFilter ? 1 : over(held.knownTokens, held.tokens)
+    return price === 1 && tokens === 1 ? call : { ...call, cost: call.cost * price, estimated: call.estimated * price, tokens: call.tokens * tokens }
   })
 }
 
@@ -294,14 +311,19 @@ export class Split {
 
   /// Makes the names of every bucket add up to that bucket's own total. What they leave open is the row named
   /// null. Names that say more than the total (a session priced again since its day was stored) are scaled to it.
-  fill(totals: Sum[], tokens: boolean): void {
+  fill(totals: Array<Sum & { credit: number }>, tokens: boolean): void {
     totals.forEach((total, at) => {
       const cells = [...this.rows.values()].flatMap(row => row.cells.get(at) ?? [])
       const gap = { cost: 0, tokens: 0 }
       for (const field of tokens ? ['cost', 'tokens'] as const : ['cost'] as const) {
-        const known = cells.reduce((a, cell) => a + cell[field], 0)
-        if (known <= total[field] || total[field] < 0) gap[field] = total[field] - known
-        else for (const cell of cells) cell[field] *= total[field] / known
+        // A credit may have no branch, project or other named row. Leave
+        // that part in the gap instead of discounting an unrelated row.
+        const negative = field === 'cost' ? cells.reduce((a, cell) => a + Math.min(0, cell.cost), 0) : 0
+        const positive = cells.reduce((a, cell) => a + Math.max(0, cell[field]), 0)
+        const limit = field === 'cost' ? total.cost - Math.min(negative, total.credit) : total.tokens
+        const scale = limit >= 0 && positive > limit ? limit / positive : 1
+        if (scale !== 1) for (const cell of cells) if (cell[field] > 0) cell[field] *= scale
+        gap[field] = total[field] - negative - positive * scale
       }
       if (Math.abs(gap.cost) > 1e-9 || gap.tokens > 0) this.add('', null, at, gap.cost, gap.tokens)
     })
@@ -309,7 +331,7 @@ export class Split {
       row.cost = 0
       row.tokens = 0
       for (const cell of row.cells.values()) { row.cost += cell.cost; row.tokens += cell.tokens }
-      if (row.name === null && Math.abs(row.cost) < 1e-6 && row.tokens < 1) this.rows.delete(id)
+      if (row.name === null && row.tokens < 1 && Math.abs(row.cost) < 1e-6 && [...row.cells.values()].every(cell => Math.abs(cell.cost) < 1e-6)) this.rows.delete(id)
     }
   }
 
@@ -359,7 +381,7 @@ function byDay(days: DailyEntry[]): Map<string, DailyEntry> { return new Map(day
 
 function splitUp(period: OverviewPeriod, calls: Call[], liveDays: DailyEntry[], input: OverviewInput, bucketOf: (day: string) => number, buckets: number): Splits {
   const splits = Object.fromEntries(EVERY.map(name => [name, new Split()])) as Splits
-  const sums: Sum[] = Array.from({ length: buckets }, () => ({ cost: 0, tokens: 0 }))
+  const sums = Array.from({ length: buckets }, () => ({ cost: 0, tokens: 0, credit: 0 }))
   const detail = input.projectFilter ? byDay(liveDays) : null
   // The stored day files a whole prompt under the day it began, so its kinds of work can miss or exceed the day's
   // own cost. Sessions that still exist say it call by call. For the rest, what a day's kinds say beyond its cost
@@ -376,6 +398,8 @@ function splitUp(period: OverviewPeriod, calls: Call[], liveDays: DailyEntry[], 
   }
   for (const day of period.days) {
     const at = bucketOf(day.date), rich = detail ? detail.get(day.date) : day
+    const credit = input.excludedTools.includes('openai-platform') ? 0 : Math.min(0, day.providers['openai-platform']?.cost ?? 0)
+    sums[at]!.credit += credit
     sums[at]!.cost += day.cost
     sums[at]!.tokens += rich ? dayTokens(rich) : 0
     // What a day holds without a model is the row without a name.
@@ -389,7 +413,8 @@ function splitUp(period: OverviewPeriod, calls: Call[], liveDays: DailyEntry[], 
       late = new Map(stored.map(([raw, cost]) => [raw, Math.max(0, cost - (work.of.get(raw) ?? 0))]))
     } else {
       const sum = stored.reduce((a, [, cost]) => a + cost, 0), waiting = [...late.values()].reduce((a, cost) => a + cost, 0)
-      const own = day.cost >= 0 && sum > day.cost ? day.cost / sum : 1, room = Math.max(0, day.cost - sum), taken = waiting > room ? room / waiting : 1
+      const limit = day.cost - credit
+      const own = limit >= 0 && sum > limit ? limit / sum : 1, room = Math.max(0, day.cost - sum), taken = waiting > room ? room / waiting : 1
       put(stored, own)
       put(late, taken)
       late = new Map([...late].map(([raw, cost]) => [raw, cost * (1 - taken)]))
@@ -552,7 +577,7 @@ function flowOf(calls: Call[], total: number): OverviewBlock['flow'] {
     if (held) held[3] += cost
     else folded.set(id, [...to, cost])
   }
-  return { models, projects, work, cells: [...folded.values()].sort((a, b) => b[3] - a[3]).map(([m, p, w, cost]) => [m, p, w, round(cost)]), missing: round(Math.max(0, total - known)) }
+  return { models, projects, work, cells: [...folded.values()].sort((a, b) => b[3] - a[3]).map(([m, p, w, cost]) => [m, p, w, round(cost)]), missing: round(total - known) }
 }
 
 function hoursOf(period: OverviewPeriod, calls: Call[]): OverviewBlock['hours'] {
@@ -571,7 +596,7 @@ function hoursOf(period: OverviewPeriod, calls: Call[]): OverviewBlock['hours'] 
     known += call.cost
   }
   const total = period.days.reduce((a, day) => a + day.cost, 0)
-  return { from, to, ...(days ? { days } : {}), cells: [...cells.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([row, hour, cost, estimated]) => estimated ? [row, hour, round(cost), round(estimated)] : [row, hour, round(cost)]), missing: round(Math.max(0, total - known)) }
+  return { from, to, ...(days ? { days } : {}), cells: [...cells.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([row, hour, cost, estimated]) => estimated ? [row, hour, round(cost), round(estimated)] : [row, hour, round(cost)]), missing: round(total - known) }
 }
 
 function stretchesOf(sessions: SessionSummary[], { start, end }: DateRange): number[] {
@@ -687,17 +712,31 @@ export function buildOverviewBlock(input: OverviewInput): OverviewBlock {
     }
   }
   const placeOf = (call: Call): number | null => one ? call.hour : bucketOf(call.day), guessed = new Map<number, number>()
+  // The reconciled day can retain estimates or settle them even when the
+  // live scan is missing Usage or Costs. A daily bill never has an hour.
+  const priced = new Set<string>()
+  if (!one && !input.excludedTools.includes('openai-platform')) for (const day of period.days) {
+    if (!day.providers['openai-platform']) continue
+    const prices = platformPeriodPrices([day])
+    if (!prices.length) continue
+    priced.add(day.date)
+    const estimate = prices.reduce((sum, p) => p.costBasis === 'estimated' ? sum + p.costUSD : sum, 0)
+    const at = bucketOf(day.date)
+    if (estimate) guessed.set(at, (guessed.get(at) ?? 0) + estimate)
+  }
   for (const call of calls) {
     if (!call.estimated) continue
     const ids = idsOf(call), at = placeOf(call)
-    if (at !== null) guessed.set(at, (guessed.get(at) ?? 0) + call.estimated)
+    if (at !== null && !(call.tool === 'openai-platform' && priced.has(call.day))) guessed.set(at, (guessed.get(at) ?? 0) + call.estimated)
     for (const name of EVERY) { const row = splits[name].rows.get(ids[name]); if (row) row.estimated = (row.estimated ?? 0) + call.estimated }
   }
   if (earlier && input.firstUse) for (const name of ['model', 'project', 'tool', 'work'] as const) for (const [id, row] of splits[name].rows) {
     if (row.name !== null && row.cost > 0 && (input.firstUse[name].get(id) ?? '') >= (recent?.from ?? from)) row.isNew = true
   }
   const placed = one ? byHour(calls, splits) : null
-  const offsettingDays = input.excludedTools.includes('openai-platform') ? [] : period.days.filter(hasOffsettingCharges).map(day => day.date)
+  const flatWeeks = week && !total.calls && !hasCost(total.cost)
+  const offsettingDays = input.excludedTools.includes('openai-platform') ? [] : period.days
+    .filter(day => (flatWeeks && hasCost(day.cost)) || hasOffsettingCharges(day)).map(day => day.date)
   const tokens = !input.projectFilter
   const block: OverviewBlock = {
     bucket,

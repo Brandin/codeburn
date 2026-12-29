@@ -255,6 +255,35 @@ describe('what the numbers cover', () => {
     expect(text).not.toContain('Total')
   })
 
+  it.each([64, 160])('shows intermediate balances of both periods on the running chart at width %i', width => {
+    const plot = (now: number[], before: number[]) => {
+      const buckets = ['2026-03-17', '2026-03-18']
+      const answer = payload({ buckets, models: { storage: now }, before: before[0]! + before[1]!, sessions: [] })
+      answer.overview!.total.from = buckets[0]!
+      const custom = periodView('custom', answer)!
+      const daily = new Map(before.map((cost, i) => ['2026-03-' + (15 + i), { cost, calls: 0, tokens: null }]))
+      const screen = draw({ period: 'custom', chart: 'total' }, width, 46, { ...DATA, periods: { custom }, daily }, { plain: true })
+      expectSound(screen, 'running balance')
+      const text = screen.text(), header = text.findIndex(line => line.includes('By day') && line.includes('Total'))
+      expect(header).toBeGreaterThan(0)
+      return text.slice(header + 1, header + 4).map(line => line.split('|')[1]!).join('\n')
+    }
+    const peak = plot([2, -2], [0.25, 0])
+    expect.soft(peak).toMatch(/[$]2[.]00 +#+/)
+    expect.soft(peak).toMatch(/[$]0 +#.*#/)
+    const signed = plot([-2, 2], [4, -4])
+    expect.soft(signed).toMatch(/[$]4[.]00 +[.]/)
+    expect.soft(signed).toMatch(/-[$]2[.]00 +#/)
+    expect.soft(plot([0, 0], [0, 0])).not.toMatch(/NaN|Infinity|[$]0[.]01/)
+  })
+
+  it('starts the running chart at the first credit even if it is before working hours', () => {
+    const data = today({ models: { storage: [0, -2, 0, 2] }, before: 0 }, { yesterday: { day: '2026-03-17', costs: Array(24).fill(0) } })
+    const text = lines(draw({ chart: 'total' }, 160, 46, data, { plain: true }))
+    expect.soft(text).toMatch(/-[$]2[.]00 +#/)
+    expect(text).toMatch(/\| +01 +Today +yesterday/)
+  })
+
   it('shows every day in the chart, several to a bar where there is no room for each', () => {
     const buckets = Array.from({ length: 60 }, (_, i) => { const day = new Date(2026, 0, 18 + i); return `2026-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}` })
     const data = { ...DATA, periods: { ...DATA.periods, all: periodView('all', payload({ buckets, models: { 'Opus 4.8': buckets.map((_, i) => i === 0 ? 90 : 1) } }))! } }

@@ -128,13 +128,19 @@ export function canTotal(data: Data, period: PeriodView): boolean {
 
 type Running = { now: number[]; before: number[]; steps: number; first: number; from: string }
 
-const summed = (costs: number[]): number[] => { let sum = 0; return costs.map(cost => sum += cost) }
+function summed(costs: number[]): number[] {
+  let sum = 0
+  return costs.map(cost => {
+    sum += cost
+    return hasCost(sum) ? sum : 0
+  })
+}
 
 function running(ctx: Context, period: PeriodView): Running | null {
   if (period.unit === 'hour') {
     const { yesterday } = ctx.data
     if (yesterday?.day !== dayBefore(ctx.now)) return null
-    const first = Math.min(DAY_STARTS, ...[period.buckets.map(bucket => bucket.cost), yesterday.costs].map(costs => costs.findIndex(cost => cost > 0)).filter(hour => hour >= 0))
+    const first = Math.min(DAY_STARTS, ...[period.buckets.map(bucket => bucket.cost), yesterday.costs].map(costs => costs.findIndex(hasCost)).filter(hour => hour >= 0))
     return { now: summed(period.buckets.slice(0, ctx.now.getHours() + 1).map(bucket => bucket.cost)), before: summed(yesterday.costs), steps: 24, first, from: String(first).padStart(2, '0') }
   }
   const start = dateOf(period.from), days = period.buckets.length
@@ -153,11 +159,16 @@ function totalChart(ctx: Context, area: Area, period: PeriodView, tabs: PanelOpt
   const room = panel(screen, area, 'blue', { tabs, note: `${more >= 0 ? '+' : '-'}${(area.w < 48 ? money.short : money.full)(Math.abs(more))} vs ${change.than}` })
   const lines = running(ctx, period)
   if (!lines) { waiting(ctx, room, Object.keys(data.failures).find(key => key.startsWith('yesterday:')) ?? ''); return }
-  const most = Math.max(lines.now.at(-1) ?? 0, lines.before.at(-1) ?? 0, 0.01), axis = textWidth(money.short(most)) + 1, height = Math.max(1, room.h - 1)
+  // Either balance can cross zero or turn back before the period ends.
+  const high = Math.max(0, ...lines.now, ...lines.before), low = Math.min(0, ...lines.now, ...lines.before)
+  const top = high ? money.short(high) : roundAmount(ctx, 0), bottom = low ? money.short(low) : roundAmount(ctx, 0)
+  const axis = Math.max(textWidth(top), textWidth(bottom)) + 1, height = Math.max(1, room.h - 1)
+  if (room.w <= axis) return
   const plot = { x: room.x + axis, y: room.y, w: room.w - axis, h: height }, canvas = new DotCanvas(screen, plot)
-  const row = (value: number): number => canvas.rows - 1 - Math.round(value / most * (canvas.rows - 1))
+  const span = high - low || 1
+  const row = (value: number): number => canvas.rows - 1 - Math.round((value - low) / span * (canvas.rows - 1))
   const at = (column: number): number => lines.first + column / Math.max(1, canvas.columns - 1) * (lines.steps - lines.first)
-  /// A running total grows through each hour or day, so between two known sums it is a straight line.
+  /// Between two known balances the line is straight.
   const value = (sums: number[], when: number): number => { const step = Math.min(sums.length - 1, Math.floor(when)), from = step > 0 ? sums[step - 1]! : 0; return from + (sums[step]! - from) * Math.min(1, when - step) }
   const today = period.unit === 'hour' ? ctx.now.getHours() + ctx.now.getMinutes() / 60 : lines.now.length
   const nowValue = (when: number): number => {
@@ -174,8 +185,8 @@ function totalChart(ctx: Context, area: Area, period: PeriodView, tabs: PanelOpt
     for (let y = Math.min(here, previous ?? here); y <= Math.max(here, previous ?? here); y++) canvas.set(column, y, NOW)
     previous = here
   }
-  screen.putRight(plot.x - 1, room.y, money.short(most), 'mute')
-  if (height > 1) screen.putRight(plot.x - 1, room.y + height - 1, roundAmount(ctx, 0), 'mute')
+  if (high !== low || height === 1) screen.putRight(plot.x - 1, room.y, top, 'mute')
+  if (height > 1) screen.putRight(plot.x - 1, room.y + height - 1, bottom, 'mute')
   canvas.draw(layer => screen.theme.tone(layer === NOW ? 'gold' : 'mute'), layer => layer === NOW ? '#' : '.')
   const y = room.y + height, end = room.x + room.w, before = change.than.replace(' by now', ''), now = nameOfPeriod(ctx, shownPeriodId(ctx))
   if (y >= room.y + room.h) return

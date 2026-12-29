@@ -4,7 +4,8 @@ import type { MenubarPayload } from '../menubar-json.js'
 import type { DeviceUsage } from './host.js'
 
 type Bills = NonNullable<MenubarPayload['history']['platformCosts']>
-type Contribution = { device: DeviceUsage; platformCost: number }
+export type PlatformDay = { cost: number; estimated: number }
+type Contribution = { device: DeviceUsage; platformCost: number; platformDays?: Map<string, PlatformDay> }
 
 // The same lines can arrive in a different order. Ignore floating point
 // addition noise while keeping much more precision than the displayed cents.
@@ -89,25 +90,32 @@ export function combinedCosts(devices: DeviceUsage[]): Contribution[] {
     const historyDates = new Set(history?.daily?.filter(day => Number.isFinite(day?.cost)).map(day => day.date))
     const deductions = new Map<string, number>()
     const copies = new Map<string, number>()
+    const platformDays = new Map<string, PlatformDay>()
     let platformCost = 0, deduction = 0, estimatedDeduction = 0
     for (const [date, cost, inPeriod, evidence, estimated = 0] of bills.filter(validPlatformBill)) {
       const included = inPeriod && Number.isFinite(current?.cost)
-      if (included) platformCost += cost
-      if (!evidence) continue
       // Equal invoices on two accounts of ONE device are still two bills.
-      const key = `${date}:${dollars(cost)}:${dollars(estimated)}:${evidence}`
-      const count = (copies.get(key) ?? 0) + 1
-      copies.set(key, count)
-      const copy = `${key}:${count}`
+      let copy: string | undefined
+      if (evidence) {
+        const key = `${date}:${dollars(cost)}:${dollars(estimated)}:${evidence}`
+        const count = (copies.get(key) ?? 0) + 1
+        copies.set(key, count)
+        copy = `${key}:${count}`
+      }
       if (included) {
-        if (inTotal.has(copy)) {
+        if (copy && inTotal.has(copy)) {
           deduction += cost
           estimatedDeduction += estimated
-          platformCost -= cost
+        } else {
+          const day = platformDays.get(date) ?? { cost: 0, estimated: 0 }
+          day.cost += cost
+          day.estimated += estimated
+          platformDays.set(date, day)
+          platformCost += cost
         }
-        inTotal.add(copy)
+        if (copy) inTotal.add(copy)
       }
-      if (historyDates.has(date)) {
+      if (copy && historyDates.has(date)) {
         if (inHistory.has(copy)) deductions.set(date, (deductions.get(date) ?? 0) + cost)
         inHistory.add(copy)
       }
@@ -127,7 +135,7 @@ export function combinedCosts(devices: DeviceUsage[]): Contribution[] {
       current: adjusted,
       history: { ...history, daily },
     }
-    contributions[index] = { device: { ...device, payload }, platformCost }
+    contributions[index] = { device: { ...device, payload }, platformCost, platformDays }
   }
   return contributions
 }

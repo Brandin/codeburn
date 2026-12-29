@@ -2,7 +2,7 @@ import type { DailyHistoryEntry, JointChart } from '../menubar-json.js'
 import { columnsBetween, dayTokens, round, type OverviewBlock, type OverviewCell } from '../overview-block.js'
 import { toDateString } from '../daily-cache.js'
 import type { OtherDay } from '../recap.js'
-import { combinedCosts } from './billing.js'
+import { combinedCosts, type PlatformDay } from './billing.js'
 import type { DeviceUsage } from './host.js'
 
 type Day = OtherDay & { cost: number; tokens: number }
@@ -54,7 +54,7 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
   const dayAt = (at: number): string => block.bucket === 'hour' ? to : String(block.buckets[at])
   const here = combinedCosts(devices)
     .filter(({ device }) => device.payload && device.error === undefined)
-    .map(({ device, platformCost }) => ({ device, platformCost, days: daysOf(device) }))
+    .map(part => ({ ...part, days: daysOf(part.device) }))
   const known = here.filter(({ device }) => !device.local).flatMap(({ days }) => days.map(day => day.date)).sort()
   const { bucket, buckets, bucketOf } = columnsBetween(from, to, [dayAt(0), ...known.filter(date => date >= from)].sort()[0]!)
   const isHours = bucket === 'hour'
@@ -62,13 +62,19 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
   const cells: OverviewCell[] = [], guesses = new Map<number, number>()
   const guess = (at: number, cost: number) => { if (cost > 0) guesses.set(at, (guesses.get(at) ?? 0) + cost) }
   const unplaced = { cost: 0, tokens: 0 }
-  const rows = here.map(({ device, days, platformCost }, row) => {
-    const columns = new Map<number, { cost: number; tokens: number }>()
-    let hasCredit = false
-    const put = (at: number, cost: number, tokens: number) => {
+  const rows = here.map(({ device, days, platformCost, platformDays }, row) => {
+    const columns = new Map<number, { cost: number; tokens: number; estimated: number; otherSpend: number }>()
+    // A credit may be in the period but outside the peer's daily history.
+    const bills = [...(platformDays?.values() ?? [])]
+    let hasCredit = !isHours && bills.some(day => day.cost < 0)
+    const put = (at: number, cost: number, tokens: number, bill?: PlatformDay) => {
       if (cost < 0) hasCredit = true
-      const column = columns.get(at) ?? { cost: 0, tokens: 0 }
-      columns.set(at, { cost: column.cost + cost, tokens: column.tokens + tokens })
+      const column = columns.get(at) ?? { cost: 0, tokens: 0, estimated: 0, otherSpend: 0 }
+      column.cost += cost
+      column.tokens += tokens
+      column.estimated += bill?.estimated ?? 0
+      column.otherSpend += Math.max(0, cost - (bill?.cost ?? 0))
+      columns.set(at, column)
     }
     const { cost = 0, estimatedCostUSD: estimated } = device.payload?.current ?? {}
     if (device.local) {
@@ -77,8 +83,10 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
       for (const [at, cost] of block.estimated ?? []) guess(columnOf(at), cost)
       // What has no hour still has a day.
       const { cost, tokens = 0 } = block.unplaced ?? { cost: 0 }
-      if (block.bucket === 'hour' && !isHours) put(bucketOf(to), cost, tokens)
-      else {
+      if (block.bucket === 'hour' && !isHours) {
+        put(bucketOf(to), cost, tokens)
+        guess(bucketOf(to), platformDays?.get(to)?.estimated ?? 0)
+      } else {
         unplaced.cost += cost
         if (!isHours) unplaced.tokens += tokens
       }
@@ -92,8 +100,16 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
           const at = new Date(timestamp)
           if (toDateString(at) === to) put(at.getHours(), cost - (bill ?? 0), 0)
         }
-      } else for (const day of days) if (day.date >= from && day.date <= to) put(bucketOf(day.date), day.cost, day.tokens)
-      const placed = [...columns.values()].reduce((sum, column) => ({ cost: sum.cost + column.cost, tokens: sum.tokens + column.tokens }), { cost: 0, tokens: 0 })
+      } else {
+        for (const day of days) if (day.date >= from && day.date <= to) put(bucketOf(day.date), day.cost, day.tokens, platformDays?.get(day.date))
+      }
+      const placed = { cost: 0, tokens: 0, estimated: 0, otherSpend: 0 }
+      for (const column of columns.values()) {
+        placed.cost += column.cost
+        placed.tokens += column.tokens
+        placed.estimated += column.estimated
+        placed.otherSpend += column.otherSpend
+      }
       // A daily Platform bill has no hour. Reconcile the remaining activity
       // separately so an unplaced credit never shrinks the hours we do know.
       const bill = isHours ? platformCost : 0
@@ -104,8 +120,17 @@ export function jointChart(devices: DeviceUsage[], block: OverviewBlock): JointC
       else if (placed.cost > target) for (const column of columns.values()) column.cost *= target / placed.cost
       else unplaced.cost += missing(target, placed.cost)
       if (!isHours) unplaced.tokens += missing(dayTokens(device.payload?.current ?? {}), placed.tokens)
-      // Which of its days are estimates is not sent.
-      if (estimated && cost > 0) for (const [at, column] of columns) guess(at, column.cost * estimated / cost)
+      if (estimated !== undefined && estimated > 0 && Number.isFinite(estimated)) {
+        // Reserve every daily estimate, including bills outside the sent
+        // history. Only the rest can belong to a timed session or another tool.
+        const reserved = Math.min(estimated, bills.reduce((sum, day) => sum + day.estimated, 0))
+        // Credits cannot shrink the denominator. Missing spend gets its own
+        // share of the estimate, which stays off the plotted columns.
+        const basis = Math.max(placed.otherSpend, platformDays ? cost - platformCost : cost)
+        const share = basis > 0 ? Math.min(1, (estimated - reserved) / basis) : 0
+        const scale = placed.estimated > reserved ? reserved / placed.estimated : 1
+        for (const [at, column] of columns) guess(at, column.estimated * scale + column.otherSpend * share)
+      }
     }
 
     for (const [at, { cost, tokens }] of [...columns].sort(([a], [b]) => a - b)) if (cost !== 0 || tokens > 0) cells.push([at, row, round(cost), Math.round(tokens)])

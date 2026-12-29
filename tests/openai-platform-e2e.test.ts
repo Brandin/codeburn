@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -118,17 +118,23 @@ function refresh() {
 const report = (provider: string, account?: string) =>
   buildMenubarPayloadForRange(getDateRange('week'), { provider, account, optimize: false, timeline: false })
 
-// All refreshes refer to the same closed bucket, even after the clock
+// All refreshes refer to the same closed buckets, even after the clock
 // advances far enough to trigger a cache write. A null result means HTTP 403.
-function stubHistoricalDay(cache: string, results: (key: string, costs: boolean) => unknown[] | null, daysAgo = 2) {
+function stubHistoricalDay(cache: string, results: (key: string, costs: boolean, ago: number) => unknown[] | null, daysAgo: number | number[] = 2) {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-10-28T15:00:00Z'))
   process.env['CODEBURN_CACHE_DIR'] = join(home, cache)
-  const day = utcMidnightDaysAgo(daysAgo)
+  const days = (Array.isArray(daysAgo) ? daysAgo : [daysAgo]).map(ago => ({ ago, day: utcMidnightDaysAgo(ago) }))
   globalThis.fetch = async (input, init) => {
     const key = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? ''
-    const rows = results(key, new URL(String(input)).pathname.endsWith('/costs'))
-    return rows ? Response.json(page(day, rows)) : new Response(null, { status: 403 })
+    const costs = new URL(String(input)).pathname.endsWith('/costs')
+    const data = []
+    for (const { ago, day } of days) {
+      const rows = results(key, costs, ago)
+      if (!rows) return new Response(null, { status: 403 })
+      data.push(...page(day, rows).data)
+    }
+    return Response.json({ object: 'page', data, has_more: false, next_page: null })
   }
   setIncludeOpenAIPlatformInTotals(true)
 }
@@ -241,9 +247,94 @@ describe('paired Platform invoices', () => {
     expect.soft(chart.split.rows[1]).toMatchObject({ cost: 4, estimated: 4 })
     expect(chart.estimated?.map(([, amount]) => amount)).toEqual([5])
   })
+
+  it('places a $10 estimate on its own day beside a credit, with or without a shared bill', async () => {
+    let online = true
+    const read = async (peer: boolean, from: string) => {
+      vi.useRealTimers()
+      delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+      stubHistoricalDay(peer ? 'signed-peer' : 'signed-host', (_, costs, ago) => {
+        if (!online) return null
+        if (ago === 4) return costs ? [charge('gpt-4.1, input', 7)] : [usage('gpt-4.1', 10)]
+        if (ago === 3) return costs ? [charge('File storage', -9)] : []
+        return costs ? [] : [usage('gpt-4.1', 1_000_000, 1_000_000)]
+      }, peer ? [4, 3, 2] : [4])
+      refresh()
+      return buildMenubarPayloadForRange({ range: rangeOfDays(from, '2026-10-26'), label: 'signed' }, { provider: 'all', overview: true, optimize: false, timeline: false })
+    }
+    for (const from of ['2026-10-25', '2026-10-24', '2026-08-01']) {
+      const host = await read(false, from), peer = await read(true, from)
+      const chart = jointChart([
+        { id: 'a', name: 'A', local: true, payload: host },
+        { id: 'b', name: 'B', local: false, payload: sanitizeForSharing(peer) },
+      ], host.overview!)
+      expect(chart.total.cost).toBe(from === '2026-10-25' ? 1 : 8)
+      expect.soft(chart.estimated).toEqual([[chart.buckets.indexOf('2026-10-26'), 10]])
+    }
+    online = false
+    const restored = await read(true, '2026-10-24')
+    expect(restored.current.estimatedCostUSD).toBe(10)
+    expect(jointChart([{ id: 'b', name: 'B', local: true, payload: restored }], restored.overview!).estimated).toEqual([[2, 10]])
+  })
 })
 
 describe('openai-platform end to end', () => {
+  it('keeps the timed session apart from daily adjustments when both endpoints go offline', async () => {
+    process.env.TZ = 'UTC'
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    const config = join(home, 'mixed-claude')
+    process.env['CLAUDE_CONFIG_DIR'] = config
+    const dir = join(config, 'projects', 'example')
+    await mkdir(dir, { recursive: true })
+    const bills = [-2, -3, -4, 7]
+    let online = true
+    stubHistoricalDay('timed-and-daily', (_, costs, ago) => {
+      if (!online) return null
+      return costs ? [{ line_item: 'File storage', amount: { value: bills[ago - 2] } }] : []
+    }, [5, 4, 3, 2])
+    const dates = bills.map((_, i) => new Date(utcMidnightDaysAgo(i + 2) * 1000).toISOString().slice(0, 10))
+    for (const date of dates) {
+      const sessionId = 'mixed-' + date
+      const lines = [
+        { type: 'user', sessionId, gitBranch: 'main', timestamp: date + 'T08:00:00Z', message: { role: 'user', content: 'Example' } },
+        { type: 'assistant', sessionId, gitBranch: 'main', timestamp: date + 'T08:00:01Z', message: { id: 'msg-' + date, type: 'message', role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 100_000, output_tokens: 180_000 } } },
+      ]
+      await writeFile(join(dir, sessionId + '.jsonl'), lines.map(line => JSON.stringify(line)).join('\n') + '\n')
+    }
+    const read = (from: string, to = from) => buildMenubarPayloadForRange({ range: rangeOfDays(from, to), label: 'mixed' }, { provider: 'all', overview: true, optimize: false, timeline: false })
+    await read(dates[3]!, dates[0]!)
+    for (const mode of ['live', 'cached', 'excluded']) {
+      online = mode === 'live'
+      setIncludeOpenAIPlatformInTotals(mode !== 'excluded')
+      refresh()
+      for (const [i, date] of dates.entries()) {
+        const bill = mode === 'excluded' ? 0 : bills[i]!
+        const { overview } = await read(date)
+        expect(overview!.total.cost).toBe(3 + bill)
+        expect.soft(overview!.unplaced?.cost ?? 0, mode).toBe(bill)
+        for (const split of Object.values(overview!.splits)) {
+          expect.soft(split.cells.map(([at, , cost]) => [at, cost]), mode).toEqual([[8, 3]])
+        }
+        expect.soft(overview!.splits.branch.rows.find(row => row.name === 'main')?.cost, mode).toBe(3)
+      }
+    }
+  })
+
+  it('keeps opposite storage bills visible when the week and period both sum to zero', async () => {
+    delete process.env['OPENAI_ADMIN_KEY_BUSINESS']
+    stubHistoricalDay('offsetting-week', (_, costs, ago) => costs ? [{ line_item: 'File storage', amount: { value: ago === 86 ? 2 : -2 } }] : [], [86, 85])
+    const read = async (from: string) => {
+      const payload = await buildMenubarPayloadForRange({ range: rangeOfDays(from, '2026-10-11'), label: 'weeks' }, { provider: 'all', overview: true, optimize: false, timeline: false })
+      return periodView('custom', payload)!
+    }
+    const view = await read('2026-08-03')
+    expect(view).toMatchObject({ calls: 0, cost: 0, unit: 'week' })
+    expect.soft(hasActivity(view)).toBe(true)
+    expect(hasActivity(await read('2026-08-05'))).toBe(false)
+    setIncludeOpenAIPlatformInTotals(false)
+    expect(hasActivity(await read('2026-08-03'))).toBe(false)
+  })
+
   it.each([
     { name: 'sub-cent credit', amounts: [-0.002], active: true },
     { name: 'offsetting bill', amounts: [2, -2], active: true },

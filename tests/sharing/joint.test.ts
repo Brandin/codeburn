@@ -190,6 +190,50 @@ describe('the chart of all computers', () => {
     expect(jointChart([here(5), other(10, [day('2026-12-20', 10)])], week([[1, 0, 5, 50]])).estimated).toBeUndefined()
   })
 
+  it('keeps dated estimates separate from other estimated spending and unreported days', () => {
+    const [a, b, c] = ['2026-12-19', '2026-12-20', '2026-12-21'] as const
+    const peer = other(10, [day(a, 10), day(b, -13), day(c, 13)])
+    peer.payload!.current!.estimatedCostUSD = 13
+    peer.payload!.history!.platformCosts = [[a, 10, true, null, 10], [b, -13, true, null], [c, 7, true, null]]
+    const original = JSON.stringify(peer)
+    // The last day includes $7 billed and $6 of other use, $3 of it estimated.
+    expect.soft(jointChart([here(0), peer], week([])).estimated).toEqual([[0, 10], [2, 3]])
+    expect(JSON.stringify(peer)).toBe(original)
+    peer.payload!.history!.daily = [day(b, -13), day(c, 13)]
+    const partial = jointChart([here(0), peer], week([]))
+    expect.soft(partial.estimated).toEqual([[2, 3]])
+    expect(partial.split.rows[1]!.estimated).toBe(13)
+    expect(partial.unplaced?.cost).toBe(10)
+    peer.payload!.history!.daily = [day(a, 10), day(c, 13)]
+    const missingCredit = jointChart([here(0), peer], week([]))
+    expect(missingCredit.estimated).toEqual([[0, 10], [2, 3]])
+    expect(missingCredit.unplaced?.cost).toBe(-13)
+  })
+
+  it.each([-9, -10, -11])('keeps the estimate with a %i USD adjustment, including from older peers', credit => {
+    const a = '2026-12-19', b = '2026-12-20'
+    const peer = other(10 + credit, [day(a, 10), day(b, credit)])
+    peer.payload!.current!.estimatedCostUSD = 10
+    expect.soft(jointChart([here(0), peer], week([])).estimated).toEqual([[0, 10]])
+    peer.payload!.history!.platformCosts = [[a, 10, true, invoice, 10], [b, credit, true, null]]
+    expect(jointChart([here(0), peer], week([])).estimated).toEqual([[0, 10]])
+  })
+
+  it('does not assign daily estimates to a peer session with a known hour', () => {
+    const date = '2026-12-21'
+    const block = blockOf({ bucket: 'hour', buckets: hours, firstDay: date, from: date, to: date, cells: [] })
+    const peer = other(13, [day(date, 13)])
+    peer.payload!.history!.platformCosts = [[date, 10, true, null, 10]]
+    peer.payload!.history!.timeline = { points: [{ timestamp: new Date(2026, 11, 21, 8).toISOString(), cost: 3 }] }
+    peer.payload!.current!.estimatedCostUSD = 10
+    const chart = jointChart([here(0), peer], block)
+    expect(chart.unplaced?.cost).toBe(10)
+    expect(chart.split.cells).toEqual([[8, 1, 3, 0]])
+    expect.soft(chart.estimated).toBeUndefined()
+    peer.payload!.current!.estimatedCostUSD = 11
+    expect(jointChart([here(0), peer], block).estimated).toEqual([[8, 1]])
+  })
+
   it('takes nothing for granted that another version sends', () => {
     const odd = [null, { date: '2026-04', cost: 1, calls: 1 }, { date: '2026-11-99', cost: 1, calls: 1 }, { cost: 1, calls: 1 }, { date: '2026-12-20', cost: 1, calls: 2, topModels: null }, { date: '2026-12-21', calls: 3, topModels: [null, { calls: 1 }, { name: 'Opus 5.5', calls: 2 }, { name: 'Haiku 5.5', calls: 0 }] }]
     expect(daysOf(other(1, odd as unknown as ReturnType<typeof day>[]))).toEqual([
