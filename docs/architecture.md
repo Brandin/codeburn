@@ -32,7 +32,7 @@ The macOS menubar (`mac/`), the Windows tray app (`windows/`), and the GNOME ext
 
 | Command | Line | Purpose |
 |---|---|---|
-| `report` | 274 | Default. Interactive Ink TUI dashboard. |
+| `report` | 274 | The classic Ink dashboard is the default. Use `--modern` for the screens in `src/terminal/`. |
 | `status` | 358 | Compact text status, plus `--format menubar-json` for clients. |
 | `today` | 524 | Today-only view of `report`. |
 | `month` | 542 | Month-only view of `report`. |

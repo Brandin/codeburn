@@ -670,6 +670,9 @@ td:first-child { font-size: var(--fs-body); font-weight: var(--fw-medium); }
 .about-row .tx small .cursor-sync-line { margin: 0; }
 .plans-section-heading { margin: 2px 0 8px; color: var(--mut); font-size: var(--fs-eyebrow); font-weight: var(--fw-subhead); letter-spacing: .04em; text-transform: uppercase; }
 .budget-plans { display: grid; width: 100%; gap: 12px; }
+.plan-history summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
+.plan-history > div { display: grid; grid-template-columns: minmax(0, 9em) minmax(32px, 1fr) 5em; gap: 12px; align-items: center; padding: 4px 0; font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
+.plan-history > div span:last-child { text-align: right; }
 /* Provider cards side by side: the Overview grid's intrinsic auto-fit — two or
    three per row by width, one column when narrow — no media query. */
 .plans-grid { display: grid; width: 100%; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; align-items: stretch; }

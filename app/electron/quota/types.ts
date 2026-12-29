@@ -1,7 +1,11 @@
 export type QuotaWindow = {
   label: string
+  /** The label without its figures, set only where the label carries some. */
+  name?: string
   percent: number
   resetsAt: string | null
+  /** How long the limit counts before it starts again, where the service says. */
+  windowSeconds?: number
 }
 
 /** One `quota --format json` window as the CLI writes it: `usedPct` is 0-100. */
@@ -28,6 +32,8 @@ export type PlatformAccountReport = {
   notes?: string[]
   billingUrl: string
 }
+export const FIVE_HOURS = 5 * 3600
+export const WEEK = 7 * 86_400
 
 export type QuotaProvider = {
   provider: 'claude' | 'codex' | 'gemini' | 'copilot' | 'antigravity' | 'kimi' | 'zcode' | 'grokbot' | 'openai-platform'
@@ -53,6 +59,10 @@ export type QuotaProvider = {
   /** OpenAI Platform only: every configured key, first one first. The row's own
    *  windows and connection summarise that first key. */
   platformAccounts?: PlatformAccountReport[]
+  /** When the service gave these numbers, which outlive a reading that fails. */
+  readAt?: number
+  /** A part of the answer did not arrive, so it is not in the limit history. */
+  partial?: true
 }
 
 export type ProviderName = QuotaProvider['provider']

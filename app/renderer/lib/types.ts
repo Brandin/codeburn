@@ -154,6 +154,8 @@ export type DeviceSummary = {
 }
 
 export type CombinedUsage = {
+  /** Daily sums for the classic dashboard. Models and identities stay local. */
+  daily?: DailyHistoryEntry[]
   perDevice: DeviceSummary[]
   combined: {
     cost: number
@@ -1445,6 +1447,8 @@ export interface CodeburnBridge {
   getCompanionUpdate?(): Promise<CompanionUpdateStatus | null>
   onCompanionUpdate?(cb: (status: CompanionUpdateStatus) => void): () => void
   updateCompanions?(): Promise<boolean>
+  watchLimits?(enabled: boolean, disabled: ProviderName[]): Promise<void>
+  getLimitHistory?(): Promise<import('../../electron/quota/limit-history').LimitCourse[]>
   getQuota(force?: boolean, disabled?: ProviderName[]): Promise<QuotaProvider[]>
   // `background` (prefetch only) requests background CLI-spawn priority; optional
   // so an older preload that ignores it degrades to interactive priority.

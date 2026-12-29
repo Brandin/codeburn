@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { buildDurablePeriod, buildMenubarPayloadForRange, excludeAggregateOnlyFromDays, excludedProviderTotals, providerAccountsForPeriod } from '../src/usage-aggregator.js'
+import { buildDurablePeriod, buildMenubarPayloadForRange, costByTool, excludeAggregateOnlyFromDays, excludedProviderTotals, providerAccountsForPeriod } from '../src/usage-aggregator.js'
 import { aggregateProjectsIntoDays } from '../src/day-aggregator.js'
 import { getDateRange } from '../src/cli-date.js'
 import { loadPricing } from '../src/models.js'
@@ -520,6 +520,19 @@ describe('vercel-gateway + openai-platform: every opt-in combination reconciles'
 
       const corpusTotal = excludeAggregateOnlyProjects(corpus, 'all').reduce((s, p) => s + p.totalCostUSD, 0)
       expect(corpusTotal).toBeCloseTo(expected, 8)
+    })
+
+    it(`${name}: the terminal chart and month report use the same billing choices`, async () => {
+      cachedDays = aggregateProjectsIntoDays([gatewayProject(), platformProject(), localProject()], yesterdayKey)
+      setIncludeGatewayInTotals(gateway)
+      setIncludeOpenAIPlatformInTotals(platform)
+      const period = getDateRange('week')
+      const { overview } = await buildMenubarPayloadForRange(period, { ...opts, overview: true })
+      const rows = overview!.splits.tool.rows
+      expect(rows.reduce((sum, row) => sum + row.cost, 0)).toBeCloseTo(expected)
+      for (const id of excluded) expect(rows.some(row => (row.key ?? row.name) === id)).toBe(false)
+      const totals = costByTool(await buildDurablePeriod(period, opts))
+      expect(Object.keys(totals).filter(id => totals[id]!.excludedFromTotal).sort()).toEqual([...excluded].sort())
     })
 
     it(`${name}: sealed days re-include with no re-fetch`, async () => {

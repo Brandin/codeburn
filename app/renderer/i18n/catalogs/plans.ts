@@ -2,6 +2,11 @@ import type { SectionCatalog } from './types'
 
 export const plans: SectionCatalog = {
   en: {
+    'plans.history.title': 'Plan history',
+    'plans.history.hint': 'Keep 90 days of quota readings on this device. Check every 30 minutes while the app is open, including when hidden. Switch off to stop recording.',
+    'plans.history.peaks': 'Daily peaks',
+    'plans.history.empty': 'Waiting for the first reading.',
+    'plans.history.account': 'Account {number}',
     'plans.title': 'Plans',
     'plans.addPlan': 'Add plan…',
     'plans.quota.panelTitle': 'Live quota',
@@ -55,6 +60,11 @@ export const plans: SectionCatalog = {
     'plans.pace.value': 'Projected {projected} in API value by {date}',
   },
   fr: {
+    'plans.history.title': 'Historique des forfaits',
+    'plans.history.hint': 'Conserve 90 jours de relevés sur cet appareil. Vérification toutes les 30 minutes tant que l’application est ouverte, même masquée. Désactivez pour arrêter les relevés.',
+    'plans.history.peaks': 'Pics quotidiens',
+    'plans.history.empty': 'En attente du premier relevé.',
+    'plans.history.account': 'Compte {number}',
     'plans.title': 'Forfaits',
     'plans.addPlan': 'Ajouter un forfait…',
     'plans.quota.panelTitle': 'Quota en direct',
@@ -108,6 +118,11 @@ export const plans: SectionCatalog = {
     'plans.pace.value': 'Projection de {projected} en valeur API au {date}',
   },
   ja: {
+    'plans.history.title': 'プラン履歴',
+    'plans.history.hint': '使用量の記録をこの端末に90日間保存します。アプリの起動中は非表示でも30分ごとに確認します。オフにすると記録が停止します。',
+    'plans.history.peaks': '日別のピーク',
+    'plans.history.empty': '最初の記録を待っています。',
+    'plans.history.account': 'アカウント {number}',
     'plans.title': 'プラン',
     'plans.addPlan': 'プランを追加…',
     'plans.quota.panelTitle': 'ライブクォータ',
@@ -161,6 +176,11 @@ export const plans: SectionCatalog = {
     'plans.pace.value': '{date}までにAPI相当額{projected}の見込み',
   },
   ko: {
+    'plans.history.title': '요금제 기록',
+    'plans.history.hint': '이 기기에 사용량 기록을 90일 동안 보관합니다. 앱을 숨긴 경우에도 실행 중이면 30분마다 확인합니다. 끄면 기록이 중지됩니다.',
+    'plans.history.peaks': '일별 최고치',
+    'plans.history.empty': '첫 측정값을 기다리는 중입니다.',
+    'plans.history.account': '계정 {number}',
     'plans.title': '요금제',
     'plans.addPlan': '요금제 추가…',
     'plans.quota.panelTitle': '실시간 할당량',
@@ -214,6 +234,11 @@ export const plans: SectionCatalog = {
     'plans.pace.value': '{date}까지 API 환산 {projected} 예상',
   },
   zhCN: {
+    'plans.history.title': '套餐历史',
+    'plans.history.hint': '在此设备上保留 90 天的配额记录。应用运行时每 30 分钟检查一次，即使窗口已隐藏。关闭此选项可停止记录。',
+    'plans.history.peaks': '每日峰值',
+    'plans.history.empty': '正在等待首次记录。',
+    'plans.history.account': '账号 {number}',
     'plans.title': '套餐',
     'plans.addPlan': '添加套餐…',
     'plans.quota.panelTitle': '实时配额',
@@ -267,6 +292,11 @@ export const plans: SectionCatalog = {
     'plans.pace.value': '预计到 {date} API 用量价值 {projected}',
   },
   zhTW: {
+    'plans.history.title': '方案記錄',
+    'plans.history.hint': '在此裝置保留 90 天的額度記錄。應用程式執行時每 30 分鐘檢查一次，即使視窗已隱藏。關閉此選項可停止記錄。',
+    'plans.history.peaks': '每日峰值',
+    'plans.history.empty': '正在等待首次記錄。',
+    'plans.history.account': '帳號 {number}',
     'plans.title': '方案',
     'plans.addPlan': '新增方案…',
     'plans.quota.panelTitle': '即時配額',

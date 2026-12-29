@@ -23,7 +23,7 @@ import { projectHidePattern, projectNamedBy, projectPattern, projectVisible } fr
 import { displayVersion, isIdeHost, shortcutLabel } from '../lib/platform'
 import { motionClass } from '../lib/motion'
 import { clearOverviewHeadlines } from '../lib/overviewSnapshot'
-import { accountHint, accountLabel, detectedProviders, PROVIDER_NAMES, QUOTA_PROVIDERS, readDisabledProviders, writeDisabledProviders } from '../lib/providers'
+import { accountHint, accountLabel, detectedProviders, PROVIDER_NAMES, QUOTA_PROVIDERS, PLAN_HISTORY_KEY, planHistoryEnabled, readDisabledProviders, writeDisabledProviders } from '../lib/providers'
 import { REFRESH_OPTIONS, useRefreshCadence } from '../lib/refreshCadence'
 import { reportMemoKey } from '../lib/reportMemoKey'
 import { showToast } from '../lib/toast'
@@ -565,6 +565,8 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
   // Steady poll serves cached quota (force=false); ⌘R and the Connect
   // affordance's Refresh force a keychain-allowed fetch, as in Plans.tsx.
   const [reconnectNonce, setReconnectNonce] = useState(0)
+  const [history, setHistory] = useState(planHistoryEnabled)
+  const [savingHistory, setSavingHistory] = useState(false)
   const [disabledProviders, setDisabledProviders] = useState<ProviderName[]>(() => readDisabledProviders())
   const lastForced = useRef(`${userRefreshToken}:${reconnectNonce}`)
   const quota = usePolled<QuotaProvider[]>(() => {
@@ -594,6 +596,19 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
       : [...disabledProviders, provider]
     writeDisabledProviders(next)
     setDisabledProviders(next)
+    void codeburn.watchLimits?.(history, next).catch(toastRejection(t('settings.plans.actionFailed')))
+  }
+  const toggleHistory = async () => {
+    if (!codeburn.watchLimits) return
+    setSavingHistory(true)
+    try {
+      localStorage.setItem(PLAN_HISTORY_KEY, String(!history))
+      await codeburn.watchLimits(!history, disabledProviders)
+      setHistory(!history)
+    } catch {
+      try { localStorage.setItem(PLAN_HISTORY_KEY, String(history)) } catch { /* unavailable */ }
+      showToast(t('settings.plans.actionFailed'), 'error')
+    } finally { setSavingHistory(false) }
   }
   const add = () => {
     const preset = MANUAL_PLAN_PRESETS.find(item => item.id === presetId)!
@@ -619,6 +634,12 @@ function PlansPane({ period, refreshToken, userRefreshToken, onNavigate, onConfi
             onReconnect={() => setReconnectNonce(value => value + 1)}
           />
         })}
+        {!isIdeHost() && codeburn.watchLimits && <SettingRow
+          title={t('plans.history.title')}
+          description={t('plans.history.hint')}
+          control={labelId => <button type="button" role="switch" aria-checked={history} aria-labelledby={labelId} disabled={savingHistory}
+            className={history ? 'switch on' : 'switch'} onClick={() => void toggleHistory()}><span className="switch-knob" /></button>}
+        />}
       </div>
     </div>
     <div className="card">

@@ -42,3 +42,20 @@ Git reports no conflicts.
   countdowns even when a usage forecast is available. Keep both countdowns
   visible in dual rings. Forecasts belong in Plan and quota alerts.
   Run `npx vitest run tests/windows-dock-gauge.test.ts tests/windows-claude-accounts.test.ts`.
+- Keep account tabs, badges, signed OpenAI Platform billing and the existing
+  Windows tray, Mac menu bar, desktop and VS Code layouts. Keep streaks, grades
+  and the model audit table. Check `tests/windows-*.test.ts`, the Mac menu bar
+  tests and the desktop Overview, Models and PlansPlatform tests.
+- Open the classic terminal on new installs and upgrades. Select the alternate
+  dashboard only for a run with `--modern`. Honor `--classic` and the screen
+  reader fallback. Check `tests/terminal/default-screens.test.ts`.
+- Preserve billed logins, signed credits and separate Gateway and Platform
+  opt-ins across history migrations, charts and reports. Use the model's
+  explicit rate for completed Codex searches. Check
+  `tests/daily-cache-accounts.test.ts`, `tests/providers/codex-money.test.ts`,
+  `tests/openai-platform-excluded-totals.test.ts` and `tests/sharing/joint.test.ts`.
+- Keep `recap` and `lines` manual. Keep automatic recap prompts, the recap
+  shortcut and daily news checks out of the apps. Desktop plan history
+  requires an explicit opt-in on both new installs and upgrades. Respect
+  disabled providers and keep account names and emails out of saved history.
+  Run `npm --prefix app test -- renderer/App.test.tsx renderer/sections/Settings.test.tsx renderer/sections/Plans.test.tsx electron/quota`.

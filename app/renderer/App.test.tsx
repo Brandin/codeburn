@@ -32,6 +32,9 @@ const mocks = vi.hoisted(() => ({
   getCompareModels: vi.fn(),
   getCompare: vi.fn(),
   getQuota: vi.fn(),
+  watchLimits: vi.fn(async (_enabled: boolean, _disabled: string[]) => undefined),
+  getNews: vi.fn(),
+  startRecap: vi.fn(),
   getPlans: vi.fn(),
   getActReport: vi.fn(),
   getYield: vi.fn(),
@@ -171,6 +174,7 @@ function installDefaultMocks() {
   mocks.setSelection.mockResolvedValue(undefined)
   mocks.getSessions.mockResolvedValue([])
   mocks.getCompareModels.mockResolvedValue([])
+  mocks.getNews.mockResolvedValue(null)
   mocks.getQuota.mockResolvedValue([
     { provider: 'claude', connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] },
     { provider: 'codex', connection: 'disconnected', primary: null, details: [], planLabel: null, footerLines: [] },
@@ -227,6 +231,19 @@ describe('App shortcuts', () => {
     vi.useRealTimers()
     clearPlatform()
     vi.useRealTimers()
+  })
+
+  it.each([undefined, 'false', 'true', 'invalid'])('resumes history only with explicit consent (%s) and offers no automatic recap or news', async saved => {
+    localStorage.setItem('codeburn.quotaDisabled', JSON.stringify(['codex']))
+    if (saved !== undefined) localStorage.setItem('codeburn.planHistory', saved)
+    const offer = { ...overviewPayload(), recap: { year: 2026 } }
+    mocks.getOverview.mockResolvedValue(offer)
+    render(<App />)
+    await waitFor(() => expect(mocks.getActReport).toHaveBeenCalled())
+    expect(mocks.watchLimits).toHaveBeenCalledWith(saved === 'true', ['codex'])
+    expect(mocks.getNews).not.toHaveBeenCalled()
+    expect(mocks.startRecap).not.toHaveBeenCalled()
+    expect(screen.queryByText(/play my recap|your recap/i)).not.toBeInTheDocument()
   })
 
   it('keeps sections gated (and the splash up) while a cold hydration times out', async () => {

@@ -1,6 +1,9 @@
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+  // The root suite mocks Tauri. Resolve the same module from tests and from
+  // windows/src even when windows/node_modules is installed for a native build.
+  resolve: { dedupe: ['@tauri-apps/api', '@tauri-apps/plugin-opener', '@tauri-apps/plugin-shell'] },
   test: {
     // A worktree under .claude/ carries its own tests/ copy. They are stale by
     // definition (another branch's checkout) and are not this run's subject.

@@ -2,14 +2,16 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { fetchAntigravityQuota } from './antigravity'
-import { claudeConfigDir, currentClaudeCredentialKey, fetchClaudeQuota } from './claude'
+import { claudeConfigDir, currentClaudeCredentialKey, fetchClaudeQuota, forgetClaudeLogin, holdsClaudeLogin } from './claude'
 import { discoverCodexAccountHomes, mergeCodexAccounts, readCodexAccount, type CodexAccountHome } from './codex-accounts'
+import { accountMarker } from './account'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
 import { fetchGeminiQuota } from './gemini'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot'
 import { fetchKimiQuota } from './kimi'
 import { fetchOpenAIPlatformQuota } from './openai-platform'
+import type { FreshQuota } from './limit-history'
 import { atomicWriteSecureFile, forgetKeychainRefusals, readSecureFile, sanitizeError } from './security'
 import type { ProviderName, QuotaProvider } from './types'
 import { fetchZcodeQuota } from './zcode'
@@ -19,15 +21,17 @@ export type { PlatformAccountReport, QuotaProvider, QuotaWindow } from './types'
 export { sanitizeError } from './security'
 
 type Blocked = Partial<Record<ProviderName, string>> & { claudeCredential?: string }
-type FetchResult = { quota: QuotaProvider; retryAfterSeconds?: number; credentialKey?: string }
-type FetcherOptions = { signal: AbortSignal; allowKeychain: boolean }
+/** `partial`: good enough to show, but not to keep, because part of the answer did not arrive. */
+type FetchResult = { quota: QuotaProvider; retryAfterSeconds?: number; credentialKey?: string; account?: string; accountName?: string; partial?: boolean }
+/** `keepLogin`: only where a history is kept, which goes on when nobody is there to open the Keychain. */
+type FetcherOptions = { signal: AbortSignal; allowKeychain: boolean; background: boolean; keepLogin: boolean }
 type LocalProvider = Exclude<ProviderName, 'openai-platform'>
 type QuotaDeps = {
   claude: (options: FetcherOptions) => Promise<FetchResult>
   codex: (options: FetcherOptions) => Promise<FetchResult>
   /** Empty unless the production service passes the real scan. Tests stay off the machine's logins. */
   codexAccountHomes: () => Promise<CodexAccountHome[]>
-  readCodexAccount: (authPath: string, signal: AbortSignal) => Promise<FetchResult>
+  readCodexAccount: (authPath: string, signal: AbortSignal, background: boolean) => Promise<FetchResult>
   gemini: (options: FetcherOptions) => Promise<FetchResult>
   copilot: (options: FetcherOptions) => Promise<FetchResult>
   antigravity: (options: FetcherOptions) => Promise<FetchResult>
@@ -66,8 +70,9 @@ const defaultDeps: QuotaDeps = {
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
   // Antigravity is read from localhost or through `codeburn quota`, neither of which
-  // opens the keychain, so it ignores the abort/keychain options entirely.
-  antigravity: async () => ({ quota: await fetchAntigravityQuota() }),
+  // opens the keychain, so it ignores the abort/keychain options. The command starts
+  // agy and its answer is not kept, so the app does not run it when nobody is looking.
+  antigravity: ({ background }) => fetchAntigravityQuota(background ? { hasAgy: () => false } : {}),
   kimi: fetchKimiQuota,
   zcode: fetchZcodeQuota,
   grokbot: fetchGrokbotQuota,
@@ -115,6 +120,8 @@ function codexQuotaSupported(): boolean {
 
 export class QuotaService {
   private readonly deps: QuotaDeps
+  /** Told of every answer that came straight from a service. Unset wherever no history is kept. */
+  onFresh: ((fresh: FreshQuota[]) => void) | null = null
   private cache: { at: number; value: QuotaProvider[]; disabledKey: string } | null = null
   private flight: Promise<QuotaProvider[]> | null = null
   /** Whether `flight` was allowed to read the keychain, so a later call can tell
@@ -124,6 +131,7 @@ export class QuotaService {
   private flightDisabledKey = ''
   private generations: Record<ProviderName, number> = Object.fromEntries(PROVIDERS.map(p => [p, 0])) as Record<ProviderName, number>
   private controllers: Partial<Record<ProviderName, AbortController>> = {}
+  private blockedQueue: Promise<void> = Promise.resolve()
 
   constructor(deps: Partial<QuotaDeps> = {}) { this.deps = { ...defaultDeps, ...deps } }
 
@@ -137,14 +145,22 @@ export class QuotaService {
     this.cache = null
   }
 
-  async getQuota(options: { force?: boolean; allowKeychain?: boolean; disabled?: string[] } = {}): Promise<QuotaProvider[]> {
+  async getQuota(options: { force?: boolean; allowKeychain?: boolean; disabled?: string[]; background?: boolean } = {}): Promise<QuotaProvider[]> {
     const allowKeychain = Boolean(options.allowKeychain)
+    const background = Boolean(options.background)
     // IPC names are untrusted strings; only known providers may be skipped.
     const disabled = new Set((options.disabled ?? []).filter((p): p is ProviderName => PROVIDERS.includes(p as ProviderName)))
     // A provider switched back on is not in a cache built without it, and the
     // switch is no keychain consent, so a changed set re-reads unforced.
     const disabledKey = [...disabled].sort().join(',')
-    if (!options.force && this.cache && this.cache.disabledKey === disabledKey && this.deps.now() - this.cache.at < this.deps.refreshMs) return this.cache.value
+    const cached = !options.force && this.cache && this.cache.disabledKey === disabledKey && Math.abs(this.deps.now() - this.cache.at) < this.deps.refreshMs ? this.cache.value : null
+    // A page's answer has no reading of a login held for the app's own reads, and an open page always has one ready.
+    const page = cached ?? (this.flight && !this.flightAllowKeychain && this.flightDisabledKey === disabledKey ? this.flight : null)
+    if (background && !disabled.has('claude') && holdsClaudeLogin() && page) {
+      await this.fetchAll(false, new Set(PROVIDERS.filter(p => p !== 'claude')), true)
+      return page
+    }
+    if (cached) return cached
     // Join an in-flight run only when it can already answer this call. A
     // keychain-allowed call may not join a keychain-less poll, and must not
     // invalidate its way past one either: invalidate() aborts that poll, every
@@ -154,11 +170,14 @@ export class QuotaService {
     // on top of a forced run does join it — same answer, and no second macOS
     // keychain prompt.
     if (this.flight && this.flightDisabledKey === disabledKey && (!allowKeychain || this.flightAllowKeychain)) return this.flight
+    // The app reading by itself. It never opens the keychain or renews a login, so it never
+    // answers a page: one that joined it, or found its failure in the cache, would lose the numbers it shows.
+    if (background) return this.fetchAll(false, disabled, true)
     if (options.force) this.invalidate()
     // A keychain-allowed run is the user acting again, so an earlier refusal may ask once more.
     if (allowKeychain) forgetKeychainRefusals()
     let flight: Promise<QuotaProvider[]>
-    flight = this.fetchAll(allowKeychain, disabled)
+    flight = this.fetchAll(allowKeychain, disabled, false)
       // Superseded: this run was aborted by the one that replaced it, so its
       // rows are abort artefacts rather than an answer. Hand the caller the
       // replacement instead of a card that falsely reads "not connected".
@@ -180,12 +199,25 @@ export class QuotaService {
     }
   }
 
-  private async writeBlocked(blocked: Blocked): Promise<void> {
-    try { await this.deps.writeFile(this.deps.statePath, `${JSON.stringify(blocked, null, 2)}\n`) }
-    catch (error) { console.warn(`Quota backoff state not saved: ${sanitizeError(error)}`) }
+  /** Changes what is saved now, not what this run read at its start: another run may have added a pause since. */
+  private changeBlocked(change: (blocked: Blocked) => void): Promise<void> {
+    return this.blockedQueue = this.blockedQueue.then(async () => {
+      const blocked = await this.readBlocked()
+      change(blocked)
+      try { await this.deps.writeFile(this.deps.statePath, `${JSON.stringify(blocked, null, 2)}\n`) }
+      catch (error) { console.warn(`Quota backoff state not saved: ${sanitizeError(error)}`) }
+    })
   }
 
-  private async fetchAll(allowKeychain: boolean, disabled: Set<ProviderName>): Promise<QuotaProvider[]> {
+  private async fetchAll(allowKeychain: boolean, disabled: Set<ProviderName>, background: boolean): Promise<QuotaProvider[]> {
+    if (disabled.has('claude')) forgetClaudeLogin()
+    const onFresh = this.onFresh
+    const fresh: FreshQuota[] = []
+    const remember = (result: FetchResult, home?: CodexAccountHome) => {
+      if (!onFresh || result.partial || result.retryAfterSeconds !== undefined || result.quota.connection !== 'connected') return
+      const account = result.account ?? (home ? accountMarker(home.authPath) : undefined)
+      fresh.push({ quota: result.quota, account, accountName: result.accountName, at: this.deps.now() })
+    }
     const startingGenerations = { ...this.generations }
     const prior = this.cache?.value ?? []
     const blocked = await this.readBlocked()
@@ -195,8 +227,7 @@ export class QuotaService {
       const current = allowKeychain ? null : await this.deps.claudeCredentialKey()
       if (allowKeychain || (current !== null && current !== blocked.claudeCredential)) {
         delete blocked.claude
-        delete blocked.claudeCredential
-        await this.writeBlocked(blocked)
+        await this.changeBlocked(saved => { delete saved.claude; delete saved.claudeCredential })
       }
     }
     const retainOnFailure = (provider: ProviderName, next: QuotaProvider): QuotaProvider => {
@@ -229,7 +260,7 @@ export class QuotaService {
         this.controllers[provider] = controller
         try {
           const homes = await this.deps.codexAccountHomes().catch(() => [])
-          const quota = await this.withCodexAccounts(held, homes, controller.signal)
+          const quota = await this.withCodexAccounts(held, homes, controller.signal, background, remember)
           if (controller.signal.aborted) return unavailable(provider, 'disconnected')
           return retainOnFailure(provider, quota)
         } finally {
@@ -245,27 +276,34 @@ export class QuotaService {
       // card read each home directly, including ~/.codex if it survived deduplication.
       const primary = homes.find(home => home.primary)
       const result: FetchResult = homes.length < 2
-        ? await this.deps[provider]({ signal: controller.signal, allowKeychain })
+        ? await this.deps[provider]({ signal: controller.signal, allowKeychain, background, keepLogin: this.onFresh !== null })
         : primary
-          ? await this.deps.readCodexAccount(primary.authPath, controller.signal)
+          ? await this.deps.readCodexAccount(primary.authPath, controller.signal, background)
           : { quota: unavailable('codex', 'transientFailure') }
       if (generation !== this.generations[provider] || controller.signal.aborted) return unavailable(provider, 'disconnected')
       let quota = result.quota
       if (result.retryAfterSeconds !== undefined) {
-        blocked[provider] = new Date(this.deps.now() + result.retryAfterSeconds * 1000).toISOString()
-        if (provider === 'claude') blocked.claudeCredential = result.credentialKey
-        await this.writeBlocked(blocked)
+        const pausedUntil = new Date(this.deps.now() + result.retryAfterSeconds * 1000).toISOString()
+        await this.changeBlocked(saved => {
+          saved[provider] = pausedUntil
+          if (provider === 'claude') saved.claudeCredential = result.credentialKey
+        })
         quota = { ...quota, rateLimited: true }
       } else if (blocked[provider]) {
-        delete blocked[provider]
-        await this.writeBlocked(blocked)
+        await this.changeBlocked(saved => { if (saved[provider] === blocked[provider]) delete saved[provider] })
       }
       if (homes.length >= 2) {
-        quota = await this.withCodexAccounts(quota, homes, controller.signal)
+        quota = await this.withCodexAccounts(quota, homes, controller.signal, background, remember)
         if (generation !== this.generations[provider] || controller.signal.aborted) return unavailable(provider, 'disconnected')
       }
       if (this.controllers[provider] === controller) this.controllers[provider] = undefined
-      return retainOnFailure(provider, quota)
+      if (quota.connection !== 'connected' || quota.rateLimited) return retainOnFailure(provider, quota)
+      const at = this.deps.now()
+      if (result.partial) return { ...quota, readAt: at, partial: true }
+      // Only the provider's raw windows belong in history. Merged Codex labels
+      // include the user's folder names and mix different logins.
+      if (result.quota.connection === 'connected') remember(result, primary)
+      return { ...quota, readAt: at }
     }
     // Not retainOnFailure: a key OpenAI refuses is news on any poll, never a
     // keychain the poll skipped. Fresh per-key rows always win; only a read
@@ -286,7 +324,7 @@ export class QuotaService {
         this.controllers[provider] = controller
         let row: QuotaProvider | null
         try {
-          const result = await this.deps.openaiPlatform({ signal: controller.signal, allowKeychain })
+          const result = await this.deps.openaiPlatform({ signal: controller.signal, allowKeychain, background, keepLogin: false })
           row = result ? retainPlatform(result.quota) : null
         } catch {
           row = retainPlatform(unavailable(provider, 'transientFailure'))
@@ -320,7 +358,7 @@ export class QuotaService {
       .filter(provider => !disabled.has(provider))
     // The platform read is the CLI's, scoped to OpenAI Platform, so it shares
     // nothing with the local reads and starts with them.
-    const platform = pollable.includes('openai-platform') ? runPlatform() : null
+    const platform = !background && pollable.includes('openai-platform') ? runPlatform() : null
     const local = await Promise.all(pollable.filter(provider => provider !== 'openai-platform').map(provider => {
       if (provider === 'codex' && !codexQuotaSupported()) return unavailable('codex', 'disconnected')
       return provider === 'antigravity' ? runAntigravity() : run(provider)
@@ -335,7 +373,13 @@ export class QuotaService {
     const localCurrent = LOCAL_PROVIDERS.every(p => startingGenerations[p] === this.generations[p])
     const platformCurrent = platformRead === null || platformRead === LATE
       || platformRead.generation === this.generations['openai-platform']
-    if (localCurrent && platformCurrent) {
+    if (fresh.length > 0 && localCurrent && this.onFresh === onFresh) {
+      // The order of network replies must not decide the numbering in history.
+      fresh.sort((a, b) => pollable.indexOf(a.quota.provider) - pollable.indexOf(b.quota.provider)
+        || (a.account ?? '').localeCompare(b.account ?? ''))
+      onFresh?.(fresh)
+    }
+    if (!background && localCurrent && platformCurrent) {
       const disabledKey = [...disabled].sort().join(',')
       const entry = { at: this.deps.now(), value, disabledKey }
       this.cache = entry
@@ -358,12 +402,14 @@ export class QuotaService {
   }
 
   /** Labels each extra Codex login's windows onto the one Codex card. */
-  private async withCodexAccounts(primary: QuotaProvider, homes: CodexAccountHome[], signal: AbortSignal): Promise<QuotaProvider> {
+  private async withCodexAccounts(primary: QuotaProvider, homes: CodexAccountHome[], signal: AbortSignal,
+    background: boolean, remember: (result: FetchResult, home: CodexAccountHome) => void): Promise<QuotaProvider> {
     if (homes.length < 2 || signal.aborted) return primary
     const extras = new Map<string, QuotaProvider>()
     await Promise.all(homes.filter(home => !home.primary).map(async home => {
       try {
-        const result = await this.deps.readCodexAccount(home.authPath, signal)
+        const result = await this.deps.readCodexAccount(home.authPath, signal, background)
+        if (!signal.aborted) remember(result, home)
         extras.set(home.authPath, result.quota)
       } catch {
         extras.set(home.authPath, unavailable('codex', 'transientFailure'))
@@ -382,5 +428,5 @@ export const quotaService = new QuotaService({
 // them on a user-initiated forced refresh (the Connect / Refresh affordance).
 // Background polls skip the keychain and lean on retainOnFailure to hold a
 // live connection steady between forced refreshes.
-export const getQuota = (options: { force?: boolean; disabled?: string[] } = {}): Promise<QuotaProvider[]> =>
-  quotaService.getQuota({ force: options.force, allowKeychain: Boolean(options.force), disabled: options.disabled })
+export const getQuota = (options: { force?: boolean; disabled?: string[]; background?: boolean } = {}): Promise<QuotaProvider[]> =>
+  quotaService.getQuota({ force: options.force, allowKeychain: Boolean(options.force), disabled: options.disabled, background: options.background })

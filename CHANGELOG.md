@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.10.1-custom.1
+
+This fork incorporates [upstream through 760aabcb](https://github.com/getagentseal/codeburn/commit/760aabcbefd2ee6a716a548da9155b5ab285474f), including the paired computer fixes after 0.10.1.
+
+### What changes
+
+- Codex session detail includes task boundaries, commands, helpers and pull requests. Completed web searches count once at the model's explicit rate. Failed searches and opening a page add no search fee.
+- Updated model prices and corrected counts can change estimates on a fresh read. After upgrading, the first scan revisits available history. Days without source files keep their recorded totals. These estimates do not change provider bills.
+- Combined daily charts, activity, month totals and forecasts use the computers that answered. Account and model details remain local.
+- Run `codeburn --modern` for the optional dashboard. Run `codeburn recap` for a local recap or `codeburn lines` for a Git report. There are no automatic recap prompts or news checks.
+- **Plan history** in desktop Settings > Plans is off until enabled. While enabled, the app checks every 30 minutes while open and shows daily peaks by numbered account. The history file stays on this device. Turning it off stops collection and keeps the file.
+
+### What stays the same
+
+New installs and upgrades open the classic terminal, desktop, VS Code, Windows tray and Mac menu bar layouts. Streaks, grades, the model audit table, account tabs and badges, dual rings and reset countdowns stay available. Saved preferences apply, including a disabled reset countdown. OpenAI Platform and Vercel AI Gateway still have independent opt-ins for totals, with credits kept signed.
+
+## Earlier fork changes
 
 ### Added
 - **Background calls: Claude Code usage its transcripts leave out.** Claude Code bills some calls it never writes to a session's transcript, such as auto mode checks, web search helpers and prompt suggestions, so CodeBurn showed less than Claude Code did. CodeBurn now compares the running total Claude Code saves in the session file with the calls it can see and adds the difference as its own activity, "Background calls", with cost and tokens but no calls or turns. The session view shows it too. Sessions without a saved total, forks, and sessions whose total was reset are left as they were. The day a background call lands on is approximate. The first start after updating reads Claude sessions again, and past costs can rise.

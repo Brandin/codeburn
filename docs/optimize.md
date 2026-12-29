@@ -173,7 +173,7 @@ Findings are ranked by urgency (impact weighted against observed waste) and roll
 
 ## Dashboard shortcut
 
-You can also open it inline from the dashboard: press `o` when a finding count appears in the status bar, `b` to return.
+You can also open it inline from the dashboard: press `o` when a finding count appears in the status bar, `b` to return. In `--modern`, press `o`, select a finding with Up or Down and press `f` to apply an available fix.
 
 ## When results get checked
 

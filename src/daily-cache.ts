@@ -11,6 +11,7 @@ import { getPricedLocalSavingsBaseline } from './models.js'
 import type { ProjectFilterTarget } from './parser.js'
 import { platformRowCosts, type PlatformPrice } from './providers/openai-platform-pricing.js'
 import { callAccountKey } from './providers/types.js'
+import { DURABLE_PROVIDER_NAMES, DURABLE_SOURCE_DAYS } from './session-cache.js'
 import type { DateRange, ProjectSummary } from './types.js'
 
 // Bumped to 27: claude-haiku-4.5 copilot store rows now price correctly (alias added) — #1093.
@@ -545,16 +546,43 @@ import type { DateRange, ProjectSummary } from './types.js'
 // of its session, so a day's tokens and cost can rise. claude gets no
 // PENDING_REDERIVE_PROVIDER_VERSIONS entry: Claude Code deletes old transcripts,
 // so a day re-derived regardless could fall to the few still on disk.
-// v114: include agent-prefixed Cursor transcripts missed on sealed days.
+// v114: a Claude message a fork copied counts for the session it was written in,
+// so a day's cost can move from one project to another. Its calls and cost stay,
+// so no PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed.
+// v116: a Cursor or Grok Build session is under the folder it ran in, and under
+// "No folder" when none was recorded, no longer under the last word of a dashed
+// name or the reader's own name. Calls and cost stay, so no
+// PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed. The fork used v115 for
+// per-account slices and v116 to correct Codex attribution. Migrate both lines.
+// v117: Codex turns follow Codex's task ids (a prompt typed while a task runs
+// starts the next turn), stored prompts leave out the text Codex adds itself,
+// code-mode scripts count the shell commands, edits, MCP calls and plan updates
+// they run, Agent counts spawns only, and input written to a running command is
+// no call of its own. Turn counts, categories, edit turns and one-shot counts
+// move; calls and cost are unchanged, so no PENDING_REDERIVE_PROVIDER_VERSIONS
+// entry is needed.
+// v118: a Codex web search that runs a query is priced at the per-query rate
+// LiteLLM publishes for the call's model, and an effort chosen mid-turn labels
+// the calls after it, and a paginated helper's first turn takes its spawn
+// message as the prompt. Only cost rises; call counts are unchanged, so no
+// PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed, and a settled day whose
+// rollouts are gone keeps the cost it holds. The same version also covers a
+// reviewer's responses priced from the parent rollout (cost rises) and failed
+// or copied searches left unpriced (none on measured data); neither moves a
+// call count, so a day whose rollouts are gone still keeps what it holds.
+// Searches of a response already counted from another rollout are left
+// unpriced too (cost only falls where it was counted twice). The first calls
+// of a helper or fork that copied no history now count (cost only rises).
+// v119: Codex code-mode shell steps keep the command lines their items record,
+// so a read-shaped command no longer counts as a check between edits and
+// retries and one-shot counts move, and a helper filed under its parent's
+// session takes its spawn message as its first prompt, so categories move.
+// Calls and cost are unchanged, so no PENDING_REDERIVE_PROVIDER_VERSIONS entry
+// is needed.
+// v120: include agent-prefixed Cursor transcripts missed on sealed days.
 // Existing store and IDE copies still count once.
-// v115: a provider's day slice splits by the login each call was billed to
-// (`ProviderDaySlice.accounts`), so Codex reports its Personal and Business
-// usage apart. Totals and calls are unchanged, so no
-// PENDING_REDERIVE_PROVIDER_VERSIONS entry is needed: surviving days re-derive
-// to pick the split up, carried days keep none and report it as unattributed.
-// v116: rebuild sealed account splits after correcting Codex attribution.
-// Call counts are unchanged. Keep days whose sources are gone.
-export const DAILY_CACHE_VERSION = 116
+// v121: keep the fork’s billed account slices alongside the corrected task counts.
+export const DAILY_CACHE_VERSION = 121
 const MIN_SUPPORTED_VERSION = 28
 
 /// Providers whose per-day CALL COUNT means something different at
@@ -1205,8 +1233,20 @@ async function adoptOlderDailyCaches(saveIfAbsent: boolean): Promise<DailyCache>
     base = emptyCache(candidates[0]!.parsed.savingsConfigHash)
   }
   let days = base.days
+  const newest = candidates[0]!.parsed, newestDays = migrateDays(newest.days)
+  const known = new Map(newestDays.map(d => [d.date, d.providers])), owedByNewest = pendingRederiveFor(newest.version, newest) ?? []
+  const pending = new Set(base.pendingRederive ?? [])
   for (const { parsed } of rest) {
-    days = mergeDayEntries(days, await withoutImportReplacedSlices(migrateDays(parsed.days)), true)
+    const owed = pendingRederiveFor(parsed.version, parsed) ?? []
+    let older = await withoutImportReplacedSlices(migrateDays(parsed.days))
+    if (newest.complete === true && parsed !== newest && (parsed.lastComputedDate ?? '') <= (newest.lastComputedDate ?? '')) {
+      // What the newest file lacks of a provider it has re-derived already, it
+      // dropped then. An older file does not bring that back.
+      const spent = owed.filter(provider => !owedByNewest.includes(provider)), earliest = earliestDays(newestDays, spent)
+      older = withoutSlices(older, (provider, { date }) => spent.includes(provider)
+        && (date >= (earliest.get(provider) ?? '9999') || movedToCursor(provider, known.get(date))))
+    } else for (const provider of owed) pending.add(provider)
+    days = mergeDayEntries(days, older, true)
   }
   // loadDailyCache has standalone readers, so the adopted result must already
   // satisfy the cache's own invariants: no today/future entries (they would be
@@ -1231,16 +1271,9 @@ async function adoptOlderDailyCaches(saveIfAbsent: boolean): Promise<DailyCache>
     // Anything adopted out of an OLDER file was derived under an older
     // accounting, so the providers whose call counts changed meaning get their
     // one guarded-shrink-exempt re-derivation (see
-    // PENDING_REDERIVE_PROVIDER_VERSIONS).
-    pendingRederive: (() => {
-      const pending = new Set(base.pendingRederive ?? [])
-      for (const candidate of rest) {
-        for (const provider of pendingRederiveFor(candidate.parsed.version, candidate.parsed) ?? []) {
-          pending.add(provider)
-        }
-      }
-      return pending.size > 0 ? [...pending] : undefined
-    })(),
+    // PENDING_REDERIVE_PROVIDER_VERSIONS). Every finished file already spent
+    // the ones before its own version.
+    pendingRederive: pending.size > 0 ? [...pending] : undefined,
     // An untrusted base means nothing here was derived under the current
     // accounting: leave complete unset so the next hydration re-derives every
     // day whose sources survive (the merge keeps the rest).
@@ -1756,13 +1789,7 @@ async function withoutImportReplacedSlices(days: DailyEntry[]): Promise<DailyEnt
   if (!coverage) return days
   const now = new Date()
   const backfillStart = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS))
-  return days.flatMap(day => {
-    const replaced = Object.keys(day.providers).filter(p => coverage.providers.has(p))
-    if (replaced.length === 0 || day.date < backfillStart || !coversLocalDay(coverage, day.date)) return [day]
-    const copy = structuredClone(day)
-    for (const provider of replaced) subtractSliceFromDay(copy, provider, copy.providers[provider]!)
-    return hasPositiveDayContent(copy) ? [copy] : []
-  })
+  return withoutSlices(days, (provider, { date }) => coverage.providers.has(provider) && date >= backfillStart && coversLocalDay(coverage, date))
 }
 
 /// Did the tz subtraction leave any positive data on a carried baseline day?
@@ -1822,6 +1849,16 @@ function settleCutoffDate(now: Date): string {
 
 function isPartialSurvival(date: string, baseline: ProviderDaySlice, fresh: ProviderDaySlice, settleCutoff: string): boolean {
   return date < settleCutoff && fresh.calls < baseline.calls
+}
+
+/// Whether a slice a pending re-derivation would shrink or drop may have lost a
+/// source instead. A durable provider's deleted source is known for
+/// DURABLE_SOURCE_DAYS; before that, less money is taken as a source that is
+/// gone. A copy that was counted twice looks the same and stays counted.
+function mayHaveLostSource(provider: string, date: string, baseline: ProviderDaySlice, fresh?: ProviderDaySlice): boolean {
+  const now = new Date()
+  return DURABLE_PROVIDER_NAMES.has(provider) && (!fresh || fresh.cost < baseline.cost)
+    && date <= toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - DURABLE_SOURCE_DAYS))
 }
 
 /// The read path's rule: keep whichever derivation explains MORE calls, on
@@ -2124,7 +2161,8 @@ export function mergeDayEntries(
         }
       }
       if (existingSlice && hasSliceData(existingSlice, provider) && !residual) {
-        if (!guardPartialSurvival || pendingRederive?.has(provider)) continue
+        const isRecounted = pendingRederive?.has(provider) && !mayHaveLostSource(provider, day.date, slice, existingSlice)
+        if (!guardPartialSurvival || isRecounted) continue
         if (provider === 'openai-platform') {
           toAdd = reconcilePlatformSlice(slice, existingSlice)
           if (toAdd === existingSlice) continue
@@ -2259,6 +2297,34 @@ export function daysInRange(days: DailyEntry[], range: DateRange, dateKeyFn: (da
   return days.filter(d => d.date >= first && d.date <= last)
 }
 
+/// The first day each of the providers has usage on.
+function earliestDays(days: DailyEntry[], providers: string[]): Map<string, string> {
+  const earliest = new Map<string, string>()
+  for (const { date, providers: slices } of days) {
+    for (const provider of providers) {
+      const seen = earliest.get(provider)
+      if (slices[provider] && hasSliceData(slices[provider], provider) && (seen === undefined || date < seen)) earliest.set(provider, date)
+    }
+  }
+  return earliest
+}
+
+/// The days without the slices `isGone` names.
+function withoutSlices(days: DailyEntry[], isGone: (provider: string, day: DailyEntry) => boolean): DailyEntry[] {
+  return days.flatMap(day => {
+    const gone = Object.keys(day.providers).filter(provider => isGone(provider, day))
+    if (gone.length === 0) return [day]
+    const copy = structuredClone(day)
+    for (const provider of gone) subtractSliceFromDay(copy, provider, copy.providers[provider]!)
+    return hasPositiveDayContent(copy) ? [copy] : []
+  })
+}
+
+/// Whether a day's cursor-agent slice is what its cursor slice counts now.
+function movedToCursor(provider: string, slices?: Record<string, ProviderDaySlice>): boolean {
+  return provider === 'cursor-agent' && !!slices?.cursor && hasSliceData(slices.cursor) && !slices['cursor-agent']
+}
+
 /// The complete re-derive's merge of fresh days over the cache baseline.
 async function rederivedDays(
   freshDays: DailyEntry[],
@@ -2273,13 +2339,7 @@ async function rederivedDays(
   // the fresh parse explains with a cursor slice and no cursor-agent slice
   // is that move, not pruned history, so the old cursor-agent slice goes.
   if (pendingRederive?.has('cursor-agent')) {
-    carriedBaseline = carriedBaseline.flatMap(day => {
-      const fresh = freshProviders.get(day.date)
-      if (!day.providers['cursor-agent'] || !fresh || fresh['cursor-agent'] || !fresh['cursor'] || !hasSliceData(fresh['cursor'])) return [day]
-      const copy = structuredClone(day)
-      subtractSliceFromDay(copy, 'cursor-agent', copy.providers['cursor-agent'])
-      return hasPositiveDayContent(copy) ? [copy] : []
-    })
+    carriedBaseline = withoutSlices(carriedBaseline, (provider, day) => movedToCursor(provider, freshProviders.get(day.date)))
   }
   // A pending provider's new accounting can empty a settled day outright (a
   // Codex day of rate-limit pings, a Goose session moved across midnight,
@@ -2290,23 +2350,10 @@ async function rederivedDays(
   // stay carried. TRADE-OFF: a user who deleted one mid-history source
   // file loses that day's carried slice once.
   if (pendingRederive) {
-    const earliestFresh = new Map<string, string>()
-    for (const d of freshDays) {
-      for (const [provider, slice] of Object.entries(d.providers)) {
-        const seen = earliestFresh.get(provider)
-        if (pendingRederive.has(provider) && hasSliceData(slice, provider) && (seen === undefined || d.date < seen)) earliestFresh.set(provider, d.date)
-      }
-    }
-    carriedBaseline = carriedBaseline.flatMap(day => {
-      const fresh = freshProviders.get(day.date)
-      const emptied = Object.keys(day.providers).filter(provider => {
-        const earliest = earliestFresh.get(provider)
-        return earliest !== undefined && day.date >= earliest && !fresh?.[provider]
-      })
-      if (emptied.length === 0) return [day]
-      const copy = structuredClone(day)
-      for (const provider of emptied) subtractSliceFromDay(copy, provider, copy.providers[provider])
-      return hasPositiveDayContent(copy) ? [copy] : []
+    const earliestFresh = earliestDays(freshDays, [...pendingRederive])
+    carriedBaseline = withoutSlices(carriedBaseline, (provider, day) => {
+      const earliest = earliestFresh.get(provider)
+      return earliest !== undefined && day.date >= earliest && !freshProviders.get(day.date)?.[provider] && !mayHaveLostSource(provider, day.date, day.providers[provider]!)
     })
   }
   return mergeDayEntries(freshDays, await withoutImportReplacedSlices(carriedBaseline), true, tzSubtraction, guardPartialSurvival, pendingRederive)
@@ -2514,6 +2561,9 @@ export async function ensureCacheHydrated(
         freshDays = daysInRange(aggregateDays(projects), { start: backfillStart, end: yesterdayEnd })
       }
       const parseWasComplete = sessionComplete()
+      // Only a complete parse can tell which calls changed the day. Until then
+      // the days keep the zone, and the prices, they were saved with.
+      if (tzChanged && !parseWasComplete) return c
       // A PARTIAL parse must not overwrite finalized baseline days with
       // undercounts (if their sources die before the next complete parse, the
       // undercount would be what survives). Partial fresh data only fills days
@@ -2540,6 +2590,7 @@ export async function ensureCacheHydrated(
         // days written to the cache stay exactly the history days and today is
         // still owned by the caller's live parse.
         const wideProjects = await parseSessions({ start: backfillStart, end: now })
+        if (!sessionComplete()) return c
         ;({ carriedBaseline, tzSubtraction } = tzChangeStep(baseline, aggregateDaysInTz(wideProjects, c.tzKey), c.savingsConfigHash === savingsConfigHash))
       }
       const pendingRederive = c.pendingRederive?.length ? new Set(c.pendingRederive) : undefined

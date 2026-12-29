@@ -57,6 +57,14 @@ Spend is the Costs API's billed dollars in UTC days, plus usage the bill has not
 ```
 
 
+### Plan history in the desktop app
+
+Plan history starts off on new installs and upgrades. To enable it, open **Settings > Plans > Plan history**. The Plans page then shows daily peaks for each quota window. Expand a row to see the days recorded for that account. The app numbers accounts separately for each provider.
+
+While enabled, the app records fresh quota readings. Its first scheduled check is one minute after startup or activation, followed by checks every 30 minutes while the app runs, including with the window hidden. Closed or sleeping time can leave gaps. Disabled providers and rate limits are respected. Background checks never open the macOS Keychain or renew a login. After a manual refresh, an in-memory Claude login can be used until it expires, changes or is refused, or you turn off Claude or history.
+
+The local file `limit-history.json` in the desktop app's data folder stores provider, account hash when available, window, usage, time, reset and plan. It omits login names, email addresses and tokens. The display covers 90 days. Each write gradually removes older readings to protect against clock errors. Turning history off stops checks and recording and hides the panel. It leaves the file in place. A damaged file is set aside as `limit-history.json.damaged`.
+
 ## Claude accounts
 
 If you switch between Claude identities on one machine (a personal plan and a work login, or one login moving between a personal and a team organization), codeburn can split Claude usage by the one that was signed in. An identity is one account in one organization (or the account alone when Claude reports no organization), labelled with the organization name; accounts that would share a label get the first 4 hex characters of their account hash appended.
