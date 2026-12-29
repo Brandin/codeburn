@@ -173,7 +173,7 @@ describe('Instabox credits in the Windows dock', () => {
     }
   })
 
-  it('keeps a known amount left in the hover card when the total is unavailable', () => {
+  it('preserves each reported allowance amount in the hover card without inventing a percentage', () => {
     const partial = { ...usage, allowanceUSD: undefined }
     for (const mode of ['used', 'remaining'] as const) {
       expect(instaboxDisplay(partial, mode)).toMatchObject({
@@ -181,6 +181,16 @@ describe('Instabox credits in the Windows dock', () => {
       })
       expect(instaboxDisplay({ ...partial, creditRemainingUSD: 0 }, mode)).toMatchObject({
         direction: 'left', monthly: '$0.00', ring: null,
+      })
+      const totalOnly = { ...usage, creditRemainingUSD: undefined }
+      expect(instaboxDisplay(totalOnly, mode)).toMatchObject({
+        monthly: '-- of $40.00', ring: null,
+      })
+      expect(instaboxDisplay({ ...totalOnly, allowanceUSD: 0 }, mode)).toMatchObject({
+        monthly: '-- of $0.00', ring: null,
+      })
+      expect(instaboxDisplay({ ...usage, allowanceUSD: 0, creditRemainingUSD: 0 }, mode)).toMatchObject({
+        direction: 'left', monthly: '$0.00 of $0.00', ring: null,
       })
     }
   })

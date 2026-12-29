@@ -104,7 +104,7 @@ export function instaboxDisplay(usage: InstaboxUsage | null, mode: DockPercentMo
       caption: balance ? 'Credits' : '',
       ring: null,
       direction: validAmount(left) ? 'left' : '',
-      monthly: validAmount(total) && total > 0 ? `-- of ${creditLabel(total)}` : creditLabel(left),
+      monthly: validAmount(total) ? `${creditLabel(left)} of ${creditLabel(total)}` : creditLabel(left),
     }
   }
 
